@@ -8,10 +8,13 @@ under [Known gaps](#known-gaps). Report vulnerabilities as described in [`SECURI
 - **The CKB node's RPC**, on loopback only (`127.0.0.1` or `[::1]`; `localhost` is connected as `127.0.0.1` and
   never resolved): chain tip, sync state, peers, the node ID. CSR does not
   start or configure the node.
-- **The node's P2P key file**, the path set in `node.p2p_key_file` (the node's `secret_key`). It is read only while
-  CSR signs the node-identity proof: the file is read again for each proof, the key is checked against the peer ID
-  stored at start-up and against the node ID the node reports, used to sign, and erased from memory immediately. Between
-  proofs CSR holds only the file path and the derived peer ID. The key is never logged and never sent.
+- **The node's P2P key file**, the path set in `node.p2p_key_file` (the node's `secret_key`). It is read only when a
+  node-identity proof is due: at start-up when `ranking.join` is on (to derive the peer ID), and again for each proof.
+  With `ranking.join` off it is not read, and `csr check` reads it only with `--check-key`. The key bytes sit in one
+  fixed buffer that is passed by reference; the secret key object is made only inside the one small signing function and
+  erased there, and the buffer is erased when the key is dropped. The key is checked against the peer ID stored at
+  start-up and against the node ID the node reports. It is erased "as far as possible": the operating system, swap and
+  copies made by libraries are outside what CSR can wipe. Between proofs CSR holds only the file path and the derived peer ID. The key is never logged and never sent.
   If the key file is missing, unreadable or holds another key, no proof is signed.
 - **Cells from its own node, for Verify binary.** The dashboard's **Verify binary** button (`GET /api/services/{id}/verify`,
   read-only) makes the runner read a service's code cell and data cells from the operator's **own node** only, hash

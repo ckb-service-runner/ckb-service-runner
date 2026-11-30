@@ -165,13 +165,15 @@ impl Identity {
 }
 
 /// The CKB node's P2P secret key. Never logged, printed or serialised; erased on drop.
+/// The 32 bytes live in one heap buffer that is never copied: a `SecretKey` is made from it only inside
+/// `with_secret`, for one operation, and erased there.
 pub struct P2pKey {
-    secret: SecretKey,
+    bytes: Box<[u8; 32]>,
 }
 
 impl Drop for P2pKey {
     fn drop(&mut self) {
-        self.secret.non_secure_erase();
+        self.bytes.zeroize();
     }
 }
 
@@ -182,13 +184,29 @@ impl std::fmt::Debug for P2pKey {
 }
 
 impl P2pKey {
+    /// Runs `f` with the secret key made from the buffer, and erases the secret key afterwards.
+    fn with_secret<T>(bytes: &[u8; 32], f: impl FnOnce(&SecretKey) -> T) -> Option<T> {
+        let mut secret = SecretKey::from_slice(bytes).ok()?;
+        let out = f(&secret);
+        secret.non_secure_erase();
+        std::hint::black_box(&secret);
+        Some(out)
+    }
+
     /// Compressed (33 bytes).
     pub fn public_key_bytes(&self) -> [u8; 33] {
-        PublicKey::from_secret_key(&Secp256k1::new(), &self.secret).serialize()
+        Self::with_secret(&self.bytes, |s| PublicKey::from_secret_key(&Secp256k1::new(), s).serialize())
+            .expect("the key was validated when it was read")
     }
 
     pub fn peer_id(&self) -> String {
         peer_id_from_pubkey(&self.public_key_bytes())
+    }
+
+    /// The one signing function: the signature of `message` (see `ping::protocol::sign`).
+    fn sign(&self, message: &str) -> String {
+        Self::with_secret(&self.bytes, |s| crate::ping::protocol::sign(s, message))
+            .expect("the key was validated when it was read")
     }
 }
 
@@ -252,25 +270,24 @@ pub fn valid_peer_id(s: &str) -> bool {
 
 /// 32 raw bytes, or 64 hex characters (optional 0x, surrounding whitespace); a valid secp256k1 secret.
 pub fn parse_p2p_key(bytes: &[u8]) -> Result<P2pKey, String> {
-    let mut raw = [0u8; 32];
+    let bad = || "the P2P key is neither 32 raw bytes nor 64 hex characters".to_string();
+    let mut raw = Box::new([0u8; 32]);
     if bytes.len() == 32 {
         raw.copy_from_slice(bytes);
     } else {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| "the P2P key is neither 32 raw bytes nor 64 hex characters".to_string())?;
+        let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
         let t = text.trim();
         let t = t.strip_prefix("0x").unwrap_or(t);
-        if t.len() != 64 || hex::decode_to_slice(t, &mut raw).is_err() {
-            raw.fill(0);
-            return Err("the P2P key is neither 32 raw bytes nor 64 hex characters".into());
+        if t.len() != 64 || hex::decode_to_slice(t, &mut raw[..]).is_err() {
+            raw.zeroize();
+            return Err(bad());
         }
     }
-    let secret = SecretKey::from_slice(&raw);
-    raw.fill(0);
-    std::hint::black_box(&raw);
-    secret
-        .map(|secret| P2pKey { secret })
-        .map_err(|_| "the P2P key is not a valid secp256k1 secret key".into())
+    if P2pKey::with_secret(&raw, |_| ()).is_none() {
+        raw.zeroize();
+        return Err("the P2P key is not a valid secp256k1 secret key".into());
+    }
+    Ok(P2pKey { bytes: raw })
 }
 
 /// Why the P2P key file could not be used.
@@ -306,22 +323,56 @@ pub fn load_p2p_key_file(path: &Path) -> Result<P2pKey, P2pKeyError> {
     }
     #[cfg(not(unix))]
     tracing::info!("permission checks for {} are skipped on Windows", path.display());
-    let mut bytes = fs::read(path).map_err(|e| err(format!("cannot read {}: {e}", path.display())))?;
-    let key = parse_p2p_key(&bytes).map_err(|e| err(format!("{}: {e}", path.display())));
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    // One fixed buffer, erased after use; a longer file is not a key.
+    let mut buf = [0u8; 256];
+    let n = read_up_to(path, &mut buf).map_err(|e| err(format!("cannot read {}: {e}", path.display())));
+    let key = match n {
+        Ok(n) => parse_p2p_key(&buf[..n]).map_err(|e| err(format!("{}: {e}", path.display()))),
+        Err(e) => Err(e),
+    };
+    buf.zeroize();
+    std::hint::black_box(&buf);
     key
 }
 
-/// The P2P key as configured: off (`node.p2p_key_file` empty), unreadable, or known by path and peer ID.
-/// No variant holds the key: the file is read again for each proof and the key is erased at once.
+/// Reads the file into `buf`; fails if it is longer.
+fn read_up_to(path: &Path, buf: &mut [u8; 256]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut n = 0;
+    loop {
+        if n == buf.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is too long for a key"));
+        }
+        let r = f.read(&mut buf[n..])?;
+        if r == 0 {
+            return Ok(n);
+        }
+        n += r;
+    }
+}
+
+/// The P2P key as configured: off (`node.p2p_key_file` empty), not read yet, unreadable, or known by path and
+/// peer ID. No variant holds the key: the file is read again for each proof and the key is erased at once.
 pub enum ConfiguredP2pKey {
     Off,
+    /// Configured, but the file has not been read: no proof is due (`ranking.join` is off, or `csr check`
+    /// without `--check-key`).
+    NotRead,
     Unreadable(String),
     Known { path: std::path::PathBuf, peer_id: String },
 }
 
 impl ConfiguredP2pKey {
+    /// Like `load`, but reads the key file only when `proof_due`.
+    pub fn load_if(p2p_key_file: &str, proof_due: bool) -> ConfiguredP2pKey {
+        if proof_due || p2p_key_file.trim().is_empty() {
+            Self::load(p2p_key_file)
+        } else {
+            ConfiguredP2pKey::NotRead
+        }
+    }
+
     pub fn load(p2p_key_file: &str) -> ConfiguredP2pKey {
         if p2p_key_file.trim().is_empty() {
             return ConfiguredP2pKey::Off;
@@ -341,6 +392,10 @@ impl ConfiguredP2pKey {
     pub fn status(&self, node_id: Option<&str>) -> IdentityStatus {
         let (state, message) = match (self, node_id) {
             (ConfiguredP2pKey::Off, _) => ("off", None),
+            (ConfiguredP2pKey::NotRead, _) => (
+                "not_read",
+                Some("the key file is read only when a node-identity proof is due".to_string()),
+            ),
             (ConfiguredP2pKey::Unreadable(e), _) => ("unreadable", Some(e.clone())),
             (ConfiguredP2pKey::Known { .. }, None) => {
                 ("unknown", Some("the node does not report its node ID yet".to_string()))
@@ -412,7 +467,7 @@ pub fn identity_proof(
         "network": network,
         "ts": ts,
         "p2p_pubkey": format!("0x{}", hex::encode(p2p.public_key_bytes())),
-        "p2p_sig": crate::ping::protocol::sign(&p2p.secret, &msg),
+        "p2p_sig": p2p.sign(&msg),
         "service_sig": crate::ping::protocol::sign(service, &msg),
     })
 }
@@ -583,6 +638,33 @@ mod tests {
         let u = ConfiguredP2pKey::load(tmp.path().join("none").to_str().unwrap());
         assert_eq!(u.status(Some(id)).state, "unreadable");
         assert!(u.sign_identity_proof(Some(id), &sk, "0x02", "testnet", 1).is_err());
+    }
+
+    #[test]
+    fn audit_p2_8_key_not_read_without_proof() {
+        let tmp = crate::test_tmp();
+        let f = tmp.path().join("secret_key");
+        fs::write(&f, [7u8; 32]).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = f.to_str().unwrap();
+        // No proof due (`ranking.join` off, `csr check` without `--check-key`): the file is not opened at all.
+        // A file that cannot be a key shows it: it is not reported as unreadable.
+        let k = ConfiguredP2pKey::load_if(path, false);
+        assert_eq!(k.status(Some("QmAny")).state, "not_read");
+        fs::remove_file(&f).unwrap();
+        let k = ConfiguredP2pKey::load_if(path, false);
+        assert_eq!(k.status(None).state, "not_read");
+        let sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        assert!(k.sign_identity_proof(Some("QmAny"), &sk, "0x02", "testnet", 1).is_err());
+        // When a proof is due the file is read (and a missing one is reported).
+        assert_eq!(ConfiguredP2pKey::load_if(path, true).status(None).state, "unreadable");
+        assert_eq!(ConfiguredP2pKey::load_if("", false).status(None).state, "off");
+        // A file longer than a key is refused without reading it all into one buffer.
+        fs::write(&f, vec![b'a'; 10_000]).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_p2p_key_file(&f).is_err());
     }
 
     #[test]

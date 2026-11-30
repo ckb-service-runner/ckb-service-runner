@@ -54,7 +54,7 @@ pub fn add_local(db: &Db, manifest: &Path) -> Result<Value, String> {
     let m = Manifest::load(manifest)?;
     let (name, language) = (m.name.clone(), m.language.clone());
     let loaded = m.read_files()?;
-    let code_hash = format!("0x{}", hex::encode(loaded.code_hash));
+    let code_hash = format!("0x{}", hex::encode(loaded.service_id));
     db.add_service(&code_hash, &name, &language)?;
     Ok(json!({"code_hash": code_hash, "name": name}))
 }
@@ -323,6 +323,17 @@ pub fn act(
     action: Action,
 ) -> Result<Value, ActionError> {
     let code_hash = code_hash.to_ascii_lowercase();
+    // While the mainnet lock is on nothing can be approved: an approval made now would be live at the unlock.
+    // Every service is approved again after the unlock (docs/decisions.md).
+    if cfg.network == "mainnet"
+        && !crate::network::mainnet_runtime_unlocked()
+        && matches!(action, Action::Approve | Action::Enable)
+    {
+        return Err(ActionError::Conflict(format!(
+            "services cannot be approved on mainnet while the service runtime is locked. {}",
+            crate::network::MAINNET_LOCKED_MSG
+        )));
+    }
     let row = db
         .service(&code_hash)
         .map_err(ActionError::Other)?
@@ -451,5 +462,28 @@ mod tests {
         assert_eq!(e["service_id"], id.as_str());
         assert_eq!(cfg.runtime.allowed_services, vec![id.clone()]);
         assert_eq!(Config::load(&path).unwrap().runtime.allowed_services, vec![id]);
+    }
+
+    #[test]
+    fn audit_p5_13_approval_refused_on_mainnet() {
+        let tmp = crate::test_tmp();
+        let cfg_path = tmp.path().join("csr.toml");
+        std::fs::write(&cfg_path, "network = \"mainnet\"\n").unwrap();
+        let db = Db::open_memory();
+        db.add_service("0xabc", "x", "rust").unwrap();
+        for action in [Action::Approve, Action::Enable] {
+            let mut cfg = Config::default();
+            cfg.network = "mainnet".into();
+            let e = act(&db, &mut cfg, &cfg_path, tmp.path(), "0xabc", action).unwrap_err();
+            assert!(e.message().contains("mainnet"), "{}", e.message());
+            assert!(cfg.runtime.allowed_services.is_empty());
+        }
+        let row = db.service("0xabc").unwrap().unwrap();
+        assert_eq!(row.status, NOT_APPROVED);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "network = \"mainnet\"\n");
+        // Revoking stays possible, and testnet approvals work.
+        let mut cfg = Config::default();
+        cfg.network = "mainnet".into();
+        assert!(act(&db, &mut cfg, &cfg_path, tmp.path(), "0xabc", Action::Revoke).is_ok());
     }
 }

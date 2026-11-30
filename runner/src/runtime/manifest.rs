@@ -35,8 +35,87 @@ pub struct LoadedService {
     pub manifest: Manifest,
     pub elf: Vec<u8>,
     pub data_cells: Vec<Vec<u8>>,
-    /// CKB data hash of the identity file.
+    /// CKB data hash of the program that runs.
     pub code_hash: [u8; 32],
+    /// The service ID of the code that runs (program, args and data cells). The `identity` file is display only.
+    pub service_id: [u8; 32],
+}
+
+/// The most bytes read from one manifest file.
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Where a manifest may read files from: regular files inside the manifest folder or an allowed folder, never
+/// inside a refused path (the data root, the node's P2P key file).
+#[derive(Debug, Clone, Default)]
+pub struct FileRules {
+    pub manifest_dir: PathBuf,
+    pub allow_dirs: Vec<PathBuf>,
+    pub refused: Vec<PathBuf>,
+}
+
+impl FileRules {
+    /// `manifest` is the manifest file; `allow_dirs` and `refused` are resolved here. A refused path that does
+    /// not exist yet is kept as given.
+    pub fn new(manifest: &Path, allow_dirs: &[PathBuf], refused: &[PathBuf]) -> Result<FileRules, String> {
+        let dir = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let manifest_dir = dir
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve the manifest folder {}: {e}", dir.display()))?;
+        let allow_dirs = allow_dirs
+            .iter()
+            .map(|d| d.canonicalize().map_err(|e| format!("cannot resolve --allow-dir {}: {e}", d.display())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let refused = refused
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        Ok(FileRules { manifest_dir, allow_dirs, refused })
+    }
+
+    /// Reads `path` if the rules allow it. The path is resolved first (links included), checked, and opened
+    /// without following a link; the opened file must be a regular file and the same file that was checked.
+    pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let show = path.display();
+        let real = path.canonicalize().map_err(|e| format!("cannot read {show}: {e}"))?;
+        if self.refused.iter().any(|r| real.starts_with(r)) {
+            return Err(format!("{show} is not allowed in a manifest (data root or node key)"));
+        }
+        if !(real.starts_with(&self.manifest_dir) || self.allow_dirs.iter().any(|d| real.starts_with(d))) {
+            return Err(format!(
+                "{show} is outside the manifest folder; allow its folder with --allow-dir"
+            ));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&real).map_err(|e| format!("cannot read {show}: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("cannot read {show}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{show} is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let now = std::fs::symlink_metadata(&real).map_err(|e| format!("cannot read {show}: {e}"))?;
+            if now.dev() != meta.dev() || now.ino() != meta.ino() {
+                return Err(format!("{show} changed while it was opened"));
+            }
+        }
+        let mut out = Vec::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("cannot read {show}: {e}"))?;
+        if out.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("{show} is larger than {MAX_FILE_BYTES} bytes"));
+        }
+        Ok(out)
+    }
 }
 
 impl Manifest {
@@ -83,26 +162,24 @@ impl Manifest {
         })
     }
 
+    /// Reads the files without folder rules (registering a local manifest). The `identity` file is not read.
     pub fn read_files(self) -> Result<LoadedService, String> {
-        let read =
-            |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+        self.read_with(read)
+    }
+
+    /// Reads the files under `rules` (running a manifest from somewhere else).
+    pub fn read_files_checked(self, rules: &FileRules) -> Result<LoadedService, String> {
+        self.read_with(|p| rules.read(p))
+    }
+
+    fn read_with(self, read: impl Fn(&Path) -> Result<Vec<u8>, String>) -> Result<LoadedService, String> {
         let elf = read(&self.elf)?;
-        let identity = if self.identity == self.elf {
-            elf.clone()
-        } else {
-            read(&self.identity)?
-        };
-        let data_cells = self
-            .data_cells
-            .iter()
-            .map(|p| read(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(LoadedService {
-            code_hash: ckb_hash(&identity),
-            manifest: self,
-            elf,
-            data_cells,
-        })
+        let data_cells = self.data_cells.iter().map(|p| read(p)).collect::<Result<Vec<_>, _>>()?;
+        let code_hash = ckb_hash(&elf);
+        let data_hashes: Vec<[u8; 32]> = data_cells.iter().map(|d| ckb_hash(d)).collect();
+        let service_id = crate::catalog::service_id(&code_hash, &self.args, &data_hashes);
+        Ok(LoadedService { code_hash, service_id, manifest: self, elf, data_cells })
     }
 }
 

@@ -210,6 +210,7 @@ fn check_prints_the_identity_state() {
     let run = |json: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_csr"));
         cmd.arg("--data-root").arg(dir.path()).arg("--config").arg(&cfg).arg("check");
+        cmd.arg("--check-key");
         if json {
             cmd.arg("--json");
         }
@@ -220,4 +221,11 @@ fn check_prints_the_identity_state() {
     let j: Value = serde_json::from_str(run(true).trim()).unwrap();
     assert_eq!(j["node_identity"]["state"], "proven");
     assert_no_key(&human);
+    // Without --check-key the key file is not read.
+    let plain = String::from_utf8(
+        Command::new(env!("CARGO_BIN_EXE_csr"))
+            .arg("--data-root").arg(dir.path()).arg("--config").arg(&cfg).arg("check")
+            .output().unwrap().stdout,
+    ).unwrap();
+    assert!(plain.contains("node identity: not_read"), "{plain}");
 }

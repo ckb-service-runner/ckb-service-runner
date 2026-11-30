@@ -31,13 +31,13 @@ pub struct CheckResult {
     pub report: R2Report,
 }
 
-pub async fn check(cfg: &Config) -> CheckResult {
+pub async fn check(cfg: &Config, check_key: bool) -> CheckResult {
     let client = RpcClient::new(&cfg.node.rpc_url);
     let snap = fetch_snapshot(&client).await;
     let report = evaluate(&snap, expected_chain(&cfg.network));
     let reachable = !snap.transport_error && snap.tip.is_some();
-    // Read only, dropped (and erased) at the end of the check.
-    let identity = crate::identity::ConfiguredP2pKey::load(&cfg.node.p2p_key_file)
+    // The key file is read only with `--check-key`, and erased at the end of the check.
+    let identity = crate::identity::ConfiguredP2pKey::load_if(&cfg.node.p2p_key_file, check_key)
         .status(snap.node_id.as_deref());
     let json = json!({
         "network": cfg.network,

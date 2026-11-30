@@ -146,7 +146,8 @@ Protocol details: `spec/ping-protocol.md`. The default monitor URL and key per n
 
 ## Services and jobs
 Build the example services with `bash scripts/build-services.sh`, then
-`csr service run-local --manifest services/manifests/hello-rust.toml --payload 0x0102`.
+`csr service run-local --manifest services/manifests/hello-rust.toml --allow-dir services/rust/target --payload 0x0102`
+(a temporary data root; the manifest's files must be inside its folder or an `--allow-dir` folder).
 Register with `csr service add-local --manifest PATH` or `csr service add-onchain`, manage with `csr service list|approve|revoke|enable|disable`
 or on the dashboard. `csr jobs plan --json` shows the job selection. Host interface: `spec/host-interface.md`; job cells: `spec/job-cell-standard.md`.
 

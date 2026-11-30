@@ -11,7 +11,13 @@ manifest can only be published by the lock that **owns the code cell**, so deplo
 
 * Rust or C: build a RISC-V program for CKB-VM (`bash scripts/build-services.sh` builds the examples in `services/`).
   Use the host calls of `spec/host-interface.md`. Test it locally without a chain:
-  `csr service run-local --manifest services/manifests/hello-rust.toml --payload 0x0102`.
+  `csr service run-local --manifest services/manifests/hello-rust.toml --allow-dir services/rust/target --payload 0x0102`.
+  `run-local` uses a fresh temporary data root with new keys and storage (the real one only with `--use-real-data`),
+  reads only regular files inside the manifest's folder or a folder given with `--allow-dir` (never the data root or
+  `node.p2p_key_file`), and takes the service ID from the code that runs (`identity` in a manifest is display only).
+  It is refused on mainnet while the mainnet lock is on.
+  **Third-party manifests:** a manifest names files that are read and run on your machine. Read a manifest you did not
+  write before you run it, and give `--allow-dir` only folders you trust. Never combine it with `--use-real-data`.
 * JavaScript: run it on `ckb-js-vm` (`services/vendor/ckb-js-vm`). The program is the VM, the script is a **data
   cell**, and the args tell the VM which data cell to load (`services/manifests/hello-js.toml`).
 

@@ -301,8 +301,9 @@ pub async fn run(
     }
     let set_log_level = logs::init(&net_dir.join("logs").join("csr.log"), &cfg.logging.level)?;
     let identity = Identity::load_or_create(&net_dir)?;
-    // Read now only for its peer ID; the key is read again (and erased) for each proof. Never logged.
-    let p2p_key = ConfiguredP2pKey::load(&cfg.node.p2p_key_file);
+    // Read now (for its peer ID) only when `ranking.join` is on, i.e. when proofs are due; the key is read again
+    // (and erased) for each proof. Never logged.
+    let p2p_key = ConfiguredP2pKey::load_if(&cfg.node.p2p_key_file, cfg.ranking.join);
     let identity_status = p2p_key.status(first.snap.node_id.as_deref());
     let db = Db::open(&net_dir.join("csr.db"))?;
     let monitor = Arc::new(Monitor::new(data_root.clone()));
@@ -356,6 +357,7 @@ pub async fn run(
         "off" => tracing::info!(
             "node identity: off (node.p2p_key_file not set; monitors will not rank the node once they require the proof)"
         ),
+        "not_read" => tracing::info!("node identity: key file not read (ranking.join is off)"),
         "proven" | "unknown" => tracing::info!(
             "node identity: P2P key loaded ({})",
             identity_status.state

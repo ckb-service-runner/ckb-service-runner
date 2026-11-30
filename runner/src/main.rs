@@ -94,6 +94,9 @@ enum Command {
     Check {
         #[arg(long)]
         json: bool,
+        /// Also read the node's P2P key file to derive its peer ID (the key is read only for this)
+        #[arg(long)]
+        check_key: bool,
     },
     /// Inspect the configured node
     Detect {
@@ -318,6 +321,12 @@ enum ServiceAction {
         /// Job payload as 0x-prefixed hex
         #[arg(long)]
         payload: String,
+        /// Use the real keys and storage instead of a temporary data root (trusted manifests only)
+        #[arg(long)]
+        use_real_data: bool,
+        /// A folder besides the manifest folder that the manifest's files may come from (repeatable)
+        #[arg(long = "allow-dir")]
+        allow_dir: Vec<PathBuf>,
         #[arg(long)]
         max_cycles: Option<u64>,
         #[arg(long)]
@@ -679,7 +688,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Command::Check { json } => {
+        Command::Check { json, check_key } => {
             let cfg = match load_config(&cli) {
                 Ok(c) => c,
                 Err(e) => {
@@ -687,7 +696,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let res = runtime().block_on(node::check(&cfg));
+            let res = runtime().block_on(node::check(&cfg, *check_key));
             if *json {
                 println!("{}", res.json);
             } else {
@@ -984,6 +993,8 @@ fn main() -> ExitCode {
                 ServiceAction::RunLocal {
                     manifest,
                     payload,
+                    use_real_data,
+                    allow_dir,
                     max_cycles,
                     max_memory_mb,
                     max_wall_seconds,
@@ -998,6 +1009,8 @@ fn main() -> ExitCode {
                 }
             };
             let args = service::RunLocalArgs {
+                use_real_data: *use_real_data,
+                allow_dirs: allow_dir,
                 manifest,
                 payload,
                 max_cycles: *max_cycles,
