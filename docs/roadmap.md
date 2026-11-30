@@ -95,12 +95,26 @@ Contracts (one testnet redeploy; old testnet cells keep the old code)
 - [ ] Config cell: clock bounded by a header dep; decide and document whether its lock may change
 - [ ] One tip output per job, so jobs under two job-lock versions cannot share a tip
 
+Ping listener and monitor client
+- [ ] One size-limited reader for all monitor and node RPC answers (Content-Length check, chunked read), typed parsing
+      with list and text limits; random delay and back-off before the first check-in
+- [ ] Ping listener: header and whole-body timeouts, connection limits when accepted (total and per address), 4 KiB body limit
+- [ ] Rate limit rebuilt: fixed-size record per address, rejected requests not stored, monitor challenges counted per
+      monitor key after the signature check, optional trusted-proxy setting
+- [ ] Outbound: after a check-in, answer only a challenge signed by that same monitor
+- [ ] Addresses passed to the node's `add_node` must be public IP addresses
+- [ ] Text from the monitor: known error codes only, control characters escaped, log entries limited; log rotation
+      enforces its size limit
+- [ ] Overflow-safe challenge time check; inbound requests refused when inbound mode or ranking is off
+- [ ] Update download: small limits for `SHA256SUMS` and signature, signature checked before the program is downloaded
+
 Monitor protocol (with the monitor repository)
-- [ ] Signed attestation request with stake, monitor, time and nonce; node-identity proof names its monitor
+- [ ] One new protocol version: signed attestation request (stake, monitor, time, nonce); node-identity proof, check-in and
+      answer name the monitor; challenges name the runner (network, peer ID, service key, mode); end date for v1
 
 Dependencies and release
 - [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
-- [ ] Items from the remaining review passes (ping and monitor client, settlement, installers and update) are added here when those passes are done
+- [ ] Items from the remaining review passes (settlement, installers and update) are added here when those passes are done
 - [ ] Publish the review report with the 0.7.1 release
 
 ## Runner release 0.7.0: security hardening (merged 27 Nov 2026, release pending)
