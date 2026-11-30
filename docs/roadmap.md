@@ -28,6 +28,22 @@ Runner wallet
 - [ ] One wallet transaction journal shared by the daemon and the CLI, with a lock between processes: inputs stay
       reserved until a transaction is committed or definitely rejected; replaced payments are shown to the operator
 
+- [ ] Before signing, verify every input against the transaction that created it (hash computed locally) and take its
+      capacity, lock, type and data from there; absolute fee limit on verified capacities (wallet, registration, jobs,
+      `csr service publish`)
+
+Node checks (R2)
+- [ ] Tip age limit (and no timestamps in the future) before a node counts as Synced; `best_known` below the tip treated
+      as a wrong answer
+- [ ] Genesis hash of testnet and mainnet checked at each connection and after an outage
+- [ ] Whole-poll time limit; Synced results expire; holds read again after waiting for the wallet lock and before a run
+- [ ] Keeper makes no final decisions (job lost, cell spent) and the consumed-cell watch deletes nothing unless the node is
+      currently Synced on the right chain
+- [ ] One shared node client; a changed RPC URL takes effect only after a restart
+- [ ] Size limit on node RPC answers; RPC URL limited to `127.0.0.1` / `[::1]`; installers prefer the RPC from the node's
+      `ckb.toml`
+- [ ] Docs: R2 protects an honest operator and is not a remote proof of a full node
+
 Dashboard and password
 - [ ] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
       and change only the requested fields (lock between processes)
@@ -84,8 +100,7 @@ Monitor protocol (with the monitor repository)
 
 Dependencies and release
 - [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
-- [ ] Items from the remaining review passes (ping and monitor client, settlement, installers and update,
-      full-node checks) are added here when those passes are done
+- [ ] Items from the remaining review passes (ping and monitor client, settlement, installers and update) are added here when those passes are done
 - [ ] Publish the review report with the 0.7.1 release
 
 ## Runner release 0.7.0: security hardening (merged 27 Nov 2026, release pending)
