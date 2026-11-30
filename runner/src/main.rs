@@ -15,6 +15,7 @@ mod network;
 mod node;
 mod password;
 mod ping;
+mod presign;
 mod publish;
 mod registry;
 mod renew;
@@ -23,6 +24,8 @@ mod run;
 mod runtime;
 mod service;
 mod storage;
+#[cfg(test)]
+mod testnode;
 mod update;
 mod verify;
 mod wallet;

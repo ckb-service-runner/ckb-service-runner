@@ -544,10 +544,6 @@ impl Keeper {
                             "the transaction skeleton is not a molecule Transaction"
                         })?),
                     };
-                let skeleton_input_capacity = match &skeleton {
-                    Some(t) => self.chain.inputs_capacity(t).await?,
-                    None => 0,
-                };
                 let refund_lock = match self.refund_lock(st, &e.job).await {
                     Ok(l) => l,
                     Err(err) if e.job.remaining_runs <= 1 => return Err(err),
@@ -568,9 +564,8 @@ impl Keeper {
                     remaining_runs: e.job.remaining_runs,
                     refund_lock,
                     skeleton,
-                    skeleton_input_capacity,
                 };
-                self.chain.build_run(&ctx, &run)
+                self.chain.build_run(&ctx, &run).await
             }
             .await;
             let built = match built {
@@ -866,3 +861,137 @@ pub fn sweep_given_up(sent_block: u64, tip: u64) -> bool {
 #[cfg(test)]
 #[path = "../../acceptance/aiworker-csr-keeper-robustness/keeper_robustness_tests.rs"]
 mod aiworker_keeper_robustness_tests;
+
+#[cfg(test)]
+mod audit_presign_tests {
+    use crate::chain::CKB;
+    use crate::testnode::{cap, hx, job_data, key, output, rig, script_json, Rig};
+    use serde_json::json;
+
+    const TIP: u64 = CKB;
+    const MAX_FEE: u64 = 10_000_000;
+
+    fn capacity(n: u64) -> serde_json::Value {
+        json!(format!("0x{n:x}"))
+    }
+
+    /// The tick ran the service, but no settlement was signed or sent.
+    async fn assert_run_not_settled(r: &Rig) {
+        r.tick().await.unwrap();
+        assert!(r.sent().is_empty());
+        let runs = r.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, super::FAILED, "{}", runs[0].1);
+        assert!(runs[0].1.contains("nothing is signed"), "{}", runs[0].1);
+    }
+
+    #[tokio::test]
+    async fn audit_p5_1_fake_job_cell_not_settled() {
+        let (real_wallet, real_job) = (100_000 * CKB, 200 * CKB);
+        let (claimed_wallet, hidden) = (61 * CKB, 99_939 * CKB);
+        let (_, other) = key(0x42);
+        let data = job_data(TIP, MAX_FEE, 70_000_000, 5000, &other, 1);
+
+        // The listed cells differ from their creating transactions: the job cell and, unless
+        // `honest_wallet`, also the wallet cell.
+        for honest_wallet in [false, true] {
+            let r = rig().await;
+            r.add_registration(&r.registration());
+            let wallet = r.add_wallet(real_wallet);
+            let shown = r.job_output(real_job + hidden);
+            {
+                let mut w = r.w.lock().unwrap();
+                let hash = w.create(&[(output(real_job, &other, None), vec![])]);
+                w.list(&hash, 0, &shown, &data);
+                if !honest_wallet {
+                    w.listed(&wallet)["output"]["capacity"] = capacity(claimed_wallet);
+                }
+            }
+            if honest_wallet {
+                assert_run_not_settled(&r).await;
+            } else {
+                assert!(r.tick().await.unwrap_err().contains("nothing is signed"));
+                assert!(r.sent().is_empty() && r.runs().iter().all(|x| x.0 != super::SUBMITTING));
+            }
+        }
+
+        // Only the lock of the job cell differs.
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(real_wallet);
+        let shown = r.job_output(real_job);
+        let real = output(real_job, &other, shown.type_().to_opt().as_ref());
+        {
+            let mut w = r.w.lock().unwrap();
+            let hash = w.create(&[(real, data.clone())]);
+            w.list(&hash, 0, &shown, &data);
+        }
+        assert_run_not_settled(&r).await;
+
+        // Control: a real job with the same terms is settled.
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(real_wallet);
+        r.add_job(real_job, &data, &other);
+        r.tick().await.unwrap();
+        assert_eq!(r.sent().len(), 1, "{:?}", r.runs());
+        assert_eq!(r.runs()[0].0, super::SUBMITTING);
+    }
+
+    #[tokio::test]
+    async fn audit_p5_1_settlement_outputs_match_verified_inputs() {
+        let (wallet, job) = (100_000 * CKB, 600 * CKB);
+        let (_, creator) = key(0x42);
+        for runs in [1u32, 2] {
+            let data = job_data(TIP, MAX_FEE, 70_000_000, 5000, &creator, runs);
+
+            let r = rig().await;
+            r.add_registration(&r.registration());
+            let wallet_op = r.add_wallet(wallet);
+            let job_op = r.add_job(job, &data, &creator);
+            r.tick().await.unwrap();
+            let sent = r.sent();
+            assert_eq!(sent.len(), 1, "{:?}", r.runs());
+            let inputs: Vec<String> = sent[0]["inputs"].as_array().unwrap().iter()
+                .map(|i| format!("{}:0", i["previous_output"]["tx_hash"].as_str().unwrap()))
+                .collect();
+            assert_eq!(inputs, [wallet_op, job_op]);
+            let outs = sent[0]["outputs"].as_array().unwrap();
+            assert_eq!(outs.len(), 2);
+            // The wallet grows by exactly the tip; the job pays the tip and the fee, nothing else.
+            assert_eq!(outs[0]["lock"], script_json(&r.runner_lock));
+            assert!(outs[0]["type"].is_null());
+            assert_eq!(cap(&outs[0]), wallet + TIP);
+            let fee = job - TIP - cap(&outs[1]);
+            assert!(fee > 0 && fee <= MAX_FEE, "{fee}");
+            if runs == 1 {
+                assert_eq!(outs[1]["lock"], script_json(&creator));
+                assert!(outs[1]["type"].is_null());
+                assert_eq!(sent[0]["outputs_data"][1], "0x");
+            } else {
+                let real = r.job_output(1);
+                assert_eq!(outs[1]["lock"], script_json(&real.lock()));
+                let next = job_data(TIP, MAX_FEE, 70_000_000, 5000, &creator, 1);
+                assert_eq!(sent[0]["outputs_data"][1], json!(hx(next)));
+            }
+
+            // The same real job, but the node reports another capacity for it.
+            for shown in [job + 1000 * CKB, job - 100 * CKB] {
+                let r = rig().await;
+                r.add_registration(&r.registration());
+                r.add_wallet(wallet);
+                let op = r.add_job(job, &data, &creator);
+                r.w.lock().unwrap().listed(&op)["output"]["capacity"] = capacity(shown);
+                assert_run_not_settled(&r).await;
+            }
+            // The data that ran must be the data of the verified cell.
+            let r = rig().await;
+            r.add_registration(&r.registration());
+            r.add_wallet(wallet);
+            let op = r.add_job(job, &data, &creator);
+            let other = job_data(50 * CKB, MAX_FEE, 70_000_000, 5000, &creator, runs);
+            r.w.lock().unwrap().listed(&op)["output_data"] = json!(hx(other));
+            assert_run_not_settled(&r).await;
+        }
+    }
+}

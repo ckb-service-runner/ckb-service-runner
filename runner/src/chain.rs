@@ -7,6 +7,7 @@
 use crate::config::Config;
 use crate::node::r2::expected_chain;
 use crate::node::rpc::{hex_u64, RpcClient, RpcError};
+use crate::presign;
 use ckb_hash::blake2b_256;
 use ckb_jsonrpc_types as json;
 use ckb_types::{
@@ -143,17 +144,50 @@ pub(crate) fn out_point_from(tx_hash: &str, index: u32) -> Result<OutPoint, Stri
         .build())
 }
 
+/// A cell as the node's indexer reports it. It is only a claim: before a key signs, `verified_claim` replaces
+/// it by the verified cell.
 #[derive(Clone)]
 pub struct Cell {
     pub out_point: OutPoint,
     pub capacity: u64,
     pub lock: Script,
+    pub type_: Option<Script>,
     pub data: Vec<u8>,
+}
+
+impl Cell {
+    /// A plain cell (no type, no data) with exactly this lock.
+    pub(crate) fn is_plain(&self, lock: &Script) -> bool {
+        self.lock == *lock && self.type_.is_none() && self.data.is_empty()
+    }
+}
+
+/// The verified cell at `c.out_point`. A report that differs from it is an error, so that nothing is built on
+/// answers of a node that contradicts itself.
+pub(crate) async fn verified_claim(
+    rpc: &RpcClient,
+    c: &Cell,
+) -> Result<presign::VerifiedCell, String> {
+    let v = presign::verify(rpc, &c.out_point).await?;
+    if v.capacity() != c.capacity
+        || v.lock() != c.lock
+        || v.type_() != c.type_
+        || v.data().as_ref() != c.data.as_slice()
+    {
+        return Err(format!(
+            "the node reports the cell {} differently from the transaction that created it; nothing is \
+             signed (check the node behind node.rpc_url)",
+            out_point_str(&c.out_point)
+        ));
+    }
+    Ok(v)
 }
 
 pub(crate) fn parse_cell(c: &Value) -> Result<Cell, String> {
     let lock: json::Script =
         serde_json::from_value(c["output"]["lock"].clone()).map_err(|e| e.to_string())?;
+    let type_: Option<json::Script> =
+        serde_json::from_value(c["output"]["type"].clone()).map_err(|e| e.to_string())?;
     Ok(Cell {
         out_point: out_point_from(
             c["out_point"]["tx_hash"].as_str().unwrap_or(""),
@@ -161,6 +195,7 @@ pub(crate) fn parse_cell(c: &Value) -> Result<Cell, String> {
         )?,
         capacity: hex_u64(&c["output"]["capacity"]).ok_or("bad cell capacity")?,
         lock: lock.into(),
+        type_: type_.map(Into::into),
         data: c["output_data"]
             .as_str()
             .map(|d| hex::decode(d.trim_start_matches("0x")).unwrap_or_default())
@@ -331,8 +366,34 @@ fn parse_deployments(text: &str, source: &str) -> Result<Deployments, String> {
     Ok(d)
 }
 
-/// Cell dep of the secp256k1_blake160 dep group (found in the genesis block).
-pub(crate) async fn secp_dep_of(rpc: &RpcClient) -> Result<CellDep, String> {
+/// Transaction 1 of the testnet genesis block; output 0 is the secp256k1_blake160_sighash_all dep group.
+const TESTNET_SECP_DEP_GROUP: H256 =
+    h256!("0xf8de3bb47d055cdf460d93a2a6e1b05f7432f9777c8c474abf4eec1d4aee5d37");
+/// Transaction 1 of the mainnet genesis block; output 0 is the secp256k1_blake160_sighash_all dep group.
+const MAINNET_SECP_DEP_GROUP: H256 =
+    h256!("0x71a7ba8fc96349fea0ed3a5c47992e3b4084b031a42264a018e0072e8172e46c");
+
+fn dep_group(tx_hash: packed::Byte32, index: u32) -> CellDep {
+    CellDep::new_builder()
+        .out_point(
+            OutPoint::new_builder()
+                .tx_hash(tx_hash)
+                .index(Pack::<packed::Uint32>::pack(&index))
+                .build(),
+        )
+        .dep_type(packed::Byte::new(DepType::DepGroup as u8))
+        .build()
+}
+
+/// Cell dep of the secp256k1_blake160 dep group: built in for testnet and mainnet (the node is not asked).
+/// Every devnet has its own genesis block, so there it is found in that block.
+pub(crate) async fn secp_dep_of(rpc: &RpcClient, network: &str) -> Result<CellDep, String> {
+    match network {
+        "testnet" => return Ok(dep_group(TESTNET_SECP_DEP_GROUP.pack(), 0)),
+        "mainnet" => return Ok(dep_group(MAINNET_SECP_DEP_GROUP.pack(), 0)),
+        "devnet" => {}
+        other => return Err(format!("no secp256k1_blake160 dep group is known for {other}")),
+    }
     let call = |m: &'static str, p: Value| async move {
         rpc.call(m, p).await.map_err(|e| format!("{m}: {e}"))
     };
@@ -354,14 +415,8 @@ pub(crate) async fn secp_dep_of(rpc: &RpcClient) -> Result<CellDep, String> {
                     continue;
                 };
                 if script_hash(&Script::from(ty)) == SIGHASH_CODE_HASH {
-                    let op = OutPoint::new_builder()
-                        .tx_hash(tx.hash.pack())
-                        .index(Pack::<packed::Uint32>::pack(&(i as u32)))
-                        .build();
-                    return Ok(CellDep::new_builder()
-                        .out_point(op)
-                        .dep_type(packed::Byte::new(DepType::DepGroup as u8))
-                        .build());
+                    let hash = packed::Transaction::from(tx.inner.clone()).calc_tx_hash();
+                    return Ok(dep_group(hash, i as u32));
                 }
             }
         }
@@ -419,6 +474,17 @@ struct Out {
 }
 
 impl Out {
+    fn cell(&self) -> presign::Output {
+        (
+            CellOutput::new_builder()
+                .capacity(Pack::<packed::Uint64>::pack(&self.cap))
+                .lock(self.lock.clone())
+                .type_(self.type_.clone().pack())
+                .build(),
+            self.data.clone(),
+        )
+    }
+
     fn plain(lock: Script, cap: u64) -> Out {
         Out {
             lock,
@@ -732,13 +798,28 @@ pub fn refresh_registry_data(existing: &[u8], attestation: &Value) -> Result<Vec
     Ok(new.encode())
 }
 
-/// Signs the sighash group made of inputs `0..group` (runner wallet cells) with the service key. Witness 0
-/// keeps its other fields (the consent in `output_type` is covered by the signature).
+/// Signs the sighash group made of inputs `0..group` with `key`. Only a transaction that passed
+/// `presign::check` can be signed, and only if the verified lock of exactly these inputs is the lock of `key`.
+/// Witness 0 keeps its other fields (the consent in `output_type` is covered by the signature).
 pub(crate) fn sign_wallet_inputs(
-    tx: &TransactionView,
+    checked: &presign::Checked,
     group: usize,
     key: &secp256k1::SecretKey,
 ) -> Result<TransactionView, String> {
+    let tx = checked.tx();
+    let pubkey = secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), key);
+    let own = sighash_lock(&blake2b_256(pubkey.serialize())[..20]);
+    if group == 0 || group > checked.inputs().len() {
+        return Err("there is no input to sign".into());
+    }
+    for (i, cell) in checked.inputs().iter().enumerate() {
+        if (cell.lock() == own) != (i < group) {
+            return Err(format!(
+                "input {i} ({}): its verified lock does not fit the signature of this key; nothing is signed",
+                out_point_str(cell.out_point())
+            ));
+        }
+    }
     let mut witnesses: Vec<Bytes> = tx.witnesses().into_iter().map(|w| w.raw_data()).collect();
     let n_inputs = tx.inputs().len();
     while witnesses.len() < n_inputs {
@@ -965,14 +1046,31 @@ impl Chain {
         Err("get_cells: more than 320 pages of cells, the list would be incomplete".into())
     }
 
-    /// Cells without type script and data under a lock.
+    /// Cells without type script and data under exactly this lock; any other cell in the answer is dropped.
     async fn plain_cells(&self, lock: &Script) -> Result<Vec<Cell>, String> {
-        self.get_cells(json!({
-            "script": json::Script::from(lock.clone()),
-            "script_type": "lock",
-            "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
-        }))
-        .await
+        let mut cells = self
+            .get_cells(json!({
+                "script": json::Script::from(lock.clone()),
+                "script_type": "lock",
+                "script_search_mode": "exact",
+                "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
+            }))
+            .await?;
+        cells.retain(|c| c.is_plain(lock));
+        Ok(cells)
+    }
+
+    /// Cells with exactly this type script; any other cell in the answer is dropped.
+    async fn cells_of_type(&self, type_: &Script) -> Result<Vec<Cell>, String> {
+        let mut cells = self
+            .get_cells(json!({
+                "script": json::Script::from(type_.clone()),
+                "script_type": "type",
+                "script_search_mode": "exact",
+            }))
+            .await?;
+        cells.retain(|c| c.type_.as_ref() == Some(type_));
+        Ok(cells)
     }
 
     pub async fn runner_cells(&self) -> Result<Vec<Cell>, String> {
@@ -995,9 +1093,9 @@ impl Chain {
         sum_capacity(self.runner_cells().await?.iter().map(|c| c.capacity))
     }
 
-    /// Cell dep of the secp256k1_blake160 dep group (found in the genesis block).
+    /// Cell dep of the secp256k1_blake160 dep group.
     async fn secp_dep(&self) -> Result<CellDep, String> {
-        secp_dep_of(&self.rpc).await
+        secp_dep_of(&self.rpc, &self.network).await
     }
 
     /// The refusal when the runner wallet cannot pay a transaction.
@@ -1015,11 +1113,12 @@ impl Chain {
 
     /// Builds and signs a runner wallet transaction: inputs `[runner wallet cells…, extra…]`, outputs
     /// `[fixed…, wallet change]`. The wallet pays what the outputs need beyond the extra inputs, plus the fee,
-    /// and keeps at least 61 CKB. `stake_dep` becomes `cell_deps[0]`; `consent` goes into
+    /// and keeps at least 61 CKB. All amounts come from verified cells, and `presign::check` accepts the finished
+    /// transaction before it is signed. `stake_dep` becomes `cell_deps[0]`; `consent` goes into
     /// `WitnessArgs.output_type` of witness 0 (output 0 is then the registry cell).
     async fn wallet_tx(
         &self,
-        extra: Vec<Cell>,
+        extra: Vec<presign::Input>,
         fixed: Vec<Out>,
         mut deps: Vec<CellDep>,
         stake_dep: Option<CellDep>,
@@ -1036,30 +1135,31 @@ impl Chain {
         }
         let owner = &self.runner_lock;
         let change_min = occupied(owner, None, 0);
-        let in_extra = sum_capacity(extra.iter().map(|c| c.capacity))?;
+        let in_extra = sum_capacity(extra.iter().map(|i| i.cell.capacity()))?;
         let out_fixed = sum_capacity(fixed.iter().map(|o| o.cap))?;
         let need = sum_capacity([out_fixed, FEE_RESERVE, change_min])?.saturating_sub(in_extra);
         let cells = self.runner_cells().await?;
         let total = sum_capacity(cells.iter().map(|c| c.capacity))?;
-        let mut picked: Vec<Cell> = Vec::new();
+        let mut picked: Vec<presign::Input> = Vec::new();
         let mut have = 0u64;
         for c in cells {
             if !picked.is_empty() && have >= need {
                 break;
             }
+            let input = self.wallet_input(verified_claim(&self.rpc, &c).await?)?;
             have = have
-                .checked_add(c.capacity)
+                .checked_add(input.cell.capacity())
                 .ok_or("capacity sum overflows")?;
-            picked.push(c);
+            picked.push(input);
         }
         if picked.is_empty() || have < need {
             return Err(self.wallet_short(total, need.max(change_min)));
         }
         let group = picked.len();
-        let inputs: Vec<CellInput> = picked
+        let all: Vec<presign::Input> = picked.into_iter().chain(extra).collect();
+        let inputs: Vec<CellInput> = all
             .iter()
-            .chain(&extra)
-            .map(|c| CellInput::new(c.out_point.clone(), 0))
+            .map(|i| CellInput::new(i.cell.out_point().clone(), 0))
             .collect();
         let mut witnesses = vec![Bytes::new(); inputs.len()];
         witnesses[0] = WitnessArgs::new_builder()
@@ -1067,22 +1167,17 @@ impl Chain {
             .output_type(consent.map(Bytes::from).pack())
             .build()
             .as_bytes();
+        let outputs = |change: u64| -> Vec<presign::Output> {
+            let change_out = Out::plain(owner.clone(), change);
+            fixed.iter().chain([&change_out]).map(Out::cell).collect()
+        };
         let build = |change: u64| -> TransactionView {
             let mut b = TransactionBuilder::default()
                 .cell_deps(deps.clone())
                 .inputs(inputs.clone())
                 .witnesses(witnesses.iter().map(|w| w.pack()).collect::<Vec<_>>());
-            let change_out = Out::plain(owner.clone(), change);
-            for o in fixed.iter().chain([&change_out]) {
-                b = b
-                    .output(
-                        CellOutput::new_builder()
-                            .capacity(Pack::<packed::Uint64>::pack(&o.cap))
-                            .lock(o.lock.clone())
-                            .type_(o.type_.clone().pack())
-                            .build(),
-                    )
-                    .output_data(o.data.pack());
+            for (o, d) in outputs(change) {
+                b = b.output(o).output_data(d.pack());
             }
             b.build()
         };
@@ -1091,12 +1186,45 @@ impl Chain {
             .and_then(|v| v.checked_sub(out_fixed))
             .ok_or("capacity sum overflows")?;
         // 2 shannons per byte (the node's minimum is 1) plus a constant.
-        let fee = (build(gross).data().as_slice().len() as u64).saturating_mul(2).saturating_add(1000);
+        let fee = (build(gross).data().as_slice().len() as u64)
+            .saturating_mul(2)
+            .saturating_add(1000);
         let change = gross.saturating_sub(fee);
         if change < change_min {
             return Err(self.wallet_short(total, need.max(change_min).saturating_add(fee)));
         }
-        sign_wallet_inputs(&build(change), group, key)
+        let checked = presign::check(build(change), all, &outputs(change), None)?;
+        sign_wallet_inputs(&checked, group, key)
+    }
+
+    /// The cell as a wallet input: exactly the runner lock, no type, no data.
+    fn wallet_input(&self, cell: presign::VerifiedCell) -> Result<presign::Input, String> {
+        presign::Input::new(
+            cell,
+            presign::Role::plain("runner wallet cell", &self.runner_lock),
+        )
+    }
+
+    /// The registration as a transaction input: verified, exactly the registry type, one of the locks of a
+    /// runner-owned registration, and this runner's service key in its data.
+    async fn registry_input(&self, cell: &Cell) -> Result<presign::Input, String> {
+        let v = verified_claim(&self.rpc, cell).await?;
+        let op = out_point_str(v.out_point());
+        let lock = self
+            .runner_owned_locks()
+            .into_iter()
+            .find(|l| *l == v.lock())
+            .ok_or_else(|| format!("the registry cell {op} is not owned by the runner wallet"))?;
+        if parse_registry_data(v.data()).is_none_or(|r| r.service_pubkey != self.service_pubkey) {
+            return Err(format!("the registry cell {op} is not of this runner's service key"));
+        }
+        let role = presign::Role::Exact {
+            name: "registration",
+            lock,
+            type_: Some(self.registry_type()),
+            data: None,
+        };
+        presign::Input::new(v, role)
     }
 
     /// Broadcasts a transaction CSR built; the error carries the node's message.
@@ -1140,14 +1268,11 @@ impl Chain {
     /// Reads up to 200 pages; `complete` is false when the cursor had not ended by then.
     pub async fn job_cells(&self) -> Result<JobCells, String> {
         self.wait_indexer().await?;
-        let lock = Script::new_builder()
-            .code_hash(self.job_lock.code_hash.pack())
-            .hash_type(packed::Byte::new(self.job_lock.hash_type as u8))
-            .args(Bytes::copy_from_slice(&self.registry_type_hash).pack())
-            .build();
+        let lock = self.job_lock_script();
         let key = json!({
-            "script": json::Script::from(lock),
+            "script": json::Script::from(lock.clone()),
             "script_type": "lock",
+            "script_search_mode": "exact",
             "with_data": true,
         });
         let mut out = Vec::new();
@@ -1173,6 +1298,9 @@ impl Chain {
                     continue;
                 }
                 let cell = parse_cell(c)?;
+                if cell.lock != lock {
+                    continue;
+                }
                 out.push(RawJob {
                     outpoint: out_point_str(&cell.out_point),
                     service_code_hash: hx(&args),
@@ -1203,12 +1331,7 @@ impl Chain {
 
     /// The monitor config cell (found by its type script, `csr-config-type` since v3) and its `clock_ms`.
     async fn config_cell(&self) -> Result<(Cell, u64), String> {
-        let cells = self
-            .get_cells(json!({
-                "script": json::Script::from(self.config_type.clone()),
-                "script_type": "type",
-            }))
-            .await?;
+        let cells = self.cells_of_type(&self.config_type).await?;
         let cell = cells
             .into_iter()
             .next()
@@ -1222,12 +1345,7 @@ impl Chain {
 
     /// Registry cells of this service key; the one with the latest attestation wins (audit F8).
     async fn registry_cell(&self) -> Result<Option<(Cell, RegistryData)>, String> {
-        let cells = self
-            .get_cells(json!({
-                "script": json::Script::from(self.registry_type()),
-                "script_type": "type",
-            }))
-            .await?;
+        let cells = self.cells_of_type(&self.registry_type()).await?;
         let mine = &self.service_pubkey;
         Ok(cells
             .into_iter()
@@ -1298,15 +1416,15 @@ impl Chain {
         self.dual.script(&args)
     }
 
-    /// The cell's lock is a dual lock owned by the runner wallet (32-byte args, or `runner ‖ runner`).
-    fn is_runner_owned(&self, lock: &Script) -> bool {
+    /// The dual locks owned by the runner wallet: 32-byte args, or `runner ‖ runner`.
+    fn runner_owned_locks(&self) -> [Script; 2] {
         let h = self.runner_lock_hash();
-        let args = lock.args().raw_data();
-        let owned = args.as_ref() == h.as_bytes()
-            || (args.len() == 64 && args[..32] == *h.as_bytes() && args[32..] == *h.as_bytes());
-        owned
-            && lock.code_hash().as_slice() == self.dual.code_hash.as_bytes()
-            && lock.hash_type() == packed::Byte::new(self.dual.hash_type as u8)
+        let h = h.as_bytes();
+        [self.dual.script(h), self.dual.script(&[h, h].concat())]
+    }
+
+    fn is_runner_owned(&self, lock: &Script) -> bool {
+        self.runner_owned_locks().contains(lock)
     }
 
     /// The stake as a live, valid deposit: `(out point, lock args of its sighash owner)`.
@@ -1346,31 +1464,10 @@ impl Chain {
         }))
     }
 
-    /// Registers this node with `stake` and the stake owner's `consent` signature (`spec/registry.md` §9):
-    /// creates the runner-owned registry cell, or updates the existing one (new stake and attestation).
-    /// Paid from and signed by the runner wallet.
-    pub async fn register_create(
-        &self,
-        attestation: &Value,
-        stake: &str,
-        consent: &str,
-    ) -> Result<Value, String> {
-        let polled = crate::node::poll(&self.rpc, &self.network).await;
-        if polled.report.state != crate::node::r2::R2State::Synced {
-            return Err(format!(
-                "the node is not synced (R2: {}); registration needs a synced node",
-                polled.report.state.as_str()
-            ));
-        }
-        if !self.v3 {
-            return Err(
-                "this network's CSR deployment is still contracts v2; the runner registers only with \
-                 the v3 contracts (Registry v3, CSR-ATTEST-v2). Wait for the v3 redeployment and \
-                 update the runner (docs/install.md, \"Testnet migration to contracts v3\")"
-                    .into(),
-            );
-        }
-        let att = Attestation::parse(attestation)?;
+    /// The rules the registry sets for an attestation: this service key, network and registry deployment, not
+    /// expired, at most `MAX_ATTESTATION_LIFETIME_MS` beyond the monitor clock, and signed by the monitor key
+    /// of the config cell.
+    fn check_attestation(&self, att: &Attestation, config: &Cell, clock: u64) -> Result<(), String> {
         if att.pubkey != self.service_pubkey {
             return Err("the attestation is for a different service key".into());
         }
@@ -1388,7 +1485,6 @@ impl Chain {
                 hx(&self.registry_type_hash)
             ));
         }
-        let (config, clock) = self.config_cell().await?;
         if att.expiry_ms <= clock {
             return Err("the attestation has expired".into());
         }
@@ -1416,6 +1512,36 @@ impl Chain {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    /// Registers this node with `stake` and the stake owner's `consent` signature (`spec/registry.md` §9):
+    /// creates the runner-owned registry cell, or updates the existing one (new stake and attestation).
+    /// Paid from and signed by the runner wallet.
+    pub async fn register_create(
+        &self,
+        attestation: &Value,
+        stake: &str,
+        consent: &str,
+    ) -> Result<Value, String> {
+        let polled = crate::node::poll(&self.rpc, &self.network).await;
+        if polled.report.state != crate::node::r2::R2State::Synced {
+            return Err(format!(
+                "the node is not synced (R2: {}); registration needs a synced node",
+                polled.report.state.as_str()
+            ));
+        }
+        if !self.v3 {
+            return Err(
+                "this network's CSR deployment is still contracts v2; the runner registers only with \
+                 the v3 contracts (Registry v3, CSR-ATTEST-v2). Wait for the v3 redeployment and \
+                 update the runner (docs/install.md, \"Testnet migration to contracts v3\")"
+                    .into(),
+            );
+        }
+        let att = Attestation::parse(attestation)?;
+        let (config, clock) = self.config_cell().await?;
+        self.check_attestation(&att, &config, clock)?;
         let (stake_point, owner) = self.checked_stake(stake).await?;
         if att.stake != stake_point.as_slice() {
             return Err(format!(
@@ -1450,6 +1576,10 @@ impl Chain {
             .await?
             .filter(|(c, _)| self.is_runner_owned(&c.lock))
             .map(|(c, _)| c);
+        let existing = match existing {
+            Some(c) => Some(self.registry_input(&c).await?),
+            None => None,
+        };
         let type_ = self.registry_type();
         let data = Bytes::from(
             att.registry_v3(&self.runner_lock_hash(), &self.endpoint)?
@@ -1525,28 +1655,18 @@ impl Chain {
                     .into(),
             );
         }
-        // Keep the cell's own lock (32- or 64-byte dual-lock args).
-        let lock = cell.lock.clone();
         let att = Attestation::parse(attestation)?;
-        if att.registry_type_hash != self.registry_type_hash.as_slice() {
-            return Err(format!(
-                "the attestation is for another registry deployment (registry_type_hash {}, this \
-                 deployment {})",
-                hx(att.registry_type_hash),
-                hx(&self.registry_type_hash)
-            ));
-        }
-        if Some(att.network) != network_id(&self.network) {
-            return Err(format!(
-                "the attestation is for another network, this node is on {}",
-                self.network
-            ));
-        }
         let (config, clock) = self.config_cell().await?;
-        if att.expiry_ms <= clock {
-            return Err("the attestation has expired".into());
-        }
-        let data = Bytes::from(refresh_registry_data(&cell.data, attestation)?);
+        self.check_attestation(&att, &config, clock)?;
+        let input = self.registry_input(&cell).await?;
+        // Keep the cell's own lock (32- or 64-byte dual-lock args) and, from the verified data, its identity,
+        // stake and prekeys. The payout and the endpoint are always the local ones.
+        let lock = input.cell.lock();
+        let renewed = refresh_registry_data(input.cell.data(), attestation)?;
+        let mut reg = RegistryV3::decode(&renewed).ok_or("the renewed registration is malformed")?;
+        reg.payout_lock_hash = self.runner_lock_hash().0;
+        reg.endpoint = self.endpoint.clone();
+        let data = Bytes::from(reg.encode());
         let type_ = self.registry_type();
         let cap = occupied(&lock, Some(&type_), data.len());
         let registry = Out {
@@ -1561,7 +1681,7 @@ impl Chain {
             self.dual.cell_dep(),
         ];
         let tx = self
-            .wallet_tx(vec![cell], vec![registry], deps, None, None)
+            .wallet_tx(vec![input], vec![registry], deps, None, None)
             .await?;
         let tx_hash = self.broadcast(&tx).await?;
         Ok(json!({
@@ -1585,13 +1705,14 @@ impl Chain {
             );
         }
         let (config, _) = self.config_cell().await?;
-        let capacity = cell.capacity;
+        let input = self.registry_input(&cell).await?;
+        let capacity = input.cell.capacity();
         let deps = vec![
             self.dual.cell_dep(),
             code_dep(self.registry.code_cell.clone()),
             code_dep(config.out_point),
         ];
-        let tx = self.wallet_tx(vec![cell], vec![], deps, None, None).await?;
+        let tx = self.wallet_tx(vec![input], vec![], deps, None, None).await?;
         let tx_hash = self.broadcast(&tx).await?;
         Ok(json!({"tx_hash": tx_hash, "capacity_shannons": capacity}))
     }
@@ -1690,8 +1811,9 @@ impl Chain {
             })?;
         let (config, clock_ms) = self.config_cell().await?;
         attestation_usable(reg.expiry_ms, clock_ms)?;
+        let runner = self.wallet_input(verified_claim(&self.rpc, &runner).await?)?;
         Ok(RunContext {
-            runner,
+            runner: runner.cell,
             deps: vec![
                 self.secp_dep().await?,
                 code_dep(self.job_lock.code_cell.clone()),
@@ -1753,53 +1875,62 @@ impl Chain {
     /// §5, `registry.md` §9): inputs `[runner wallet cell, job, skeleton inputs…]`, outputs `[runner
     /// wallet cell + tip, recreated job | refund, skeleton outputs…]`. The recreated job or the refund
     /// sits at the **same index** as the job input (`JOB_INDEX`, F-CON-003); the skeleton's inputs and
-    /// outputs follow it. The fee comes from the job, so the wallet grows by exactly the tip.
-    pub fn build_run(&self, ctx: &RunContext, job: &RunJob) -> Result<BuiltRun, String> {
+    /// outputs follow it. The fee comes from the job, so the wallet grows by exactly the tip. All amounts come
+    /// from verified cells, and `presign::check` accepts the finished transaction before it is signed.
+    pub async fn build_run(&self, ctx: &RunContext, job: &RunJob) -> Result<BuiltRun, String> {
         let key = self
             .service_key
             .as_ref()
             .ok_or("the service key is not available")?;
-        let (h, i) = parse_out_point(&job.outpoint)?;
-        let job_op = out_point_from(&h, i)?;
+        let wallet = self.wallet_input(ctx.runner.clone())?;
+        let job_input = self.job_input(job).await?;
+        let mut all = vec![wallet, job_input];
+        debug_assert_eq!(all.len(), JOB_INDEX + 1);
         let sk = &job.skeleton;
-        let sk_in: u64 = job.skeleton_input_capacity;
-        let sk_out: u64 = match sk.as_ref() {
-            Some(t) => sum_capacity(
+        if let Some(t) = sk {
+            let cells = self.skeleton_inputs(t).await?;
+            let sk_in = sum_capacity(cells.iter().map(|c| c.capacity()))?;
+            let sk_out = sum_capacity(
                 t.raw()
                     .outputs()
                     .into_iter()
                     .map(|o| Unpack::<u64>::unpack(&o.capacity())),
-            )?,
-            None => 0,
-        };
-        if sk_out > sk_in {
-            return Err("the transaction skeleton creates capacity it does not bring".into());
+            )?;
+            if sk_out > sk_in {
+                return Err("the transaction skeleton creates capacity it does not bring".into());
+            }
+            all.extend(cells.into_iter().map(|cell| presign::Input {
+                cell,
+                role: presign::Role::Skeleton,
+            }));
         }
-        let wallet_cap = ctx
-            .runner
-            .capacity
+        let wallet_cap = all[0]
+            .cell
+            .capacity()
             .checked_add(job.tip_shannons)
             .ok_or("capacity overflow")?;
-        let last = job.remaining_runs <= 1;
-        let refund_lock = if last {
-            Some(job.refund_lock.clone().ok_or(
-                "the refund lock of the job is not known (its script is not found on chain)",
-            )?)
-        } else {
-            None
-        };
-        let mut data = job.data.clone();
-        if !last {
-            let n = data.len();
-            data[n - 4..].copy_from_slice(&(job.remaining_runs - 1).to_le_bytes());
-        }
+        let job_cap = all[JOB_INDEX].cell.capacity();
+        let mut data = all[JOB_INDEX].cell.data().to_vec();
         let job_lock = self.job_lock_script();
         let job_type = self.job_type_script(&job.service_code_hash);
+        // The job's output without its capacity: the refund after the last run, else the recreated job.
+        let (third, third_data) = if job.remaining_runs <= 1 {
+            let refund = job.refund_lock.clone().ok_or(
+                "the refund lock of the job is not known (its script is not found on chain)",
+            )?;
+            (CellOutput::new_builder().lock(refund), Bytes::new())
+        } else {
+            let runs = data.len().checked_sub(4).ok_or("the job data is malformed")?;
+            data[runs..].copy_from_slice(&(job.remaining_runs - 1).to_le_bytes());
+            let o = CellOutput::new_builder()
+                .lock(job_lock)
+                .type_(Some(job_type).pack());
+            (o, Bytes::from(data))
+        };
         let mut inputs = vec![
-            CellInput::new(ctx.runner.out_point.clone(), 0),
-            CellInput::new(job_op, job.since),
+            CellInput::new(all[0].cell.out_point().clone(), 0),
+            CellInput::new(all[JOB_INDEX].cell.out_point().clone(), job.since),
         ];
-        debug_assert_eq!(inputs.len(), JOB_INDEX + 1);
         let mut deps = ctx.deps.clone();
         let mut header_deps = Vec::new();
         let mut witnesses = vec![
@@ -1809,7 +1940,7 @@ impl Chain {
                 .as_bytes(),
             Bytes::new(),
         ];
-        let mut extra_outputs = Vec::new();
+        let mut extra_outputs: Vec<presign::Output> = Vec::new();
         if let Some(t) = sk {
             let raw = t.raw();
             inputs.extend(raw.inputs());
@@ -1820,45 +1951,33 @@ impl Chain {
             }
             witnesses.extend(t.witnesses().into_iter().map(|w| w.raw_data()));
         }
-        let build = |fee: u64| -> Result<TransactionView, String> {
-            let job_out = job
-                .capacity
+        let outputs = |fee: u64| -> Result<Vec<presign::Output>, String> {
+            let job_out = job_cap
                 .checked_sub(job.tip_shannons)
                 .and_then(|c| c.checked_sub(fee))
                 .ok_or("the job cell cannot pay tip and fee")?;
-            let third = match &refund_lock {
-                Some(l) => CellOutput::new_builder()
-                    .capacity(Pack::<packed::Uint64>::pack(&job_out))
-                    .lock(l.clone())
-                    .build(),
-                None => CellOutput::new_builder()
-                    .capacity(Pack::<packed::Uint64>::pack(&job_out))
-                    .lock(job_lock.clone())
-                    .type_(Some(job_type.clone()).pack())
-                    .build(),
-            };
-            let third_data = if last {
-                Bytes::new()
-            } else {
-                Bytes::from(data.clone())
-            };
             // Output JOB_INDEX (after the wallet output) is the job's: the job lock wants the recreated
             // job or the refund at the index of the job input.
+            let mut v = vec![
+                Out::plain(self.runner_lock.clone(), wallet_cap).cell(),
+                (
+                    third
+                        .clone()
+                        .capacity(Pack::<packed::Uint64>::pack(&job_out))
+                        .build(),
+                    third_data.clone(),
+                ),
+            ];
+            v.extend(extra_outputs.iter().cloned());
+            Ok(v)
+        };
+        let build = |fee: u64| -> Result<TransactionView, String> {
             let mut b = TransactionBuilder::default()
                 .cell_deps(deps.clone())
                 .header_deps(header_deps.clone())
-                .inputs(inputs.clone())
-                .output(
-                    CellOutput::new_builder()
-                        .capacity(Pack::<packed::Uint64>::pack(&wallet_cap))
-                        .lock(ctx.runner.lock.clone())
-                        .build(),
-                )
-                .output_data(Bytes::new().pack())
-                .output(third)
-                .output_data(third_data.pack());
-            for (o, d) in &extra_outputs {
-                b = b.output(o.clone()).output_data(d.pack());
+                .inputs(inputs.clone());
+            for (o, d) in outputs(fee)? {
+                b = b.output(o).output_data(d.pack());
             }
             Ok(
                 b.witnesses(witnesses.iter().map(|w| w.pack()).collect::<Vec<_>>())
@@ -1866,36 +1985,72 @@ impl Chain {
             )
         };
         // 1,100 shannons per KB of the serialized transaction (the node's minimum is 1,000).
-        let size = build(0)?.data().as_slice().len() as u64 + 4;
-        let fee = (size * 1100).div_ceil(1000);
-        if fee > job.max_fee_shannons {
-            return Err(format!(
-                "the fee ({fee} shannons) is above the job's max_fee_shannons ({})",
-                job.max_fee_shannons
-            ));
-        }
-        let tx = sign_wallet_inputs(&build(fee)?, 1, key)?;
-        let hash = tx.hash();
-        let op = |i: u32| {
-            OutPoint::new_builder()
-                .tx_hash(hash.clone())
-                .index(Pack::<packed::Uint32>::pack(&i))
-                .build()
-        };
+        let size = (build(0)?.data().as_slice().len() as u64)
+            .checked_add(4)
+            .ok_or("size overflow")?;
+        let fee = size.checked_mul(1100).ok_or("fee overflow")?.div_ceil(1000);
+        let checked = presign::check(
+            build(fee)?,
+            all,
+            &outputs(fee)?,
+            Some(job.max_fee_shannons),
+        )?;
+        let tx = sign_wallet_inputs(&checked, 1, key)?;
         let next = RunContext {
-            runner: Cell {
-                out_point: op(0),
-                capacity: wallet_cap,
-                ..ctx.runner.clone()
-            },
+            runner: presign::own_output(&tx, 0)?,
             deps: ctx.deps.clone(),
         };
         Ok(BuiltRun {
-            tx_hash: hx(hash.as_slice()),
+            tx_hash: hx(tx.hash().as_slice()),
             tx,
-            fee,
+            fee: checked.fee(),
             next,
         })
+    }
+
+    /// The job cell as an input: verified, exactly this deployment's job lock and the job type of the service
+    /// that ran, with the data that was run. The terms in `job` are the ones in that data.
+    async fn job_input(&self, job: &RunJob) -> Result<presign::Input, String> {
+        let (h, i) = parse_out_point(&job.outpoint)?;
+        let cell = presign::verify(&self.rpc, &out_point_from(&h, i)?).await?;
+        let input = presign::Input::new(
+            cell,
+            presign::Role::Exact {
+                name: "job cell",
+                lock: self.job_lock_script(),
+                type_: Some(self.job_type_script(&job.service_code_hash)),
+                data: Some(Bytes::copy_from_slice(&job.data)),
+            },
+        )?;
+        let differs = |what: &str| {
+            Err(format!(
+                "the {what} of job {} is not the one of its verified cell; nothing is signed",
+                job.outpoint
+            ))
+        };
+        if input.cell.capacity() != job.capacity {
+            return differs("capacity");
+        }
+        let terms = crate::jobs::decode(&RawJob {
+            outpoint: job.outpoint.clone(),
+            service_code_hash: hx(&job.service_code_hash),
+            capacity: job.capacity,
+            block: 0,
+            data: job.data.clone(),
+        })
+        .ok_or("the job data is malformed")?;
+        if terms.tip_shannons != job.tip_shannons
+            || terms.max_fee_shannons != job.max_fee_shannons
+            || terms.remaining_runs != job.remaining_runs
+        {
+            return differs("tip, fee limit or number of runs");
+        }
+        if let Some(l) = &job.refund_lock {
+            if script_hash(l).as_bytes() != terms.refund_lock_hash.as_slice() {
+                return differs("refund lock");
+            }
+        }
+        Ok(input)
     }
 
     /// Broadcasts a run transaction; the error carries the node's message.
@@ -1928,25 +2083,26 @@ impl Chain {
         Ok((status, block))
     }
 
-    /// Total capacity of the live inputs of a skeleton (all of them must be live). Rejects a
-    /// skeleton that spends a runner-owned cell (`check_skeleton_input`).
-    pub async fn inputs_capacity(&self, tx: &packed::Transaction) -> Result<u64, String> {
+    /// The verified inputs of a skeleton (all of them must be live). Rejects a skeleton that spends a
+    /// runner-owned cell (`check_skeleton_input` on the verified lock and type).
+    async fn skeleton_inputs(
+        &self,
+        tx: &packed::Transaction,
+    ) -> Result<Vec<presign::VerifiedCell>, String> {
         let policy = self.skeleton_policy();
-        let mut sum = 0u64;
+        let mut cells = Vec::new();
         for (index, i) in tx.raw().inputs().into_iter().enumerate() {
-            let op = out_point_str(&i.previous_output());
-            let (o, _) = self
-                .live_cell(&op)
-                .await?
-                .ok_or_else(|| format!("skeleton input {op} is not live"))?;
-            let lock = script_ref(&o.lock());
-            let type_script = o.type_().to_opt().map(|t| script_ref(&t));
-            check_skeleton_input(&policy, index, &lock, type_script.as_ref())?;
-            sum = sum
-                .checked_add(Unpack::<u64>::unpack(&o.capacity()))
-                .ok_or("capacity overflow")?;
+            let point = i.previous_output();
+            let op = out_point_str(&point);
+            if !self.is_live(&op).await? {
+                return Err(format!("skeleton input {op} is not live"));
+            }
+            let cell = presign::verify(&self.rpc, &point).await?;
+            let type_script = cell.type_().map(|t| script_ref(&t));
+            check_skeleton_input(&policy, index, &script_ref(&cell.lock()), type_script.as_ref())?;
+            cells.push(cell);
         }
-        Ok(sum)
+        Ok(cells)
     }
 
     fn skeleton_policy(&self) -> SkeletonPolicy {
@@ -2034,7 +2190,7 @@ pub const JOB_INDEX: usize = 1;
 /// runs of one batch chain on each other's outputs.
 #[derive(Clone)]
 pub struct RunContext {
-    pub runner: Cell,
+    pub runner: presign::VerifiedCell,
     deps: Vec<CellDep>,
 }
 
@@ -2050,7 +2206,6 @@ pub struct RunJob {
     pub remaining_runs: u32,
     pub refund_lock: Option<Script>,
     pub skeleton: Option<packed::Transaction>,
-    pub skeleton_input_capacity: u64,
 }
 
 pub struct BuiltRun {
@@ -2351,7 +2506,10 @@ mod tests {
 
     fn test_chain() -> Chain {
         let d = parse_deployments(&v3_deployments().to_string(), "x").unwrap();
-        let pk = vec![2u8; 33];
+        let key = secp256k1::SecretKey::from_slice(&[3u8; 32]).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &key)
+            .serialize()
+            .to_vec();
         Chain {
             rpc: RpcClient::new("http://127.0.0.1:1"),
             network: "devnet".into(),
@@ -2365,7 +2523,7 @@ mod tests {
             job_lock: d.job_lock,
             registry_type_hash: d.registry_type_hash,
             runner_lock: sighash_lock(&blake2b_256(&pk)[..20]),
-            service_key: Some(secp256k1::SecretKey::from_slice(&[3u8; 32]).unwrap()),
+            service_key: Some(key),
             service_pubkey: pk,
         }
     }
@@ -2389,51 +2547,45 @@ mod tests {
         assert_eq!(v2 - occupied(&lock, Some(&reg), 280), 125 * CKB);
     }
 
-    #[test]
-    fn run_output_sits_at_the_job_input_index() {
-        let c = test_chain();
-        let runner = Cell {
-            out_point: out_point_from(&format!("0x{}", "01".repeat(32)), 0).unwrap(),
-            capacity: 100 * CKB,
-            lock: c.runner_lock.clone(),
-            data: vec![],
-        };
-        let ctx = RunContext {
-            runner,
-            deps: vec![],
-        };
-        let sk_in = OutPoint::new_builder()
-            .tx_hash(packed::Byte32::from_slice(&[9u8; 32]).unwrap())
-            .build();
+    #[tokio::test]
+    async fn run_output_sits_at_the_job_input_index() {
+        use crate::testnode::{job_data, output};
+        let r = crate::testnode::rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(100 * CKB);
+        let c = r.chain().await;
+        let ctx = c.run_context().await.unwrap();
         let sk_lock = sighash_lock(&[8u8; 20]);
-        let skeleton = TransactionBuilder::default()
-            .input(CellInput::new(sk_in.clone(), 0))
-            .output(
-                CellOutput::new_builder()
-                    .capacity(Pack::<packed::Uint64>::pack(&(70 * CKB)))
-                    .lock(sk_lock.clone())
-                    .build(),
-            )
-            .output_data(Bytes::new().pack())
-            .build()
-            .data();
+        let sk_in = r.w.lock().unwrap().add(output(80 * CKB, &sk_lock, None), &[]);
+        let sk_point = {
+            let (h, i) = parse_out_point(&sk_in).unwrap();
+            out_point_from(&h, i).unwrap()
+        };
+        let skeleton = |out: u64| {
+            TransactionBuilder::default()
+                .input(CellInput::new(sk_point.clone(), 0))
+                .output(output(out, &sk_lock, None))
+                .output_data(Bytes::new().pack())
+                .build()
+                .data()
+        };
         let refund = sighash_lock(&[7u8; 20]);
-        let job_op = format!("0x{}:2", "02".repeat(32));
         for (runs, recreated) in [(1u32, false), (3, true)] {
-            let job = RunJob {
+            let data = job_data(CKB, CKB, 1000, 5000, &refund, runs);
+            let job_op = r.add_job(500 * CKB, &data, &refund);
+            let job = |sk_out: u64| RunJob {
                 outpoint: job_op.clone(),
-                service_code_hash: vec![5u8; 32],
+                service_code_hash: hex::decode(&r.service[2..]).unwrap(),
                 capacity: 500 * CKB,
-                data: vec![0u8; 16],
+                data: data.clone(),
                 since: 0,
                 tip_shannons: CKB,
                 max_fee_shannons: CKB,
                 remaining_runs: runs,
                 refund_lock: Some(refund.clone()),
-                skeleton: Some(skeleton.clone()),
-                skeleton_input_capacity: 80 * CKB,
+                skeleton: Some(skeleton(sk_out)),
             };
-            let built = c.build_run(&ctx, &job).unwrap();
+            let built = c.build_run(&ctx, &job(80 * CKB)).await.unwrap();
             let tx = built.tx;
             let input = tx.inputs().get(JOB_INDEX).unwrap();
             assert_eq!(out_point_str(&input.previous_output()), job_op);
@@ -2446,9 +2598,15 @@ mod tests {
             }
             // the runner wallet first, the skeleton after the job
             assert_eq!(tx.outputs().get(0).unwrap().lock(), c.runner_lock);
-            assert_eq!(tx.inputs().get(2).unwrap().previous_output(), sk_in);
+            assert_eq!(tx.inputs().get(2).unwrap().previous_output(), sk_point);
             assert_eq!(tx.outputs().get(2).unwrap().lock(), sk_lock);
             assert_eq!(tx.outputs().len(), 3);
+            // the next run of the batch spends the new wallet cell, verified from the transaction itself
+            assert_eq!(out_point_str(built.next.runner.out_point()), format!("{}:0", built.tx_hash));
+            assert_eq!(built.next.runner.capacity(), 101 * CKB);
+            // capacity that the skeleton does not use is part of the fee
+            let e = c.build_run(&ctx, &job(70 * CKB)).await.err().unwrap();
+            assert!(e.contains("the fee"), "{e}");
         }
     }
 
@@ -2505,33 +2663,220 @@ mod tests {
         assert_eq!(sighash_args(&long), None);
     }
 
+    /// A checked transaction that spends two plain cells with these locks and pays everything to `to`.
+    fn checked_spend(locks: [&Script; 2], to: &Script, witness: Option<Bytes>) -> presign::Checked {
+        use crate::testnode::output;
+        let mut b = TransactionBuilder::default();
+        for l in locks {
+            b = b.output(output(100 * CKB, l, None)).output_data(Bytes::new().pack());
+        }
+        let parent = b.build();
+        let inputs: Vec<presign::Input> = (0..2u32)
+            .map(|i| {
+                let cell = presign::own_output(&parent, i).unwrap();
+                presign::Input::new(cell, presign::Role::plain("cell", locks[i as usize])).unwrap()
+            })
+            .collect();
+        let out = output(200 * CKB - 1000, to, None);
+        let mut b = TransactionBuilder::default()
+            .output(out.clone())
+            .output_data(Bytes::new().pack())
+            .witness(witness.unwrap_or_default().pack())
+            .witness(Bytes::new().pack());
+        for i in &inputs {
+            b = b.input(CellInput::new(i.cell.out_point().clone(), 0));
+        }
+        presign::check(b.build(), inputs, &[(out, Bytes::new())], None).unwrap()
+    }
+
     #[test]
     fn wallet_signature_covers_the_consent() {
-        let key = secp256k1::SecretKey::from_slice(&[3u8; 32]).unwrap();
-        let w = WitnessArgs::new_builder()
-            .output_type(Some(Bytes::from(vec![9u8; 65])).pack())
-            .build();
-        let tx = TransactionBuilder::default()
-            .input(CellInput::new(OutPoint::default(), 0))
-            .input(CellInput::new(OutPoint::default(), 0))
-            .witness(w.as_bytes().pack())
-            .witness(Bytes::new().pack())
-            .build();
-        let signed = sign_wallet_inputs(&tx, 2, &key).unwrap();
-        let w0 = WitnessArgs::from_slice(&signed.witnesses().get(0).unwrap().raw_data()).unwrap();
-        assert_eq!(w0.output_type().to_opt().unwrap().raw_data().len(), 65);
-        assert_eq!(w0.lock().to_opt().unwrap().raw_data().len(), 65);
+        let (key, own) = crate::testnode::key(3);
+        let lock_of = |consent: u8| {
+            let w = WitnessArgs::new_builder()
+                .output_type(Some(Bytes::from(vec![consent; 65])).pack())
+                .build();
+            let checked = checked_spend([&own, &own], &own, Some(w.as_bytes()));
+            let signed = sign_wallet_inputs(&checked, 2, &key).unwrap();
+            let w0 =
+                WitnessArgs::from_slice(&signed.witnesses().get(0).unwrap().raw_data()).unwrap();
+            assert_eq!(w0.output_type().to_opt().unwrap().raw_data().len(), 65);
+            assert_eq!(w0.lock().to_opt().unwrap().raw_data().len(), 65);
+            w0.lock()
+        };
         // another consent gives another signature
-        let w2 = WitnessArgs::new_builder()
-            .output_type(Some(Bytes::from(vec![8u8; 65])).pack())
-            .build();
-        let tx2 = tx
-            .as_advanced_builder()
-            .set_witnesses(vec![w2.as_bytes().pack(), Bytes::new().pack()])
-            .build();
-        let s2 = sign_wallet_inputs(&tx2, 2, &key).unwrap();
-        let l2 = WitnessArgs::from_slice(&s2.witnesses().get(0).unwrap().raw_data()).unwrap();
-        assert_ne!(w0.lock().as_slice(), l2.lock().as_slice());
+        assert_ne!(lock_of(9).as_slice(), lock_of(8).as_slice());
+    }
+
+    /// The lock of `lock` with eight more args bytes.
+    fn longer(lock: &Script) -> Script {
+        let args = [lock.args().raw_data().as_ref(), &[0u8; 8]].concat();
+        sighash_lock(&args)
+    }
+
+    #[test]
+    fn audit_p2_1_foreign_lock_input_not_signed() {
+        let (key, own) = crate::testnode::key(3);
+        let (other_key, other) = crate::testnode::key(4);
+        let long = longer(&own);
+        let sign = |locks: [&Script; 2], group: usize, k: &secp256k1::SecretKey| {
+            sign_wallet_inputs(&checked_spend(locks, &own, None), group, k)
+        };
+        for foreign in [&long, &other] {
+            assert!(sign([foreign, &own], 2, &key).unwrap_err().contains("nothing is signed"));
+            assert!(sign([&own, foreign], 2, &key).unwrap_err().contains("nothing is signed"));
+        }
+        // a wallet cell outside the signed group, no group, another key
+        assert!(sign([&own, &own], 1, &key).is_err());
+        assert!(sign([&own, &own], 0, &key).is_err());
+        assert!(sign([&own, &own], 3, &key).is_err());
+        assert!(sign([&own, &own], 2, &other_key).is_err());
+        assert!(sign([&own, &own], 2, &key).is_ok());
+        assert!(sign([&own, &long], 1, &key).is_ok());
+    }
+
+    #[tokio::test]
+    async fn audit_p2_1_cell_with_longer_args_ignored() {
+        use crate::testnode::output;
+        // `wrong_node` also returns cells with longer args for an exact search.
+        for wrong_node in [false, true] {
+            let r = crate::testnode::rig().await;
+            r.add_registration(&r.registration());
+            // The cell with longer args comes first in the node's order.
+            let strange = {
+                let mut w = r.w.lock().unwrap();
+                w.ignore_search_mode = wrong_node;
+                w.add(output(69 * CKB, &longer(&r.runner_lock), None), &[])
+            };
+            let mine = r.add_wallet(5000 * CKB);
+            let c = r.chain().await;
+            assert_eq!(c.wallet_capacity().await.unwrap(), 5000 * CKB);
+            let ctx = c.run_context().await.unwrap();
+            assert_eq!(out_point_str(ctx.runner.out_point()), mine);
+            c.wallet_send(sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+            let tx = r.sent()[0].clone();
+            let inputs: Vec<String> = tx["inputs"].as_array().unwrap().iter()
+                .map(|i| format!("{}:0", i["previous_output"]["tx_hash"].as_str().unwrap()))
+                .collect();
+            assert_eq!(inputs, [mine]);
+            assert!(!inputs.contains(&strange));
+            // The same for job cells.
+            let refund = sighash_lock(&[7u8; 20]);
+            let data = crate::testnode::job_data(CKB, CKB, 1000, 5000, &refund, 1);
+            let job = r.add_job(500 * CKB, &data, &refund);
+            let real = r.job_output(500 * CKB);
+            let args = [real.lock().args().raw_data().as_ref(), &[0u8; 8]].concat();
+            let lock = real.lock().as_builder().args(Bytes::from(args).pack()).build();
+            r.w.lock().unwrap().add(real.as_builder().lock(lock).build(), &data);
+            let jobs = c.job_cells().await.unwrap().jobs;
+            assert_eq!(jobs.iter().map(|j| &j.outpoint).collect::<Vec<_>>(), [&job]);
+        }
+    }
+
+    /// A `CSR-ATTEST-v2` attestation for the registration of `r`, signed by `signer`.
+    fn attestation(r: &crate::testnode::Rig, expiry_ms: u64, signer: &secp256k1::SecretKey) -> Value {
+        let reg = r.registration();
+        let rth = registry_type_hash(&r.cfg).unwrap();
+        let msg = crate::attest::attestation_message_v2(
+            reg.peer_id.as_bytes(),
+            &reg.service_pubkey,
+            1,
+            expiry_ms,
+            &reg.stake,
+            &rth,
+        );
+        let (id, sig) = secp256k1::Secp256k1::new()
+            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(msg), signer)
+            .serialize_compact();
+        let mut sig = sig.to_vec();
+        sig.push(id.to_i32() as u8);
+        json!({
+            "peer_id": reg.peer_id, "service_pubkey": r.st.service_pubkey, "network": "testnet",
+            "expiry_ms": expiry_ms, "stake": out_point_str(&OutPoint::from_slice(&reg.stake).unwrap()),
+            "registry_type_hash": hx(rth), "signature": hx(sig),
+        })
+    }
+
+    const DAY: u64 = 86_400_000;
+
+    #[tokio::test]
+    async fn audit_p5_10_refresh_keeps_local_payout_and_endpoint() {
+        use crate::testnode::CLOCK;
+        let mut r = crate::testnode::rig().await;
+        r.cfg.ranking.public_endpoint = "https://203.0.113.7:8131".into();
+        r.add_wallet(1000 * CKB);
+        // Payout and endpoint always come from local values, the prekeys from the verified cell.
+        let mut reg = r.registration();
+        reg.payout_lock_hash = [0x66; 32];
+        reg.endpoint = "https://198.51.100.9:8131".into();
+        reg.prekeys = vec![1, 2, 3];
+        reg.expiry_ms = CLOCK + 1000;
+        let op = r.add_registration(&reg);
+        let att = attestation(&r, CLOCK + 7 * DAY, &r.monitor);
+        let c = r.chain().await;
+        c.register_refresh(&att).await.unwrap();
+        let tx = r.sent()[0].clone();
+        let data = hex::decode(&tx["outputs_data"][0].as_str().unwrap()[2..]).unwrap();
+        let out = RegistryV3::decode(&data).unwrap();
+        assert_eq!(out.payout_lock_hash, r.registration().payout_lock_hash);
+        assert_eq!(out.endpoint, "https://203.0.113.7:8131");
+        assert_eq!(out.prekeys, [1, 2, 3]);
+        assert_eq!(out.expiry_ms, CLOCK + 7 * DAY);
+        assert_eq!(out.stake, reg.stake);
+        let type_ = crate::testnode::script_json(&crate::testnode::registry_type());
+        assert_eq!(tx["outputs"][0]["type"], type_);
+
+        // The listed data, lock and capacity must be the verified ones.
+        let mut shown = reg.clone();
+        shown.prekeys = vec![0; 500];
+        let owner64 = hx([c.runner_lock_hash().as_bytes(); 2].concat());
+        let lock = crate::testnode::script_json(&crate::testnode::deployed("dual_lock", &owner64));
+        let honest = r.w.lock().unwrap().listed(&op).clone();
+        for (field, value) in [
+            ("/output_data", json!(hx(shown.encode()))),
+            ("/output/lock", lock),
+            ("/output/capacity", json!("0x1")),
+        ] {
+            *r.w.lock().unwrap().listed(&op).pointer_mut(field).unwrap() = value;
+            let e = c.register_refresh(&att).await.unwrap_err();
+            assert!(e.contains("nothing is signed"), "{field}: {e}");
+            let e = c.register_remove().await.unwrap_err();
+            assert!(e.contains("nothing is signed"), "{field}: {e}");
+            *r.w.lock().unwrap().listed(&op) = honest.clone();
+        }
+        assert_eq!(r.sent().len(), 1);
+        c.register_remove().await.unwrap();
+        assert_eq!(r.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn audit_p5_10_refresh_checks_attestation_signature() {
+        use crate::testnode::CLOCK;
+        let r = crate::testnode::rig().await;
+        r.add_wallet(1000 * CKB);
+        let mut reg = r.registration();
+        reg.expiry_ms = CLOCK + 1000;
+        r.add_registration(&reg);
+        let c = r.chain().await;
+        let good = attestation(&r, CLOCK + 7 * DAY, &r.monitor);
+        // a placeholder, another signer, an expiry that was not signed
+        let mut placeholder = good.clone();
+        placeholder["signature"] = json!(hx([0x22; 65]));
+        let other = attestation(&r, CLOCK + 7 * DAY, &crate::testnode::key(9).0);
+        let mut changed = good.clone();
+        changed["expiry_ms"] = json!(CLOCK + 6 * DAY);
+        for att in [placeholder, other, changed] {
+            let e = c.register_refresh(&att).await.unwrap_err();
+            assert!(e.contains("not signed by the monitor key"), "{e}");
+        }
+        // validly signed, but too long or over
+        let long = attestation(&r, CLOCK + MAX_ATTESTATION_LIFETIME_MS + 1, &r.monitor);
+        assert!(c.register_refresh(&long).await.unwrap_err().contains("8 days"));
+        let over = attestation(&r, CLOCK, &r.monitor);
+        assert!(c.register_refresh(&over).await.unwrap_err().contains("expired"));
+        assert!(r.sent().is_empty());
+        c.register_refresh(&good).await.unwrap();
+        assert_eq!(r.sent().len(), 1);
     }
 
     #[test]

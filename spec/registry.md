@@ -489,8 +489,9 @@ attestation, wallet change]`, cell deps `[new stake deposit, …]`, consent in w
 updated, e.g. after the monitor disqualified a withdrawn deposit.
 
 *Refresh* (`registry_runner_owned_refresh_ok`). As the update, keeping `stake`: no stake dep, no consent.
-Inputs `[runner wallet cell(s)…, registry cell]`, outputs `[the same registry cell with only the attestation
-replaced, wallet change]`, cell deps `[registry code, config cell, dual lock, secp256k1 dep group]`. CSR builds
+Inputs `[runner wallet cell(s)…, registry cell]`, outputs `[the registry cell with the new attestation, the runner
+lock hash as payout and the endpoint of the runner's config; the other fields as in the verified input cell, wallet
+change]`, cell deps `[registry code, config cell, dual lock, secp256k1 dep group]`. CSR builds
 it with `csr register refresh` (or "Renew now" / `POST /api/registry/refresh`): it asks the monitor for a new
 attestation for the same node, key and stake and refuses one for another peer ID or key, or one that does not
 expire later than the current one.

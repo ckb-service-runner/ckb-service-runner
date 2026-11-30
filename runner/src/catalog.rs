@@ -255,15 +255,27 @@ pub async fn read_manifests(
 ) -> Result<(Vec<RawManifest>, bool), String> {
     wait_indexer(rpc).await?;
     let mut script = serde_json::to_value(script).map_err(|e| e.to_string())?;
+    let mut mode = "prefix";
     if let Some(t) = type_id {
         script["args"] = json!(t);
+        mode = "exact";
     }
     let key = json!({
         "script": script,
         "script_type": "type",
-        "script_search_mode": "prefix",
+        "script_search_mode": mode,
         "with_data": true,
     });
+    // With a Type ID, only a cell with exactly this type script counts.
+    let wanted: Option<json::Script> = match type_id {
+        Some(_) => Some(serde_json::from_value(key["script"].clone()).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let fits = |c: &&Value| {
+        wanted.as_ref().is_none_or(|w| {
+            serde_json::from_value::<json::Script>(c["output"]["type"].clone()).is_ok_and(|t| t == *w)
+        })
+    };
     let mut out = Vec::new();
     let mut cursor = Value::Null;
     let mut complete = false;
@@ -273,7 +285,7 @@ pub async fn read_manifests(
             .await
             .map_err(|e| format!("get_cells: {e}"))?;
         let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
-        out.extend(page.iter().filter_map(|c| parse_raw(c, network)));
+        out.extend(page.iter().filter(fits).filter_map(|c| parse_raw(c, network)));
         cursor = r["last_cursor"].clone();
         if page.len() < 0x40 || cursor.is_null() {
             complete = true;

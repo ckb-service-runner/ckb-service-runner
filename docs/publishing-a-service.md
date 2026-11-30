@@ -35,7 +35,9 @@ csr service publish --code-outpoint 0x<tx>:0 \
 `key.txt` holds the private key as hex (the publisher's key, not the runner wallet; `csr` never stores it). The
 command builds the transaction (Type ID from the first input, the code and data cells as cell deps, change back to
 you, fee 2 shannons per byte + 1,000), checks it with your node (`test_tx_pool_accept`), sends it (not with
-`--dry-run`) and prints JSON with the **Type ID**, the **service ID** and the **manifest out point**. Configure the
+`--dry-run`) and prints JSON with the **Type ID**, the **service ID** and the **manifest out point**; `--dry-run`
+also lists all `outputs` with their capacity, lock and type. Before signing, every input is verified against the
+transaction that created it, and the fee must not be above 1 CKB. Configure the
 node with `--config` (`[node] rpc_url`) as for every `csr` command. Mainnet is refused until the manifest script is
 deployed there.
 

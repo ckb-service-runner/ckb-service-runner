@@ -93,8 +93,10 @@ never called) = the job needs no extra cells. CSR appends the skeleton's inputs 
 deps, header deps, outputs with data and witnesses after its own: the run transaction is inputs
 `[runner wallet cell, job cell, skeleton inputs…]`, outputs `[runner wallet cell + tip, recreated
 job | refund, skeleton outputs…]`, witnesses `[runner wallet signature, empty, skeleton witnesses…]`.
-The skeleton must bring the capacity of its outputs (Σ outputs ≤ Σ of its live inputs; any surplus goes to
-the miner). It may not contain a job cell (the job lock allows exactly one).
+The skeleton must bring the capacity of its outputs (Σ outputs ≤ Σ of its live inputs). Any surplus goes to the
+miner and counts as part of the fee: the whole fee of the run transaction (all inputs − all outputs) must not be
+above the job's `max_fee_shannons` or 1 CKB, otherwise the run fails and nothing is signed. So return the surplus
+in a skeleton output. The skeleton may not contain a job cell (the job lock allows exactly one).
 A skeleton input must not be a runner-owned cell: a cell with the runner wallet lock, a dual lock naming the
 runner lock hash, a job cell, or a registry cell. Such a skeleton is rejected before signing and the run fails.
 

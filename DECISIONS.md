@@ -25,3 +25,6 @@
 
 ## Phase 2 (dashboard)
 - Detail panel logic lives in app.js `detailPanel()`; added a "Code cell in explorer" link in the Code hash column. Verify button never runs automatically. No test seemed wrong.
+
+## csr-071-audit
+- All decisions of this project are in `docs/decisions.md` under `## csr-071-audit`.

@@ -5,7 +5,8 @@ under [Known gaps](#known-gaps). Report vulnerabilities as described in [`SECURI
 
 ## What CSR reads
 
-- **The CKB node's RPC**, on loopback only (`127.0.0.1`): chain tip, sync state, peers, the node ID. CSR does not
+- **The CKB node's RPC**, on loopback only (`127.0.0.1` or `[::1]`; `localhost` is connected as `127.0.0.1` and
+  never resolved): chain tip, sync state, peers, the node ID. CSR does not
   start or configure the node.
 - **The node's P2P key file**, the path set in `node.p2p_key_file` (the node's `secret_key`). It is read only while
   CSR signs the node-identity proof: the file is read again for each proof, the key is checked against the peer ID

@@ -829,3 +829,61 @@ mod tests {
 #[cfg(test)]
 #[path = "../../acceptance/aiworker-csr-07-security/run_tests.rs"]
 mod aiworker_07_run_tests;
+
+#[cfg(test)]
+mod audit_presign_tests {
+    use crate::chain::CKB;
+    use crate::testnode::{cap, rig, Rig};
+    use serde_json::json;
+
+    /// A testnet runner with a sweep address, the default sweep amounts and one 100,000 CKB wallet cell.
+    async fn sweep_rig() -> (Rig, String) {
+        let mut r = rig().await;
+        r.cfg.payout.sweep_address = crate::address::sighash_address("testnet", &[7u8; 20]);
+        r.cfg.validate().unwrap();
+        *r.st.config.write().unwrap() = r.cfg.clone();
+        let op = r.add_wallet(100_000 * CKB);
+        (r, op)
+    }
+
+    async fn sweep(r: &Rig) -> usize {
+        super::Sweeper::load(&r.st.db).step(&r.st, &r.cfg).await;
+        r.sent().len()
+    }
+
+    #[tokio::test]
+    async fn audit_p8_1_understated_wallet_capacity_not_signed() {
+        let claimed = json!(format!("0x{:x}", 1_600 * CKB));
+
+        // The listed capacity must be the one of the creating transaction.
+        let (r, op) = sweep_rig().await;
+        r.w.lock().unwrap().listed(&op)["output"]["capacity"] = claimed.clone();
+        assert_eq!(r.chain().await.wallet_capacity().await.unwrap(), 1_600 * CKB);
+        assert_eq!(sweep(&r).await, 0);
+
+        // The creating transaction must have the hash of the out point.
+        let (r, op) = sweep_rig().await;
+        let hash = crate::chain::parse_out_point(&op).unwrap().0;
+        {
+            let mut w = r.w.lock().unwrap();
+            w.listed(&op)["output"]["capacity"] = claimed.clone();
+            w.txs.get_mut(&hash).unwrap()["transaction"]["outputs"][0]["capacity"] = claimed.clone();
+        }
+        assert_eq!(sweep(&r).await, 0);
+
+        // The creating transaction must be known.
+        let (r, op) = sweep_rig().await;
+        {
+            let mut w = r.w.lock().unwrap();
+            w.listed(&op)["output"]["capacity"] = claimed;
+            w.txs.clear();
+        }
+        assert_eq!(sweep(&r).await, 0);
+
+        // Control: the same sweep with an honest node is sent, and its real fee is small.
+        let (r, _) = sweep_rig().await;
+        assert_eq!(sweep(&r).await, 1);
+        let out: u64 = r.sent()[0]["outputs"].as_array().unwrap().iter().map(cap).sum();
+        assert!(100_000 * CKB - out < crate::presign::MAX_FEE_SHANNONS);
+    }
+}
