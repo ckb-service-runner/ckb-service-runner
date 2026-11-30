@@ -1091,6 +1091,7 @@
           verbs.forEach(function (v) {
             var b = el('button', 'btn', v);
             b.type = 'button';
+            if (v === 'disable' || v === 'revoke') b.title = 'Stops the service, also a run that is active now. A transaction that was already sent cannot be recalled. Stored data is kept.';
             b.addEventListener('click', function () {
               if (v !== 'approve') return act(s.service_id || s.code_hash, v);
               openDetail();

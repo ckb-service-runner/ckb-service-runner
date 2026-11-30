@@ -10,6 +10,20 @@ host (rounded up; the CKB load syscalls, `kv_get`, `kv_put` key plus value, resu
 `chain_read` and `cells_query` answers), plus 100,000 cycles (`NODE_CALL_CYCLES`) per node call
 (`chain_read`, `cells_query`). The extra charge counts against the cycle limit like VM instructions.
 
+Where the host works on a whole object, its **full size** is charged (1 cycle per 4 bytes, rounded up), however
+small the buffer or the `offset` part is. The charge comes before the work when the size is known:
+
+| Call | Charged in addition to 500 cycles and the key or arguments read |
+|---|---|
+| `kv_get` | the full stored value, before it is read (copying it is included) |
+| `kv_put` | 100,000 (`STORAGE_WRITE_CYCLES`), the old value, the key and the new value |
+| `kv_mark_secret` | 100,000, and twice the stored value (read and written) |
+| `kv_delete`, `delete_on_consume` | 100,000, and the size of the service's rules file |
+| `load_cell_by_field` (data hash) | the full cell data at the first load; the hash is computed once per cell |
+| `chain_read` | 100,000 per node call, and the full object after it was fetched (copying it is included) |
+
+Read a large value with one call, not in many small parts: each `kv_get` or `chain_read` pays for the whole object.
+
 ## Virtual transaction
 
 * one input, the virtual job cell, whose **type script** is the service script: `code_hash` = data
@@ -33,7 +47,7 @@ host (rounded up; the CKB load syscalls, `kv_get`, `kv_put` key plus value, resu
 | 0 | success |
 | 1 | item missing |
 | 2 | not supported (reserved / local mode) |
-| 10 | quota exceeded |
+| 10 | quota exceeded, or no storage writes left in this run |
 | 11 | too large |
 | 12 | invalid argument |
 
@@ -68,15 +82,16 @@ Available when CSR runs an on-chain job (`csr run`); `csr service run-local` ret
 
 * `chain_read(kind, key, addr, len_ptr, offset)` – `kind` 0: live cell output (molecule `CellOutput`), 1: live
   cell data, both with `key` = 36-byte out point (tx hash ‖ index u32 LE); 2: header (molecule `Header`), 3:
-  transaction (molecule `Transaction`), both with `key` = 32-byte hash. Returns 0, 1 (dead / unknown) or 12
-  (unknown kind). Partial loading as above.
+  transaction (molecule `Transaction`), both with `key` = 32-byte hash. Returns 0, 1 (dead / unknown), 11 (the
+  object is larger than 1 MiB, `MAX_CHAIN_READ_BYTES`) or 12 (unknown kind). Partial loading as above.
 * `cells_query(script, script_len, script_type, addr, len_ptr, offset)` – `script` is a molecule `Script`
   (at most 4096 bytes), `script_type` 0 = lock, 1 = type; the args are matched as a **prefix**. Writes a
   molecule `OutPointVec` (u32 LE count, then 36-byte out points) of at most **64** live cells, in indexer
-  order. Returns 0, or 12 for a malformed script / script type.
+  order. Returns 0, or 12 for a malformed script, an invalid `hash_type` or an unknown script type. The call
+  does not wait for an indexer that is behind the tip: that is a failing node request.
 
-A failing node request stops the run (`script_error`). The VM time spent waiting for the node counts
-towards the wall-time limit.
+A failing node request stops the run (`script_error`). The time spent waiting for the node counts
+towards the wall-time limit, and a call that is still waiting at the limit is ended there (`timeout`).
 
 ## Random bytes (7050, since 0.6.1)
 
@@ -97,6 +112,19 @@ The skeleton must bring the capacity of its outputs (Σ outputs ≤ Σ of its li
 miner and counts as part of the fee: the whole fee of the run transaction (all inputs − all outputs) must not be
 above the job's `max_fee_shannons` or 1 CKB, otherwise the run fails and nothing is signed. So return the surplus
 in a skeleton output. The skeleton may not contain a job cell (the job lock allows exactly one).
+
+A skeleton is checked by itself before any node request and before anything is signed. The run fails if one of
+these does not hold:
+
+* at most **65536 bytes** (64 KiB), **64 inputs**, **64 outputs**, **32 cell deps** and **32 header deps**;
+* as many `outputs_data` as outputs;
+* no out point twice among the inputs or among the cell deps, and no input is the job cell of this run;
+* every `dep_type` and every lock and type `hash_type` in it is valid;
+* the sum of the output capacities fits 64 bits;
+* the fee for the skeleton's size alone (1,100 shannons per 1,000 bytes) is not above the job's `max_fee_shannons`.
+
+Building the transaction, with all its node requests, may take at most 60 seconds.
+
 A skeleton input must not be a runner-owned cell: a cell with the runner wallet lock, a dual lock naming the
 runner lock hash, a job cell, or a registry cell. Such a skeleton is rejected before signing and the run fails.
 
@@ -135,5 +163,8 @@ entries of consumed cells (`dead`, or `unknown` with a committed creating transa
 ## Limits
 
 Cycles (`limits.max_cycles_per_job`, `--max-cycles`), memory (fixed 4 MiB in the pinned ckb-vm), wall
-time (`limits.max_job_wall_seconds`, enforced through ckb-vm's pause flag). No network, filesystem,
+time (`limits.max_job_wall_seconds`, enforced through ckb-vm's pause flag; host calls neither start nor wait for
+the node after it). At most **256** storage write calls per run (`MAX_STORAGE_WRITES`: `kv_put`, `kv_delete`,
+`kv_mark_secret`, `delete_on_consume`), then they return 10. A run is also stopped when its service is no longer
+approved and enabled. No network, filesystem,
 process or wall-clock access for services.

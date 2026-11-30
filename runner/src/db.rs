@@ -7,6 +7,12 @@ use std::sync::Mutex;
 
 const KEEP_SECONDS: i64 = 24 * 3600;
 
+/// A job cell whose runs were interrupted this often (the runner ended while they were active) is not tried again.
+pub const MAX_INTERRUPTED_STARTS: u32 = 3;
+
+/// States in which a run is still active or waiting; every other state ends its open start.
+const UNFINISHED: [&str; 6] = ["Discovered", "Queued", "Scheduled", "Paused", "Running", "Completed"];
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -238,6 +244,18 @@ impl Db {
         if !has_disk {
             conn.execute_batch("ALTER TABLE samples ADD COLUMN disk_free_gb INTEGER")
                 .map_err(|e| format!("cannot migrate database: {e}"))?;
+        }
+        // `starts` counts the starts that did not end in this process; `start_open` = one is active now.
+        for col in ["starts", "start_open"] {
+            if conn
+                .prepare(&format!("SELECT {col} FROM job_runs LIMIT 0"))
+                .is_err()
+            {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE job_runs ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                ))
+                .map_err(|e| format!("cannot migrate database: {e}"))?;
+            }
         }
         // Added with the service catalog.
         conn.execute_batch(
@@ -639,6 +657,13 @@ impl Db {
             params![id, now(), state, note],
         )
         .map_err(|e| e.to_string())?;
+        if !UNFINISHED.contains(&state) {
+            c.execute(
+                "UPDATE job_runs SET starts = starts - start_open, start_open = 0 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if let (Some(n), true) = (
             note,
             ["Failed", "Rejected", "Lost", "Expired"].contains(&state),
@@ -778,17 +803,72 @@ impl Db {
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
-    /// On restart, runs that were interrupted go back to `Queued`.
+    /// Counts a start of a run. Stored before the work begins, so it stays if the runner ends during it.
+    pub fn start_run(&self, id: i64) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE job_runs SET starts = starts + 1 - start_open, start_open = 1 WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The work of `start_run` has ended, so the start does not count as interrupted.
+    pub fn end_run_start(&self, id: i64) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE job_runs SET starts = starts - start_open, start_open = 0 WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// At a requested shutdown: the active starts do not count as interrupted.
+    pub fn end_all_run_starts(&self) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE job_runs SET starts = starts - start_open, start_open = 0 WHERE start_open = 1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// How many starts of the job cell's runs were interrupted.
+    pub fn interrupted_starts(&self, outpoint: &str) -> Result<u32, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COALESCE(SUM(starts - start_open), 0) FROM job_runs WHERE outpoint = ?1",
+            [outpoint],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// On restart, runs that were interrupted go back to `Queued`. After `MAX_INTERRUPTED_STARTS` interrupted
+    /// starts of a job cell its run becomes `Failed` instead. Returns the number of queued runs.
     pub fn requeue_interrupted(&self) -> Result<usize, String> {
-        let ids: Vec<i64> = self
-            .runs_in(&["Running", "Scheduled", "Paused", "Completed"])?
-            .iter()
-            .map(|r| r.id)
-            .collect();
-        for id in &ids {
-            self.set_run_state(*id, "Queued", Some("restart"))?;
+        // Starts still open here belong to the process that ended: they stay counted.
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE job_runs SET start_open = 0 WHERE start_open = 1", [])
+            .map_err(|e| e.to_string())?;
+        let mut queued = 0;
+        for r in self.runs_in(&["Running", "Scheduled", "Paused", "Completed"])? {
+            let n = self.interrupted_starts(&r.outpoint)?;
+            if n >= MAX_INTERRUPTED_STARTS {
+                let why = format!("the runner ended {n} times during this job; it is not tried again");
+                tracing::warn!("job {}: {why}", r.outpoint);
+                self.set_run_state(r.id, "Failed", Some(&why))?;
+            } else {
+                self.set_run_state(r.id, "Queued", Some("restart"))?;
+                queued += 1;
+            }
         }
-        Ok(ids.len())
+        Ok(queued)
     }
 
     /// Records a settlement verified on chain and marks the run `Settled`.

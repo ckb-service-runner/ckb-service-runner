@@ -12,16 +12,19 @@
 use crate::app::AppState;
 use crate::chain::{Chain, RunJob};
 use crate::config::Config;
-use crate::db::{JobRun, Settlement};
+use crate::db::{JobRun, Settlement, MAX_INTERRUPTED_STARTS};
 use crate::jobs::{self, Job, Plan, Trigger};
-use crate::runtime::host::{ChainAccess, HostState, MAX_QUERY_RESULTS};
+use crate::runtime::host::{ChainAccess, ChainError, HostState, MAX_QUERY_RESULTS};
 use crate::runtime::vtx::{ckb_hash, VirtualTx};
 use crate::runtime::{self, Limits, Status};
 use crate::storage::Store;
 use ckb_types::{packed, prelude::*};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DISCOVERED: &str = "Discovered";
 pub const QUEUED: &str = "Queued";
@@ -48,6 +51,11 @@ const MAX_ATTEMPTS: usize = 3;
 const UNKNOWN_AFTER_BLOCKS: u64 = 30;
 /// A transaction still pending after this many blocks is given up.
 const PENDING_AFTER_BLOCKS: u64 = 500;
+/// Time limit for building and signing one run transaction, with all its node requests. Sending has the
+/// limits of its own requests: it is never cut off halfway.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the approval of the services with active runs is checked.
+const APPROVAL_POLL: Duration = Duration::from_millis(250);
 
 /// The `since` of the job input that proves the trigger (`job-cell-standard.md` §2).
 pub fn since_for(trigger: &Trigger) -> u64 {
@@ -74,20 +82,54 @@ struct NodeAccess {
     handle: tokio::runtime::Handle,
 }
 
+impl NodeAccess {
+    /// Waits for a whole node operation, at most until `deadline`.
+    fn wait<T>(
+        &self,
+        deadline: Option<Instant>,
+        work: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, ChainError> {
+        self.handle
+            .block_on(async {
+                match deadline {
+                    Some(d) => tokio::time::timeout_at(d.into(), work)
+                        .await
+                        .map_err(|_| ChainError::Deadline)
+                        .map(|r| r.map_err(ChainError::Failed)),
+                    None => Ok(work.await.map_err(ChainError::Failed)),
+                }
+            })
+            .and_then(|r| r)
+    }
+}
+
 impl ChainAccess for NodeAccess {
-    fn read(&self, kind: u64, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        self.handle.block_on(self.chain.read_for_service(kind, key))
+    fn read(
+        &self,
+        kind: u64,
+        key: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, ChainError> {
+        self.wait(deadline, self.chain.read_for_service(kind, key))
     }
 
-    fn query(&self, script: &[u8], script_type: u64) -> Result<Option<Vec<[u8; 36]>>, String> {
+    fn query(
+        &self,
+        script: &[u8],
+        script_type: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<[u8; 36]>>, ChainError> {
         let Ok(s) = packed::Script::from_slice(script) else {
             return Ok(None);
         };
-        let ops = self.handle.block_on(self.chain.query_for_service(
-            &s,
-            script_type,
-            MAX_QUERY_RESULTS,
-        ))?;
+        // `from_slice` checks the structure only, not the enum value.
+        if crate::chain::check_script(&s).is_err() {
+            return Ok(None);
+        }
+        let ops = self.wait(
+            deadline,
+            self.chain.query_for_service(&s, script_type, MAX_QUERY_RESULTS),
+        )?;
         Ok(Some(
             ops.iter()
                 .map(|o| o.as_slice().try_into().expect("36-byte out point"))
@@ -95,6 +137,48 @@ impl ChainAccess for NodeAccess {
         ))
     }
 }
+
+/// Whether the service is approved now: in the database and in the current config, both read again. The
+/// keeper asks before a run starts, before it signs and directly before it sends.
+fn check_approved(st: &AppState, service: &str) -> Result<(), String> {
+    let cfg = st.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if jobs::allowlist(&st.db, &cfg)?.contains(&service.to_ascii_lowercase()) {
+        Ok(())
+    } else {
+        Err("the service is no longer approved and enabled".into())
+    }
+}
+
+/// The stop flags of the running services. All are set when this is dropped, so that no VM goes on
+/// after the keeper has ended.
+struct StopFlags(Vec<(String, Arc<AtomicBool>)>);
+
+impl StopFlags {
+    /// Stops the services that are no longer approved. Never returns.
+    async fn watch(&self, st: &AppState) {
+        loop {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            for (service, stop) in &self.0 {
+                if !stop.load(Ordering::SeqCst) && check_approved(st, service).is_err() {
+                    tracing::warn!("service {service} is no longer approved: its active run is stopped");
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StopFlags {
+    fn drop(&mut self) {
+        for (_, stop) in &self.0 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Points of a batch at which a test can step in (`Keeper::hook`): the point and the service ID or out point.
+#[cfg(test)]
+type Hook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// What the sandbox produced for one run.
 struct Executed {
@@ -156,6 +240,8 @@ pub struct Keeper {
     chain: Arc<Chain>,
     /// Service programs by service ID (verified against it).
     code: HashMap<String, Vec<u8>>,
+    #[cfg(test)]
+    hook: Option<Hook>,
 }
 
 fn hex_of(b: &[u8]) -> String {
@@ -186,6 +272,8 @@ impl Keeper {
         Keeper {
             chain: Arc::new(chain),
             code: HashMap::new(),
+            #[cfg(test)]
+            hook: None,
         }
     }
 
@@ -300,6 +388,7 @@ impl Keeper {
                 None => {
                     if mine.iter().any(|r| BLOCKING.contains(&r.state.as_str()))
                         || mine.len() >= MAX_ATTEMPTS
+                        || st.db.interrupted_starts(&j.outpoint)? >= MAX_INTERRUPTED_STARTS
                     {
                         continue;
                     }
@@ -397,216 +486,168 @@ impl Keeper {
         }
         let mut out = Vec::new();
         let mut handles = Vec::new();
-        let storage_root = st.net_dir.join(&cfg.storage.path);
-        let block_info = [tip.number, tip.epoch, tip.median_ms];
+        let mut flags = StopFlags(Vec::new());
+        // From the first spawn on nothing returns early: a failure belongs to its group.
         for (code_hash, runs) in groups {
-            let loaded = match self.load(st, &code_hash).await {
-                Ok(e) => e,
-                Err(e) => {
-                    for (id, job) in runs {
-                        st.db.set_run_state(id, RUNNING, None)?;
-                        out.push(Executed {
-                            run_id: id,
-                            job,
-                            outcome: Err(e.clone()),
-                        });
-                    }
-                    continue;
-                }
-            };
             for (id, _) in &runs {
-                st.db.set_run_state(*id, RUNNING, None)?;
+                if let Err(e) = st.db.set_run_state(*id, RUNNING, None) {
+                    tracing::warn!("run {id}: {e}");
+                }
             }
-            let hash: [u8; 32] = hex::decode(code_hash.trim_start_matches("0x"))
-                .ok()
-                .and_then(|h| h.try_into().ok())
-                .ok_or("bad code hash")?;
-            let store_args = (
-                storage_root.clone(),
-                st.storage_key,
-                cfg.storage.per_service_quota_mb,
-                cfg.storage.total_quota_mb,
-            );
-            let key = st.service_key;
-            let chain = self.chain.clone();
-            let handle = tokio::runtime::Handle::current();
-            let limits = cfg.limits.clone();
-            handles.push(tokio::task::spawn_blocking(move || {
-                runs.into_iter()
-                    .map(|(id, job)| {
-                        let mut vtx = loaded.vtx(job.payload.clone());
-                        vtx.input.capacity = job.capacity;
-                        if let Ok((h, i)) = crate::chain::parse_out_point(&job.outpoint) {
-                            if let Ok(Ok(h)) =
-                                hex::decode(h.trim_start_matches("0x")).map(<[u8; 32]>::try_from)
-                            {
-                                vtx.input_out_point = (h, i);
-                            }
-                        }
-                        let store = Store::new(
-                            &store_args.0,
-                            &hex::encode(hash),
-                            store_args.1,
-                            store_args.2,
-                            store_args.3,
-                        );
-                        let state = HostState::new(vtx, block_info)
-                            .with_store(store)
-                            .with_signer(key, hash)
-                            .with_chain(Box::new(NodeAccess {
-                                chain: chain.clone(),
-                                handle: handle.clone(),
-                            }));
-                        let lim = Limits {
-                            max_cycles: job.max_cycles.min(limits.max_cycles_per_job),
-                            max_memory_mb: limits.max_vm_memory_mb,
-                            max_wall_seconds: limits.max_job_wall_seconds,
-                        };
-                        let outcome = runtime::run(&loaded.program, state, lim).map(|(o, s)| (o, s.skeleton));
-                        Executed {
-                            run_id: id,
-                            job,
-                            outcome,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            match self.start_group(st, cfg, &code_hash, &runs, tip, stop.clone()).await {
+                Ok(handle) => {
+                    flags.0.push((code_hash, stop));
+                    handles.push((runs, handle));
+                }
+                Err(e) => out.extend(runs.into_iter().map(|(run_id, job)| Executed {
+                    run_id,
+                    job,
+                    outcome: Err(e.clone()),
+                })),
+            }
         }
-        for h in handles {
-            out.extend(h.await.map_err(|e| format!("sandbox thread failed: {e}"))?);
+        let wait = async {
+            for (runs, handle) in handles {
+                match handle.await {
+                    Ok(done) => out.extend(done),
+                    Err(e) => {
+                        tracing::error!("sandbox thread failed: {e}");
+                        out.extend(runs.into_iter().map(|(run_id, job)| Executed {
+                            run_id,
+                            job,
+                            outcome: Err("the sandbox thread of this service failed".into()),
+                        }));
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = wait => {}
+            () = flags.watch(st) => {}
         }
         Ok(out)
     }
 
-    /// The refund lock script of a job (cached in the settings table by its hash).
-    async fn refund_lock(
-        &self,
-        st: &AppState,
-        job: &Job,
-    ) -> Result<Option<packed::Script>, String> {
-        let key = format!("refund_lock:{}", hex::encode(&job.refund_lock_hash));
-        if let Some(h) = st.db.get_setting(&key)? {
-            if let Some(s) = hex::decode(h)
-                .ok()
-                .and_then(|b| packed::Script::from_slice(&b).ok())
-            {
-                return Ok(Some(s));
-            }
-        }
-        let found = self
-            .chain
-            .find_lock(&job.outpoint, &job.refund_lock_hash)
-            .await?;
-        if let Some(s) = &found {
-            st.db.put_setting(&key, &hex::encode(s.as_slice()))?;
-        }
-        Ok(found)
+    /// Starts the runs of one service, one after another in one thread.
+    async fn start_group(
+        &mut self,
+        st: &Arc<AppState>,
+        cfg: &Config,
+        code_hash: &str,
+        runs: &[(i64, Job)],
+        tip: &crate::chain::TipInfo,
+        stop: Arc<AtomicBool>,
+    ) -> Result<tokio::task::JoinHandle<Vec<Executed>>, String> {
+        let loaded = self.load(st, code_hash).await?;
+        let hash: [u8; 32] = hex::decode(code_hash.trim_start_matches("0x"))
+            .ok()
+            .and_then(|h| h.try_into().ok())
+            .ok_or("bad code hash")?;
+        let storage_root = st.net_dir.join(&cfg.storage.path);
+        let quotas = (cfg.storage.per_service_quota_mb, cfg.storage.total_quota_mb);
+        let block_info = [tip.number, tip.epoch, tip.median_ms];
+        let chain = self.chain.clone();
+        let handle = tokio::runtime::Handle::current();
+        let limits = cfg.limits.clone();
+        let (st, service, runs) = (st.clone(), code_hash.to_string(), runs.to_vec());
+        #[cfg(test)]
+        let hook = self.hook.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let run = |id: i64, job: &Job| -> Result<(runtime::Outcome, Option<Vec<u8>>), String> {
+                #[cfg(test)]
+                if let Some(h) = &hook {
+                    h("start", &service);
+                }
+                check_approved(&st, &service)?;
+                if stop.load(Ordering::SeqCst) {
+                    return Err("stopped before the run started".into());
+                }
+                let mut vtx = loaded.vtx(job.payload.clone());
+                vtx.input.capacity = job.capacity;
+                if let Ok((h, i)) = crate::chain::parse_out_point(&job.outpoint) {
+                    if let Ok(Ok(h)) =
+                        hex::decode(h.trim_start_matches("0x")).map(<[u8; 32]>::try_from)
+                    {
+                        vtx.input_out_point = (h, i);
+                    }
+                }
+                let store = Store::new(
+                    &storage_root,
+                    &hex::encode(hash),
+                    st.storage_key,
+                    quotas.0,
+                    quotas.1,
+                );
+                let state = HostState::new(vtx, block_info)
+                    .with_stop(stop.clone())
+                    .with_store(store)
+                    .with_signer(st.service_key, hash)
+                    .with_chain(Box::new(NodeAccess {
+                        chain: chain.clone(),
+                        handle: handle.clone(),
+                    }));
+                let lim = Limits {
+                    max_cycles: job.max_cycles.min(limits.max_cycles_per_job),
+                    max_memory_mb: limits.max_vm_memory_mb,
+                    max_wall_seconds: limits.max_job_wall_seconds,
+                };
+                // Counted before the program runs: the count stays if the runner ends during the run.
+                st.db.start_run(id)?;
+                #[cfg(test)]
+                if let Some(h) = &hook {
+                    h("running", &service);
+                }
+                let outcome = runtime::run(&loaded.program, state, lim);
+                if let Err(e) = st.db.end_run_start(id) {
+                    tracing::warn!("run {id}: {e}");
+                }
+                outcome.map(|(o, s)| (o, s.skeleton))
+            };
+            runs.into_iter()
+                .map(|(run_id, job)| Executed {
+                    run_id,
+                    outcome: run(run_id, &job),
+                    job,
+                })
+                .collect()
+        }))
     }
 
-    /// Completes, signs and submits the run transactions one after another.
+    /// Completes, signs and submits the run transactions one after another, each in its own task: a panic
+    /// fails only its run. The task ends with the keeper (`JoinSet` aborts it when dropped).
     async fn submit(
         &self,
-        st: &AppState,
+        st: &Arc<AppState>,
         mut ctx: crate::chain::RunContext,
         executed: Vec<Executed>,
         data: &HashMap<String, Vec<u8>>,
         tip: u64,
     ) -> Result<(), String> {
         for e in executed {
-            let (o, skeleton) = match e.outcome {
-                Err(err) => {
-                    st.db.set_run_state(e.run_id, FAILED, Some(&err))?;
-                    continue;
-                }
-                Ok(x) => x,
+            let (run_id, outpoint) = (e.run_id, e.job.outpoint.clone());
+            let one = Submission {
+                chain: self.chain.clone(),
+                st: st.clone(),
+                ctx: ctx.clone(),
+                data: data.get(&outpoint).cloned(),
+                tip,
+                #[cfg(test)]
+                hook: self.hook.clone(),
             };
-            let result_hex = hex_of(&o.result);
-            st.db
-                .set_run_result(e.run_id, o.cycles, &result_hex, &o.debug)?;
-            if o.status != Status::Ok {
-                let why = match &o.error {
-                    Some(m) => format!("{} (exit {}): {m}", o.status.as_str(), o.exit_code),
-                    None => format!("{} (exit {})", o.status.as_str(), o.exit_code),
-                };
-                st.db.set_run_state(e.run_id, FAILED, Some(&why))?;
-                continue;
-            }
-            st.db.set_run_state(
-                e.run_id,
-                COMPLETED,
-                Some(&format!("{} cycles, result {result_hex}", o.cycles)),
-            )?;
-            let built = async {
-                let skeleton =
-                    match skeleton.filter(|s| !s.is_empty()) {
-                        None => None,
-                        Some(b) => Some(packed::Transaction::from_slice(&b).map_err(|_| {
-                            "the transaction skeleton is not a molecule Transaction"
-                        })?),
-                    };
-                let refund_lock = match self.refund_lock(st, &e.job).await {
-                    Ok(l) => l,
-                    Err(err) if e.job.remaining_runs <= 1 => return Err(err),
-                    Err(_) => None,
-                };
-                let run = RunJob {
-                    outpoint: e.job.outpoint.clone(),
-                    service_code_hash: hex::decode(e.job.code_hash.trim_start_matches("0x"))
-                        .map_err(|_| "bad code hash")?,
-                    capacity: e.job.capacity,
-                    data: data
-                        .get(&e.job.outpoint)
-                        .cloned()
-                        .ok_or("the job cell is gone")?,
-                    since: since_for(&e.job.trigger),
-                    tip_shannons: e.job.tip_shannons,
-                    max_fee_shannons: e.job.max_fee_shannons,
-                    remaining_runs: e.job.remaining_runs,
-                    refund_lock,
-                    skeleton,
-                };
-                self.chain.build_run(&ctx, &run).await
-            }
-            .await;
-            let built = match built {
-                Ok(b) => b,
-                Err(err) => {
-                    st.db.set_run_state(e.run_id, FAILED, Some(&err))?;
-                    continue;
+            let mut task = tokio::task::JoinSet::new();
+            task.spawn(one.run(e));
+            match task.join_next().await {
+                Some(Ok(Ok(Some(next)))) => ctx = next,
+                Some(Ok(Ok(None))) => {}
+                // The database failed.
+                Some(Ok(Err(err))) => return Err(err),
+                Some(Err(err)) => {
+                    tracing::error!("job {outpoint}: submitting failed: {err}");
+                    st.db
+                        .set_run_state(run_id, FAILED, Some("submitting this run failed unexpectedly"))?;
                 }
-            };
-            st.db.set_run_tx(e.run_id, &built.tx_hash, tip)?;
-            st.db.set_run_state(
-                e.run_id,
-                SUBMITTING,
-                Some(&format!("{} (fee {} shannons)", built.tx_hash, built.fee)),
-            )?;
-            match self.chain.send(&built.tx).await {
-                Ok(_) => {
-                    tracing::info!(
-                        "job {}: submitted {} (tip {} shannons)",
-                        e.job.outpoint,
-                        built.tx_hash,
-                        e.job.tip_shannons
-                    );
-                    ctx = built.next;
-                }
-                Err(msg) => {
-                    // The winner's transaction may only be in the pool: the cell is still live
-                    // on chain, but the node reports its input as spent.
-                    let live = !is_conflict(&msg)
-                        && self.chain.is_live(&e.job.outpoint).await.unwrap_or(true);
-                    let (state, note) = if live {
-                        (
-                            REJECTED,
-                            format!("the node rejected the transaction: {msg}"),
-                        )
-                    } else {
-                        (LOST, "the job cell was spent by someone else".to_string())
-                    };
-                    tracing::warn!("job {}: {note}", e.job.outpoint);
-                    st.db.set_run_state(e.run_id, state, Some(&note))?;
-                }
+                None => return Err("the submit task did not start".into()),
             }
         }
         Ok(())
@@ -661,6 +702,165 @@ impl Keeper {
     }
 }
 
+/// Builds, signs and sends the transaction of one run.
+struct Submission {
+    chain: Arc<Chain>,
+    st: Arc<AppState>,
+    ctx: crate::chain::RunContext,
+    /// Data of the job cell.
+    data: Option<Vec<u8>>,
+    tip: u64,
+    #[cfg(test)]
+    hook: Option<Hook>,
+}
+
+impl Submission {
+    /// A test steps in here (`Keeper::hook`).
+    #[cfg(test)]
+    fn at(&self, point: &str, outpoint: &str) {
+        if let Some(h) = &self.hook {
+            h(point, outpoint);
+        }
+    }
+
+    /// The refund lock script of a job (cached in the settings table by its hash).
+    async fn refund_lock(&self, job: &Job) -> Result<Option<packed::Script>, String> {
+        let db = &self.st.db;
+        let key = format!("refund_lock:{}", hex::encode(&job.refund_lock_hash));
+        if let Some(h) = db.get_setting(&key)? {
+            if let Some(s) = hex::decode(h)
+                .ok()
+                .and_then(|b| packed::Script::from_slice(&b).ok())
+            {
+                return Ok(Some(s));
+            }
+        }
+        let found = self
+            .chain
+            .find_lock(&job.outpoint, &job.refund_lock_hash)
+            .await?;
+        if let Some(s) = &found {
+            db.put_setting(&key, &hex::encode(s.as_slice()))?;
+        }
+        Ok(found)
+    }
+
+    /// The signed run transaction. The skeleton is checked before the first node request.
+    async fn build(
+        &self,
+        job: &Job,
+        skeleton: Option<Vec<u8>>,
+    ) -> Result<crate::chain::BuiltRun, String> {
+        let skeleton = skeleton
+            .filter(|s| !s.is_empty())
+            .map(|b| crate::chain::parse_skeleton(&b, &job.outpoint, job.max_fee_shannons))
+            .transpose()?;
+        let refund_lock = match self.refund_lock(job).await {
+            Ok(l) => l,
+            Err(err) if job.remaining_runs <= 1 => return Err(err),
+            Err(_) => None,
+        };
+        let run = RunJob {
+            outpoint: job.outpoint.clone(),
+            service_code_hash: hex::decode(job.code_hash.trim_start_matches("0x"))
+                .map_err(|_| "bad code hash")?,
+            capacity: job.capacity,
+            data: self.data.clone().ok_or("the job cell is gone")?,
+            since: since_for(&job.trigger),
+            tip_shannons: job.tip_shannons,
+            max_fee_shannons: job.max_fee_shannons,
+            remaining_runs: job.remaining_runs,
+            refund_lock,
+            skeleton,
+        };
+        let may_sign = || {
+            #[cfg(test)]
+            self.at("sign", &job.outpoint);
+            check_approved(&self.st, &job.code_hash)
+        };
+        self.chain.build_run(&self.ctx, &run, &may_sign).await
+    }
+
+    /// Returns the context for the next run if the transaction was sent. An error means that the database failed.
+    async fn run(self, e: Executed) -> Result<Option<crate::chain::RunContext>, String> {
+        let db = &self.st.db;
+        let fail = |why: &str| db.set_run_state(e.run_id, FAILED, Some(why)).map(|()| None);
+        let (o, skeleton) = match e.outcome {
+            Err(err) => return fail(&err),
+            Ok(x) => x,
+        };
+        let result_hex = hex_of(&o.result);
+        db.set_run_result(e.run_id, o.cycles, &result_hex, &o.debug)?;
+        // First, so that a run that was stopped for this reason says so.
+        if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
+            return fail(&err);
+        }
+        if o.status != Status::Ok {
+            return fail(&match &o.error {
+                Some(m) => format!("{} (exit {}): {m}", o.status.as_str(), o.exit_code),
+                None => format!("{} (exit {})", o.status.as_str(), o.exit_code),
+            });
+        }
+        db.set_run_state(
+            e.run_id,
+            COMPLETED,
+            Some(&format!("{} cycles, result {result_hex}", o.cycles)),
+        )?;
+        // Ends when the run becomes `Submitting` or `Failed`.
+        db.start_run(e.run_id)?;
+        #[cfg(test)]
+        self.at("build", &e.job.outpoint);
+        let built = match tokio::time::timeout(BUILD_TIMEOUT, self.build(&e.job, skeleton)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => return fail(&err),
+            Err(_) => {
+                return fail(&format!(
+                    "building the transaction took longer than {} s",
+                    BUILD_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        db.set_run_tx(e.run_id, &built.tx_hash, self.tip)?;
+        db.set_run_state(
+            e.run_id,
+            SUBMITTING,
+            Some(&format!("{} (fee {} shannons)", built.tx_hash, built.fee)),
+        )?;
+        #[cfg(test)]
+        self.at("send", &e.job.outpoint);
+        // A revocation after this check comes too late: a sent transaction cannot be recalled.
+        if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
+            return fail(&format!("{err}; the transaction was not sent"));
+        }
+        match self.chain.send(&built.tx).await {
+            Ok(_) => {
+                tracing::info!(
+                    "job {}: submitted {} (tip {} shannons)",
+                    e.job.outpoint,
+                    built.tx_hash,
+                    e.job.tip_shannons
+                );
+                Ok(Some(built.next))
+            }
+            Err(msg) => {
+                // The winner's transaction may only be in the pool: the cell is still live
+                // on chain, but the node reports its input as spent.
+                let live = !is_conflict(&msg)
+                    && self.chain.is_live(&e.job.outpoint).await.unwrap_or(true);
+                let (state, note) = if live {
+                    let msg = crate::presign::printable(&msg);
+                    (REJECTED, format!("the node rejected the transaction: {msg}"))
+                } else {
+                    (LOST, "the job cell was spent by someone else".to_string())
+                };
+                tracing::warn!("job {}: {note}", e.job.outpoint);
+                db.set_run_state(e.run_id, state, Some(&note))?;
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Whether a node error says that an input of our transaction was spent by another one.
 fn is_conflict(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
@@ -701,6 +901,7 @@ pub fn run_detail(st: &AppState, id: i64) -> Result<Option<Value>, String> {
     );
     v["attempt"] = json!(st.db.attempt_of(id)?);
     v["max_attempts"] = json!(MAX_ATTEMPTS);
+    v["interrupted_starts"] = json!(st.db.interrupted_starts(&r.outpoint)?);
     v["logs"] = json!(r.logs);
     v["result_hex"] = json!(r.result_hex);
     v["error"] = json!(r.error);
@@ -992,6 +1193,507 @@ mod audit_presign_tests {
             let other = job_data(50 * CKB, MAX_FEE, 70_000_000, 5000, &creator, runs);
             r.w.lock().unwrap().listed(&op)["output_data"] = json!(hx(other));
             assert_run_not_settled(&r).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_isolation_tests {
+    use super::*;
+    use crate::chain::{parse_out_point, CKB};
+    use crate::runtime::host::{Host, SVC_INVALID_ARGUMENT, SVC_OK};
+    use crate::testnode::{call_elf, job_data, key, loop_elf, output, rig, Arg, Rig, VM_BUF};
+    use ckb_types::bytes::Bytes;
+    use ckb_types::core::TransactionBuilder;
+    use ckb_types::packed::{CellDep, CellInput, CellOutput, OutPoint, Script};
+    use std::sync::Mutex;
+
+    const MAX_FEE: u64 = 10_000_000;
+
+    /// A registered runner with a wallet.
+    async fn ready() -> Rig {
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(100_000 * CKB);
+        r
+    }
+
+    fn refund() -> Script {
+        key(0x42).1
+    }
+
+    fn data(max_cycles: u64) -> Vec<u8> {
+        job_data(CKB, MAX_FEE, max_cycles, 5000, &refund(), 1)
+    }
+
+    fn add_job(r: &Rig, service: &str) -> String {
+        r.add_job_for(service, 600 * CKB, &data(70_000_000), &refund())
+    }
+
+    async fn keeper(r: &Rig, hook: impl Fn(&str, &str) + Send + Sync + 'static) -> Keeper {
+        let mut k = Keeper::new(r.chain().await);
+        k.hook = Some(Arc::new(hook));
+        k
+    }
+
+    /// A service that stores these bytes with `tx_skeleton_put`.
+    fn skeleton_elf(skeleton: &[u8]) -> Vec<u8> {
+        call_elf(&[(7030, &[Arg::Data, Arg::N(skeleton.len() as u32)])], skeleton)
+    }
+
+    /// Runs a job whose service returns `skeleton`, next to a job of an honest service. Only the first
+    /// one fails; returns its error.
+    async fn fails_alone(skeleton: &packed::Transaction) -> String {
+        let mut r = ready().await;
+        let bad = r.add_service(&skeleton_elf(skeleton.as_slice()));
+        let bad_job = add_job(&r, &bad);
+        let good_job = add_job(&r, &r.service);
+        r.tick().await.unwrap();
+        assert_eq!(r.run_of(&good_job).0, SUBMITTING, "{}", r.run_of(&good_job).1);
+        assert_eq!(r.sent().len(), 1);
+        let (state, error) = r.run_of(&bad_job);
+        assert_eq!(state, FAILED, "{error}");
+        // The gate for the next batch depends only on the run that was sent.
+        let open = r.st.db.runs_in(&[RUNNING, COMPLETED, SUBMITTING]).unwrap();
+        assert_eq!(open.len(), 1);
+        error
+    }
+
+    #[tokio::test]
+    async fn audit_p1_1_invalid_dep_type_fails_only_that_run() {
+        let skeleton = |dep_type: u8| {
+            let dep = CellDep::new_builder().dep_type(packed::Byte::new(dep_type)).build();
+            TransactionBuilder::default().cell_dep(dep).build().data()
+        };
+        for dep_type in [2, 0xff] {
+            let e = fails_alone(&skeleton(dep_type)).await;
+            assert!(e.contains("cell dep 0 has an invalid dep_type"), "{e}");
+        }
+        // Control: the same skeleton with a valid value is settled.
+        let mut r = ready().await;
+        let service = r.add_service(&skeleton_elf(skeleton(0).as_slice()));
+        let job = add_job(&r, &service);
+        r.tick().await.unwrap();
+        assert_eq!(r.run_of(&job).0, SUBMITTING, "{}", r.run_of(&job).1);
+        assert_eq!(r.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_p1_1_invalid_output_hash_type_fails_only_that_run() {
+        let bad = Script::new_builder().hash_type(packed::Byte::new(0xff)).build();
+        for (lock, type_, what) in [(&bad, None, "lock"), (&refund(), Some(&bad), "type")] {
+            let tx = TransactionBuilder::default()
+                .output(output(0, lock, type_))
+                .output_data(Bytes::new().pack())
+                .build()
+                .data();
+            let e = fails_alone(&tx).await;
+            assert!(e.contains(&format!("output 0 has an invalid {what} hash_type")), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p1_1_panic_in_submit_does_not_end_keeper() {
+        for point in ["build", "sign", "send"] {
+            let r = ready().await;
+            let (first, second) = (add_job(&r, &r.service), add_job(&r, &r.service));
+            let hit = Arc::new(Mutex::new(None));
+            let hit2 = hit.clone();
+            let mut k = keeper(&r, move |p, job| {
+                let mut hit = hit2.lock().unwrap_or_else(|e| e.into_inner());
+                if p == point && hit.is_none() {
+                    *hit = Some(job.to_string());
+                    panic!("test panic at {p}");
+                }
+            })
+            .await;
+            k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+            let failed = hit.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap();
+            let other = if failed == first { &second } else { &first };
+            assert_eq!(r.run_of(&failed).0, FAILED, "{point}");
+            assert_eq!(r.run_of(other).0, SUBMITTING, "{point}: {}", r.run_of(other).1);
+            assert_eq!(r.sent().len(), 1, "{point}");
+            // The keeper goes on.
+            k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p1_2_cells_query_invalid_hash_type_returns_code() {
+        use ckb_vm::machine::{DefaultCoreMachine, VERSION2};
+        use ckb_vm::memory::sparse::SparseMemory;
+        use ckb_vm::registers::{A0, A1, A2, A3, A4, A5, A7};
+        use ckb_vm::{CoreMachine, Memory, SupportMachine, Syscalls, ISA_B, ISA_IMC, ISA_MOP};
+        type Core = DefaultCoreMachine<u64, SparseMemory<u64>>;
+
+        let r = rig().await;
+        let chain = Arc::new(r.chain().await);
+        for (hash_type, code) in [(1u8, SVC_OK), (3, SVC_INVALID_ARGUMENT), (0xff, SVC_INVALID_ARGUMENT)] {
+            r.w.lock().unwrap().calls.clear();
+            let script = Script::new_builder().hash_type(packed::Byte::new(hash_type)).build();
+            let access = NodeAccess { chain: chain.clone(), handle: tokio::runtime::Handle::current() };
+            let ret = tokio::task::spawn_blocking(move || {
+                let vtx = VirtualTx::new(vec![], vec![], vec![], vec![]);
+                let state = HostState::new(vtx, [0; 3]).with_chain(Box::new(access));
+                let mut host = Host { state: Arc::new(Mutex::new(state)) };
+                let mut m = Core::new(ISA_IMC | ISA_B | ISA_MOP, VERSION2, u64::MAX);
+                m.memory_mut().store_bytes(0x1000, script.as_slice()).unwrap();
+                let args = [0x1000, script.as_slice().len() as u64, 0, 0x3000, 0x2000, 0];
+                m.set_register(A7, 7004);
+                for (reg, v) in [A0, A1, A2, A3, A4, A5].into_iter().zip(args) {
+                    m.set_register(reg, v);
+                }
+                host.ecall(&mut m).map(|_| m.registers()[A0])
+            })
+            .await
+            .expect("no panic");
+            assert_eq!(ret.unwrap(), code, "hash_type {hash_type}");
+            // An invalid script causes no node request.
+            assert_eq!(r.w.lock().unwrap().calls.is_empty(), code != SVC_OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p1_2_failure_stays_in_its_group() {
+        let mut r = ready().await;
+        // A service that queries with an invalid script, and one whose sandbox thread panics.
+        let script = Script::new_builder().hash_type(packed::Byte::new(0xff)).build();
+        let len = script.as_slice().len() as u32;
+        let query = [Arg::Data, Arg::N(len), Arg::N(0), Arg::N(VM_BUF), Arg::N(VM_BUF + 64), Arg::N(0)];
+        let querying = r.add_service(&call_elf(&[(7004, &query)], script.as_slice()));
+        let broken = r.add_service(&call_elf(&[], b"broken"));
+        // A service that cannot be loaded.
+        let missing = r.add_service(&call_elf(&[], b"missing"));
+        let gone = format!("0x{}:0", "77".repeat(32));
+        r.st.db.set_service_outpoint(&missing, &gone).unwrap();
+        r.cfg.limits.max_concurrent_jobs = 5;
+        let jobs = [&broken, &broken, &missing, &querying, &r.service].map(|s| add_job(&r, s));
+
+        let service = broken.clone();
+        let mut k = keeper(&r, move |point, id| {
+            assert!(point != "start" || id != service, "test panic in the sandbox thread");
+        })
+        .await;
+        k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+        for job in &jobs[..2] {
+            let (state, error) = r.run_of(job);
+            assert_eq!(state, FAILED);
+            assert!(error.contains("sandbox thread"), "{error}");
+        }
+        assert!(r.run_of(&jobs[2]).1.contains("not live"), "{:?}", r.run_of(&jobs[2]));
+        for job in &jobs[3..] {
+            assert_eq!(r.run_of(job).0, SUBMITTING, "{}", r.run_of(job).1);
+        }
+        assert_eq!(r.sent().len(), 2);
+    }
+
+    fn input(n: u32) -> CellInput {
+        let op = OutPoint::new_builder().index(Pack::<packed::Uint32>::pack(&n)).build();
+        CellInput::new(op, 0)
+    }
+
+    #[test]
+    fn audit_p1_3_skeleton_size_and_counts_limited() {
+        use crate::chain::{
+            out_point_from, parse_skeleton, validate_skeleton, SKELETON_MAX_BYTES, SKELETON_MAX_DEPS,
+            SKELETON_MAX_INPUTS, SKELETON_MAX_OUTPUTS,
+        };
+        let job = format!("0x{}:0", "02".repeat(32));
+        let job_point = out_point_from(&format!("0x{}", "02".repeat(32)), 0).unwrap();
+        let check = |b: TransactionBuilder| validate_skeleton(&b.build().data(), &job_point);
+        let new = TransactionBuilder::default;
+        let dep = |n: usize| CellDep::new_builder().out_point(input(n as u32).previous_output()).build();
+        let inputs = |n: usize| new().inputs((0..n as u32).map(input));
+        let outputs = |n: usize, cap: u64| {
+            let out: CellOutput = output(cap, &refund(), None);
+            new().outputs(vec![out; n]).outputs_data(vec![Bytes::new().pack(); n])
+        };
+        let deps = |n: usize| new().cell_deps((0..n).map(dep));
+        let headers = |n: usize| new().header_deps(vec![packed::Byte32::zero(); n]);
+
+        // At the limits a skeleton is accepted, one above it is not.
+        assert_eq!(check(inputs(SKELETON_MAX_INPUTS)), Ok(()));
+        assert!(check(inputs(SKELETON_MAX_INPUTS + 1)).unwrap_err().contains("65 inputs"));
+        assert_eq!(check(outputs(SKELETON_MAX_OUTPUTS, CKB)), Ok(()));
+        assert!(check(outputs(SKELETON_MAX_OUTPUTS + 1, CKB)).unwrap_err().contains("65 outputs"));
+        assert_eq!(check(deps(SKELETON_MAX_DEPS)), Ok(()));
+        assert!(check(deps(SKELETON_MAX_DEPS + 1)).unwrap_err().contains("33 cell deps"));
+        assert_eq!(check(headers(SKELETON_MAX_DEPS)), Ok(()));
+        assert!(check(headers(SKELETON_MAX_DEPS + 1)).unwrap_err().contains("33 header deps"));
+
+        let witness = |n: usize| new().witness(Bytes::from(vec![0u8; n]).pack());
+        let empty = witness(0).build().data().as_slice().len();
+        assert_eq!(check(witness(SKELETON_MAX_BYTES - empty)), Ok(()));
+        assert!(check(witness(SKELETON_MAX_BYTES - empty + 1)).unwrap_err().contains("65537 bytes"));
+        // Also before the bytes are decoded.
+        let e = parse_skeleton(&vec![0; SKELETON_MAX_BYTES + 1], &job, u64::MAX).unwrap_err();
+        assert!(e.contains("65537 bytes"), "{e}");
+
+        assert!(check(deps(1).cell_dep(dep(0))).unwrap_err().contains("repeats"));
+        assert!(check(outputs(2, CKB).output(output(1, &refund(), None))).unwrap_err().contains("differ"));
+        // The sum of the outputs does not wrap.
+        assert!(check(outputs(2, u64::MAX / 2 + 1)).unwrap_err().contains("overflow"));
+
+        // The fee for the skeleton's size must fit the job's limit.
+        let big = witness(50_000).build().data();
+        assert!(parse_skeleton(big.as_slice(), &job, 100_000).is_ok());
+        let e = parse_skeleton(big.as_slice(), &job, 50_000).unwrap_err();
+        assert!(e.contains("max_fee_shannons"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn audit_p1_3_repeated_outpoints_rejected_before_rpc() {
+        let r = ready().await;
+        let chain = r.chain().await;
+        let ctx = chain.run_context().await.unwrap();
+        let job = add_job(&r, &r.service);
+        let live = r.w.lock().unwrap().add(output(1000 * CKB, &refund(), None), &[0; 1000]);
+        let point = |op: &str| {
+            let (h, i) = parse_out_point(op).unwrap();
+            CellInput::new(crate::chain::out_point_from(&h, i).unwrap(), 0)
+        };
+        let run = |inputs: Vec<CellInput>, max_fee_shannons: u64| RunJob {
+            outpoint: job.clone(),
+            service_code_hash: hex::decode(&r.service[2..]).unwrap(),
+            capacity: 600 * CKB,
+            data: data(70_000_000),
+            since: 0,
+            tip_shannons: CKB,
+            max_fee_shannons,
+            remaining_runs: 1,
+            refund_lock: Some(refund()),
+            skeleton: Some(TransactionBuilder::default().inputs(inputs).build().data()),
+        };
+        r.w.lock().unwrap().calls.clear();
+        for (bad, why) in [
+            (run(vec![point(&live); 500], MAX_FEE), "500 inputs"),
+            (run(vec![point(&live); 2], MAX_FEE), "repeats"),
+            (run(vec![point(&job)], MAX_FEE), "is the job cell"),
+            (run(vec![point(&live)], 50), "max_fee_shannons"),
+        ] {
+            let e = chain.build_run(&ctx, &bad, &|| Ok(())).await.err().unwrap();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(r.w.lock().unwrap().calls.values().sum::<usize>(), 0, "{why}");
+        }
+
+        // The same on the keeper's path: the service's skeleton causes no request for its inputs.
+        let mut r = ready().await;
+        let live = r.w.lock().unwrap().add(output(1000 * CKB, &refund(), None), &[]);
+        let tx = TransactionBuilder::default().inputs(vec![point(&live); 500]).build().data();
+        let service = r.add_service(&skeleton_elf(tx.as_slice()));
+        let job = add_job(&r, &service);
+        let (w, before) = (r.w.clone(), Arc::new(Mutex::new(None)));
+        let seen = before.clone();
+        let mut k = keeper(&r, move |p, _| {
+            if p == "build" {
+                *seen.lock().unwrap() = Some(w.lock().unwrap().calls.clone());
+            }
+        })
+        .await;
+        k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+        assert_eq!(r.run_of(&job).0, FAILED);
+        assert!(r.run_of(&job).1.contains("500 inputs"));
+        assert_eq!(*before.lock().unwrap(), Some(r.w.lock().unwrap().calls.clone()));
+
+        // Control: one live input is requested once, without its data.
+        let r = ready().await;
+        let chain = r.chain().await;
+        let ctx = chain.run_context().await.unwrap();
+        let live = r.w.lock().unwrap().add(output(1000 * CKB, &refund(), None), &[]);
+        let job = add_job(&r, &r.service);
+        let tx = TransactionBuilder::default()
+            .input(point(&live))
+            .output(output(1000 * CKB, &refund(), None))
+            .output_data(Bytes::new().pack())
+            .build()
+            .data();
+        let good = RunJob {
+            outpoint: job,
+            service_code_hash: hex::decode(&r.service[2..]).unwrap(),
+            capacity: 600 * CKB,
+            data: data(70_000_000),
+            since: 0,
+            tip_shannons: CKB,
+            max_fee_shannons: MAX_FEE,
+            remaining_runs: 1,
+            refund_lock: Some(refund()),
+            skeleton: Some(tx),
+        };
+        {
+            let mut w = r.w.lock().unwrap();
+            w.calls.clear();
+            w.data_calls = 0;
+        }
+        assert!(chain.build_run(&ctx, &good, &|| Ok(())).await.is_ok());
+        let w = r.w.lock().unwrap();
+        assert_eq!((w.calls["get_live_cell"], w.data_calls), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn audit_p1_10_host_call_deadline() {
+        let r = rig().await;
+        let chain = Arc::new(r.chain().await);
+        let run = |program: Vec<u8>, wall: u32| {
+            let access = NodeAccess { chain: chain.clone(), handle: tokio::runtime::Handle::current() };
+            tokio::task::spawn_blocking(move || {
+                let vtx = VirtualTx::new(program.clone(), vec![], vec![], vec![]);
+                let state = HostState::new(vtx, [0; 3]).with_chain(Box::new(access));
+                let limits = Limits { max_cycles: 70_000_000, max_memory_mb: 4, max_wall_seconds: wall };
+                let t = Instant::now();
+                let (o, _) = runtime::run(&program, state, limits).unwrap();
+                (o, t.elapsed())
+            })
+        };
+        let script = Script::new_builder().hash_type(packed::Byte::new(1)).build();
+        let len = script.as_slice().len() as u32;
+        let (buf, len_ptr) = (Arg::N(VM_BUF), Arg::N(VM_BUF + 64));
+        let query = call_elf(
+            &[(7004, &[Arg::Data, Arg::N(len), Arg::N(0), buf, len_ptr, Arg::N(0)])],
+            script.as_slice(),
+        );
+        let read = call_elf(&[(7003, &[Arg::N(2), Arg::Data, buf, len_ptr, Arg::N(0)])], &[1; 32]);
+
+        // A slow node: the call ends at the run's wall time, not at the request's own limit.
+        {
+            let mut w = r.w.lock().unwrap();
+            for m in ["get_header", "get_indexer_tip"] {
+                w.delay.insert(m.into(), Duration::from_secs(4));
+            }
+        }
+        for program in [read, query.clone()] {
+            let (o, took) = run(program, 1).await.unwrap();
+            assert_eq!(o.status, Status::Timeout, "{:?}", o.error);
+            assert!(took < Duration::from_millis(2500), "{took:?}");
+        }
+
+        // An indexer that is behind: an error after one look, no waiting.
+        {
+            let mut w = r.w.lock().unwrap();
+            w.delay.clear();
+            w.indexer_tip = Some(1);
+            w.calls.clear();
+        }
+        let (o, _) = run(query.clone(), 30).await.unwrap();
+        assert_eq!(o.status, Status::ScriptError);
+        assert!(o.error.unwrap().contains("indexer is behind"));
+        assert_eq!(r.w.lock().unwrap().calls["get_indexer_tip"], 1);
+
+        // Control: an indexer at the tip.
+        r.w.lock().unwrap().indexer_tip = None;
+        assert_eq!(run(query, 30).await.unwrap().0.status, Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn audit_p1_11_revoked_service_not_started_or_sent() {
+        // Revoked in the database (as `csr service revoke` does in its own process) or in the config.
+        let revoke = |st: &AppState, service: &str, in_db: bool| {
+            if in_db {
+                st.db.set_service_status(service, crate::registry::NOT_APPROVED).unwrap();
+            } else {
+                st.config.write().unwrap().runtime.allowed_services.clear();
+            }
+        };
+        for point in ["start", "build", "sign", "send"] {
+            for in_db in [true, false] {
+                let r = ready().await;
+                let jobs = [add_job(&r, &r.service), add_job(&r, &r.service)];
+                let (st, service) = (r.st.clone(), r.service.clone());
+                let mut k = keeper(&r, move |p, _| {
+                    if p == point {
+                        revoke(&st, &service, in_db);
+                    }
+                })
+                .await;
+                k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+                assert!(r.sent().is_empty(), "{point}");
+                for job in &jobs {
+                    let (state, error) = r.run_of(job);
+                    assert_eq!(state, FAILED, "{point}");
+                    assert!(error.contains("no longer approved"), "{point}: {error}");
+                }
+                for run in r.st.db.runs().unwrap() {
+                    // Not started: no cycles. Not signed: no transaction.
+                    assert_eq!(run.cycles.is_none(), point == "start");
+                    assert!(point == "send" || run.result_tx.is_none(), "{point}");
+                }
+            }
+        }
+
+        // A run that is active when its service is revoked is stopped; another service goes on.
+        let mut r = ready().await;
+        let endless = r.add_service(&loop_elf());
+        r.cfg.limits.max_cycles_per_job = 1_000_000_000_000;
+        r.cfg.runtime.min_ckb_per_mcycle = 0.0;
+        *r.st.config.write().unwrap() = r.cfg.clone();
+        let data = data(r.cfg.limits.max_cycles_per_job);
+        let stopped = r.add_job_for(&endless, 600 * CKB, &data, &refund());
+        let other = add_job(&r, &r.service);
+        let st = r.st.clone();
+        let revoked_at = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            st.db.set_service_status(&endless, crate::registry::NOT_APPROVED).unwrap();
+            Instant::now()
+        });
+        r.tick().await.unwrap();
+        // The wall-time limit is 30 s.
+        assert!(revoked_at.await.unwrap().elapsed() < Duration::from_secs(10));
+        let (state, error) = r.run_of(&stopped);
+        assert_eq!(state, FAILED);
+        assert!(error.contains("no longer approved"), "{error}");
+        assert_eq!(r.run_of(&other).0, SUBMITTING, "{}", r.run_of(&other).1);
+    }
+
+    #[tokio::test]
+    async fn audit_p5_12_interrupted_runs_counted() {
+        // `clean` = the operator stops the runner each time; otherwise it is killed.
+        for clean in [false, true] {
+            let r = ready().await;
+            let job = add_job(&r, &r.service);
+            // The thread stands still in the started run, as in a process that is killed there.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            let hook: Hook = Arc::new(move |point, _| {
+                if point == "running" {
+                    started.send(()).unwrap();
+                    let _ = held.lock().unwrap().recv();
+                }
+            });
+            for n in 1..=MAX_INTERRUPTED_STARTS {
+                let mut k = Keeper::new(r.chain().await);
+                k.hook = Some(hook.clone());
+                tokio::select! {
+                    x = k.tick(&r.st, &r.cfg, true, None) => panic!("the run ended: {x:?}"),
+                    _ = starts.recv() => {}
+                }
+                assert_eq!(r.run_of(&job).0, RUNNING);
+                if clean {
+                    r.st.db.end_all_run_starts().unwrap();
+                }
+                // The next start of the runner.
+                let queued = r.st.db.requeue_interrupted().unwrap();
+                let counted = if clean { 0 } else { n };
+                assert_eq!(r.st.db.interrupted_starts(&job).unwrap(), counted);
+                assert_eq!(queued, usize::from(counted < MAX_INTERRUPTED_STARTS));
+            }
+            let (state, error) = r.run_of(&job);
+            if clean {
+                assert_eq!(state, QUEUED);
+            } else {
+                assert_eq!(state, FAILED);
+                assert!(error.contains("ended 3 times"), "{error}");
+                let id = r.st.db.runs().unwrap()[0].id;
+                let detail = run_detail(&r.st, id).unwrap().unwrap();
+                assert_eq!(detail["interrupted_starts"], 3);
+                assert_eq!(detail["error"], json!(error));
+                // No new run of this job; a new job still runs.
+                let next = add_job(&r, &r.service);
+                r.tick().await.unwrap();
+                assert_eq!(r.run_of(&job).0, FAILED);
+                assert_eq!(r.run_of(&next).0, SUBMITTING, "{}", r.run_of(&next).1);
+                assert_eq!(r.st.db.interrupted_starts(&next).unwrap(), 0);
+            }
+            drop(release);
         }
     }
 }

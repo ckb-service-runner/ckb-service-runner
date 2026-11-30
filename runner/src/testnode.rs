@@ -68,10 +68,60 @@ pub fn key(b: u8) -> (secp256k1::SecretKey, Script) {
 
 /// A RISC-V program that ends with exit code 0.
 pub fn exit0_elf() -> Vec<u8> {
+    call_elf(&[], &[])
+}
+
+/// A RISC-V program that never ends.
+pub fn loop_elf() -> Vec<u8> {
+    elf(&[0x0000_006f], &[]) // jal x0, 0
+}
+
+/// Free VM memory for buffers (filled with zeros).
+pub const VM_BUF: u32 = 0x30_0000;
+
+/// An argument of a host call in `call_elf`: a number below 2^31, or the address of the program's data.
+#[derive(Clone, Copy)]
+pub enum Arg {
+    N(u32),
+    Data,
+}
+
+/// A RISC-V program that makes these host calls (number, arguments), then ends with exit code 0.
+pub fn call_elf(calls: &[(u32, &[Arg])], data: &[u8]) -> Vec<u8> {
+    let exit: (u32, &[Arg]) = (93, &[Arg::N(0)]);
+    let all: Vec<_> = calls.iter().chain([&exit]).collect();
+    // Two instructions per register, one for the call.
+    let len: usize = all.iter().map(|(_, args)| 2 * (args.len() + 1) + 1).sum();
+    let data_at = ELF_BASE as u32 + ELF_START as u32 + 4 * len as u32;
+    let mut code = Vec::new();
+    let li = |code: &mut Vec<u32>, reg: u32, v: u32| {
+        let hi = (v + 0x800) >> 12;
+        let lo = v.wrapping_sub(hi << 12) & 0xfff;
+        code.push(hi << 12 | reg << 7 | 0x37); // lui
+        code.push(lo << 20 | reg << 15 | reg << 7 | 0x1b); // addiw
+    };
+    for (number, args) in all {
+        for (i, a) in args.iter().enumerate() {
+            let v = match *a {
+                Arg::N(n) => n,
+                Arg::Data => data_at,
+            };
+            li(&mut code, 10 + i as u32, v);
+        }
+        li(&mut code, 17, *number);
+        code.push(0x0000_0073); // ecall
+    }
+    assert_eq!(code.len(), len);
+    elf(&code, data)
+}
+
+const ELF_BASE: u64 = 0x10000;
+const ELF_START: u64 = 64 + 56;
+
+fn elf(code: &[u32], data: &[u8]) -> Vec<u8> {
     let mut e = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let code: [u32; 3] = [0x0000_0513, 0x05d0_0893, 0x0000_0073]; // a0 = 0, a7 = 93, ecall
-    let (base, start) = (0x10000u64, 64 + 56u64);
-    let size = start + 4 * code.len() as u64;
+    let (base, start) = (ELF_BASE, ELF_START);
+    let size = start + (4 * code.len() + data.len()) as u64;
     e.extend(2u16.to_le_bytes());
     e.extend(243u16.to_le_bytes());
     e.extend(1u32.to_le_bytes());
@@ -88,6 +138,7 @@ pub fn exit0_elf() -> Vec<u8> {
         e.extend(v.to_le_bytes());
     }
     code.iter().for_each(|c| e.extend(c.to_le_bytes()));
+    e.extend(data);
     e
 }
 
@@ -127,6 +178,12 @@ pub struct World {
     pub ignore_search_mode: bool,
     pub sent: Vec<Value>,
     pub calls: HashMap<String, usize>,
+    /// `get_live_cell` calls that asked for the cell data.
+    pub data_calls: usize,
+    /// The indexer's tip, if it is not `tip`.
+    pub indexer_tip: Option<u64>,
+    /// How long the node waits before it answers these methods.
+    pub delay: HashMap<String, std::time::Duration>,
 }
 
 impl World {
@@ -141,6 +198,9 @@ impl World {
             ignore_search_mode: false,
             sent: vec![],
             calls: HashMap::new(),
+            data_calls: 0,
+            indexer_tip: None,
+            delay: HashMap::new(),
         }
     }
 
@@ -212,7 +272,7 @@ impl World {
                                        "epoch": "0x7080018000001", "timestamp": hex(CLOCK)}),
             "get_tip_block_number" => hex(self.tip),
             "get_block_median_time" => hex(CLOCK),
-            "get_indexer_tip" => json!({"block_number": hex(self.tip)}),
+            "get_indexer_tip" => json!({"block_number": hex(self.indexer_tip.unwrap_or(self.tip))}),
             "get_block_by_number" => self.genesis.clone(),
             "test_tx_pool_accept" => json!({"cycles": "0x1", "fee": "0x1"}),
             "sync_state" => json!({"ibd": false, "best_known_block_number": hex(self.tip)}),
@@ -221,6 +281,7 @@ impl World {
             "tx_pool_info" => json!({"pending": "0x0", "proposed": "0x0"}),
             "get_cells" => json!({"objects": self.search(&p[0]), "last_cursor": "0x"}),
             "get_live_cell" => {
+                self.data_calls += usize::from(p[1] == true);
                 let i = crate::node::rpc::hex_u64(&p[0]["index"]).unwrap();
                 let op = format!("{}:{i}", p[0]["tx_hash"].as_str().unwrap());
                 match (self.live.get(&op), self.cells.iter().find(|c| c["out_point"] == p[0])) {
@@ -253,7 +314,12 @@ async fn serve(w: Arc<Mutex<World>>) -> String {
         axum::routing::post(move |axum::Json(q): axum::Json<Value>| {
             let w = w.clone();
             async move {
-                let r = w.lock().unwrap().answer(q["method"].as_str().unwrap(), &q["params"]);
+                let method = q["method"].as_str().unwrap();
+                let r = w.lock().unwrap().answer(method, &q["params"]);
+                let delay = w.lock().unwrap().delay.get(method).copied();
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
                 axum::Json(match r {
                     Ok(r) => json!({"jsonrpc": "2.0", "id": 1, "result": r}),
                     Err(e) => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": e}}),
@@ -389,6 +455,34 @@ impl Rig {
     pub fn job_output(&self, cap: u64) -> CellOutput {
         let args = deployment()["registry_type_hash"].as_str().unwrap().to_string();
         output(cap, &deployed("job_lock", &args), Some(&deployed("job_type", &self.service)))
+    }
+
+    /// Adds an approved service with this program (as `rig` does for `exit0_elf`); returns its ID.
+    pub fn add_service(&mut self, program: &[u8]) -> String {
+        let id = hx(ckb_hash::blake2b_256(program));
+        let code = self.w.lock().unwrap().add(output(100_000 * CKB, &key(0x78).1, None), program);
+        self.st.db.add_service(&id, "test", "rust").unwrap();
+        self.st.db.set_service_outpoint(&id, &code).unwrap();
+        self.st.db.set_service_status(&id, crate::registry::ENABLED).unwrap();
+        self.cfg.runtime.allowed_services.push(id.clone());
+        *self.st.config.write().unwrap() = self.cfg.clone();
+        id
+    }
+
+    /// As `add_job`, for another service.
+    pub fn add_job_for(&self, service: &str, cap: u64, data: &[u8], refund: &Script) -> String {
+        let o = output(cap, &self.job_output(cap).lock(), Some(&deployed("job_type", service)));
+        let mut w = self.w.lock().unwrap();
+        let h = w.create(&[(o.clone(), data.to_vec()), (output(61 * CKB, refund, None), vec![])]);
+        w.list(&h, 0, &o, data)
+    }
+
+    /// `(state, error)` of the run of this job cell.
+    pub fn run_of(&self, outpoint: &str) -> (String, String) {
+        let runs = self.st.db.runs().unwrap();
+        let mine: Vec<_> = runs.into_iter().filter(|r| r.outpoint == outpoint).collect();
+        assert_eq!(mine.len(), 1, "runs of {outpoint}");
+        (mine[0].state.clone(), mine[0].error.clone().unwrap_or_default())
     }
 
     /// A real job cell; its creating transaction also has an output with the refund lock.

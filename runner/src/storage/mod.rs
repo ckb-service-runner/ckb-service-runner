@@ -201,6 +201,21 @@ impl Store {
         Ok(Some((p[0] != 0, p[3 + klen..].to_vec())))
     }
 
+    /// Length of the stored value, from the file's metadata only (nothing is read or decrypted); 0 if missing.
+    pub fn value_len(&self, key: &[u8]) -> u64 {
+        let overhead = FILE_OVERHEAD.saturating_add(key.len() as u64);
+        fs::metadata(self.dir().join(self.file_name(key)))
+            .map(|m| m.len().saturating_sub(overhead))
+            .unwrap_or(0)
+    }
+
+    /// Size of the service's rules file, from its metadata only; 0 if missing.
+    pub fn rules_len(&self) -> u64 {
+        fs::metadata(self.dir().join(RULES_FILE))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
     fn write_entry(&self, key: &[u8], secret: bool, value: &[u8]) -> Result<(), String> {
         let dir = self.dir();
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;

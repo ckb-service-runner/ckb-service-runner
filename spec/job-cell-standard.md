@@ -279,7 +279,18 @@ given up after 500 blocks as well. A given-up run becomes `Rejected` while the j
 otherwise.
 
 **Restart.** When the runner starts, runs in `Running`, `Scheduled`, `Paused` or `Completed` go back to
-`Queued`; `Submitting` runs are followed on.
+`Queued`; `Submitting` runs are followed on. A start is counted before the service runs and before its
+transaction is built, and it stays counted when the runner ends during that work. After **3 interrupted starts**
+of a job cell its run becomes `Failed` with the reason, and the job is not tried again. A requested stop of the
+runner does not count. Jobs that were active at the same moment are counted together.
+
+**Isolation.** Each service's runs have their own sandbox thread, and building and sending each transaction is a
+task of its own. An unexpected failure there makes only that service's runs, or only that run, `Failed`.
+
+**Approval.** The runner checks that the service is approved and enabled before each run starts, before the
+signature and directly before sending. When it no longer is, an active run is stopped and the run becomes
+`Failed`. A change after the last check comes too late: a transaction that was sent cannot be recalled.
+The service's stored data is kept.
 
 **Batch abort.** If executing or submitting a batch fails as a whole, the runs of that batch still in
 `Running`, `Completed` or `Scheduled` become `Failed` (one attempt each), so the next batch can start.
@@ -288,7 +299,8 @@ otherwise.
 after the chain clock of the config cell). The runs stay waiting and the jobs page shows the reason.
 
 **Pause rule.** The R2 and resource holds pause only runs that have not started yet. A run that has
-started finishes, within `max_job_wall_seconds`.
+started finishes, within `max_job_wall_seconds`. This does not apply to a service that is revoked or disabled
+(see Approval).
 
 A service must tolerate being run more than once for one job cell.
 

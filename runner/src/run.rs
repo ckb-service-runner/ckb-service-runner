@@ -798,6 +798,14 @@ pub async fn run(
         while tasks.join_next().await.is_some() {}
     })
     .await;
+    if result.is_ok() {
+        // A requested stop: end the keeper (its drop stops the sandbox), then do not count the runs it
+        // interrupted. After a crash or an error they stay counted.
+        let _ = tokio::time::timeout(Duration::from_secs(1), tasks.shutdown()).await;
+        if let Err(e) = state.db.end_all_run_starts() {
+            tracing::warn!("cannot update the interrupted job runs: {e}");
+        }
+    }
     result
 }
 

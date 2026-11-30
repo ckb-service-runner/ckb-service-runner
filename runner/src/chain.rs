@@ -1013,16 +1013,21 @@ impl Chain {
 
     async fn wait_indexer(&self) -> Result<(), String> {
         for _ in 0..100 {
-            let tip = hex_u64(&self.call("get_tip_header", json!([])).await?["number"]);
-            let it = self.call("get_indexer_tip", json!([])).await?;
-            if let (Some(tip), Some(idx)) = (tip, hex_u64(&it["block_number"])) {
-                if indexer_ready(tip, idx) {
-                    return Ok(());
-                }
+            if self.indexer_caught_up().await? {
+                return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         Err("the node's indexer does not catch up with the tip".into())
+    }
+
+    async fn indexer_caught_up(&self) -> Result<bool, String> {
+        let tip = hex_u64(&self.call("get_tip_header", json!([])).await?["number"]);
+        let it = self.call("get_indexer_tip", json!([])).await?;
+        Ok(match (tip, hex_u64(&it["block_number"])) {
+            (Some(tip), Some(idx)) => indexer_ready(tip, idx),
+            _ => false,
+        })
     }
 
     /// All live cells matching the search key (at most 320 pages of 64).
@@ -1780,8 +1785,12 @@ impl Chain {
         cell_consumed(&self.rpc, &h, i).await
     }
 
+    /// Is the cell live? The cell data is not requested.
     pub async fn is_live(&self, outpoint: &str) -> Result<bool, String> {
-        Ok(self.live_cell(outpoint).await?.is_some())
+        let (h, i) = parse_out_point(outpoint)?;
+        let point = json!({"tx_hash": h, "index": format!("0x{i:x}")});
+        let r = self.call("get_live_cell", json!([point, false])).await?;
+        Ok(r["status"] == "live")
     }
 
     /// Everything a run transaction needs besides the job: a runner wallet cell and the deps. The
@@ -1877,7 +1886,18 @@ impl Chain {
     /// sits at the **same index** as the job input (`JOB_INDEX`, F-CON-003); the skeleton's inputs and
     /// outputs follow it. The fee comes from the job, so the wallet grows by exactly the tip. All amounts come
     /// from verified cells, and `presign::check` accepts the finished transaction before it is signed.
-    pub async fn build_run(&self, ctx: &RunContext, job: &RunJob) -> Result<BuiltRun, String> {
+    /// `may_sign` is asked directly before the signature; its error is returned and nothing is signed.
+    pub async fn build_run(
+        &self,
+        ctx: &RunContext,
+        job: &RunJob,
+        may_sign: &(dyn Fn() -> Result<(), String> + Sync),
+    ) -> Result<BuiltRun, String> {
+        // Before any node request.
+        if let Some(t) = &job.skeleton {
+            let (h, i) = parse_out_point(&job.outpoint)?;
+            check_skeleton(t, &out_point_from(&h, i)?, job.max_fee_shannons)?;
+        }
         let key = self
             .service_key
             .as_ref()
@@ -1984,17 +2004,14 @@ impl Chain {
                     .build(),
             )
         };
-        // 1,100 shannons per KB of the serialized transaction (the node's minimum is 1,000).
-        let size = (build(0)?.data().as_slice().len() as u64)
-            .checked_add(4)
-            .ok_or("size overflow")?;
-        let fee = size.checked_mul(1100).ok_or("fee overflow")?.div_ceil(1000);
+        let fee = fee_for_size(build(0)?.data().as_slice().len())?;
         let checked = presign::check(
             build(fee)?,
             all,
             &outputs(fee)?,
             Some(job.max_fee_shannons),
         )?;
+        may_sign()?;
         let tx = sign_wallet_inputs(&checked, 1, key)?;
         let next = RunContext {
             runner: presign::own_output(&tx, 0)?,
@@ -2159,7 +2176,11 @@ impl Chain {
         script_type: u64,
         limit: usize,
     ) -> Result<Vec<OutPoint>, String> {
-        self.wait_indexer().await?;
+        // A service does not wait for an indexer that is behind.
+        check_script(script)?;
+        if !self.indexer_caught_up().await? {
+            return Err("the node's indexer is behind the tip".into());
+        }
         let key = json!({
             "script": json::Script::from(script.clone()),
             "script_type": if script_type == 0 { "lock" } else { "type" },
@@ -2273,6 +2294,115 @@ pub fn created_and_committed(tx: &Value, index: u32) -> bool {
         && tx["transaction"]["outputs"]
             .as_array()
             .is_some_and(|o| (index as usize) < o.len())
+}
+
+/// Limits of a service's transaction skeleton (`spec/host-interface.md`). `SKELETON_MAX_DEPS` holds for the cell
+/// deps and for the header deps.
+pub const SKELETON_MAX_BYTES: usize = 65536;
+pub const SKELETON_MAX_INPUTS: usize = 64;
+pub const SKELETON_MAX_OUTPUTS: usize = 64;
+pub const SKELETON_MAX_DEPS: usize = 32;
+
+/// The fee of a transaction of `len` bytes: 1,100 shannons per KB of its size in a block (the node's minimum
+/// is 1,000).
+fn fee_for_size(len: usize) -> Result<u64, String> {
+    let size = (len as u64).checked_add(4).ok_or("size overflow")?;
+    Ok(size.checked_mul(1100).ok_or("fee overflow")?.div_ceil(1000))
+}
+
+/// A script whose `hash_type` has a JSON form.
+pub(crate) fn check_script(s: &Script) -> Result<(), String> {
+    ScriptHashType::try_from(s.hash_type())
+        .map(|_| ())
+        .map_err(|_| "invalid hash_type in a script".to_string())
+}
+
+/// Checks a service's skeleton by itself, before any node request and before anything is signed: its size and
+/// counts, its enum values, its inputs (none twice, not the job cell) and the sum of its outputs.
+pub(crate) fn validate_skeleton(
+    tx: &packed::Transaction,
+    job_out_point: &packed::OutPoint,
+) -> Result<(), String> {
+    let bad = |why: String| Err(format!("invalid transaction skeleton: {why}"));
+    let raw = tx.raw();
+    for (what, n, max) in [
+        ("bytes", tx.as_slice().len(), SKELETON_MAX_BYTES),
+        ("inputs", raw.inputs().len(), SKELETON_MAX_INPUTS),
+        ("outputs", raw.outputs().len(), SKELETON_MAX_OUTPUTS),
+        ("cell deps", raw.cell_deps().len(), SKELETON_MAX_DEPS),
+        ("header deps", raw.header_deps().len(), SKELETON_MAX_DEPS),
+    ] {
+        if n > max {
+            return bad(format!("{n} {what}, at most {max} are allowed"));
+        }
+    }
+    if raw.outputs().len() != raw.outputs_data().len() {
+        return bad("the numbers of outputs and outputs_data differ".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (n, input) in raw.inputs().into_iter().enumerate() {
+        let point = input.previous_output();
+        if point.as_slice() == job_out_point.as_slice() {
+            return bad(format!("input {n} is the job cell"));
+        }
+        if !seen.insert(point.as_bytes()) {
+            return bad(format!("input {n} repeats an out point"));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (n, dep) in raw.cell_deps().into_iter().enumerate() {
+        if DepType::try_from(dep.dep_type()).is_err() {
+            return bad(format!("cell dep {n} has an invalid dep_type"));
+        }
+        if !seen.insert(dep.out_point().as_bytes()) {
+            return bad(format!("cell dep {n} repeats an out point"));
+        }
+    }
+    for (n, o) in raw.outputs().into_iter().enumerate() {
+        for (what, script) in [("lock", Some(o.lock())), ("type", o.type_().to_opt())] {
+            if script.is_some_and(|s| check_script(&s).is_err()) {
+                return bad(format!("output {n} has an invalid {what} hash_type"));
+            }
+        }
+    }
+    sum_capacity(raw.outputs().into_iter().map(|o| Unpack::<u64>::unpack(&o.capacity())))
+        .map_err(|e| format!("invalid transaction skeleton: {e}"))?;
+    Ok(())
+}
+
+/// `validate_skeleton`, and the fee for the skeleton's size alone must fit `max_fee`.
+fn check_skeleton(
+    tx: &packed::Transaction,
+    job_out_point: &packed::OutPoint,
+    max_fee: u64,
+) -> Result<(), String> {
+    validate_skeleton(tx, job_out_point)?;
+    let min = fee_for_size(tx.as_slice().len())?;
+    if min > max_fee {
+        return Err(format!(
+            "the fee for the transaction skeleton alone ({min} shannons) is above the job's max_fee_shannons ({max_fee})"
+        ));
+    }
+    Ok(())
+}
+
+/// The skeleton a service stored with `tx_skeleton_put`, decoded and checked (no node request).
+pub(crate) fn parse_skeleton(
+    bytes: &[u8],
+    job_outpoint: &str,
+    max_fee: u64,
+) -> Result<packed::Transaction, String> {
+    if bytes.len() > SKELETON_MAX_BYTES {
+        return Err(format!(
+            "invalid transaction skeleton: {} bytes, at most {SKELETON_MAX_BYTES} are allowed",
+            bytes.len()
+        ));
+    }
+    let tx = packed::Transaction::from_slice(bytes)
+        .map_err(|_| "the transaction skeleton is not a molecule Transaction")?;
+    let (h, i) = parse_out_point(job_outpoint)?;
+    check_skeleton(&tx, &out_point_from(&h, i)?, max_fee)?;
+    Ok(tx)
 }
 
 /// What a skeleton input must not be: a cell owned by the runner.
@@ -2585,7 +2715,7 @@ mod tests {
                 refund_lock: Some(refund.clone()),
                 skeleton: Some(skeleton(sk_out)),
             };
-            let built = c.build_run(&ctx, &job(80 * CKB)).await.unwrap();
+            let built = c.build_run(&ctx, &job(80 * CKB), &|| Ok(())).await.unwrap();
             let tx = built.tx;
             let input = tx.inputs().get(JOB_INDEX).unwrap();
             assert_eq!(out_point_str(&input.previous_output()), job_op);
@@ -2605,7 +2735,7 @@ mod tests {
             assert_eq!(out_point_str(built.next.runner.out_point()), format!("{}:0", built.tx_hash));
             assert_eq!(built.next.runner.capacity(), 101 * CKB);
             // capacity that the skeleton does not use is part of the fee
-            let e = c.build_run(&ctx, &job(70 * CKB)).await.err().unwrap();
+            let e = c.build_run(&ctx, &job(70 * CKB), &|| Ok(())).await.err().unwrap();
             assert!(e.contains("the fee"), "{e}");
         }
     }
