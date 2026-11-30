@@ -162,7 +162,7 @@ fn encode_segment(s: &str) -> String {
     out
 }
 
-async fn get(http: &reqwest::Client, url: &str) -> Result<Option<Value>, String> {
+async fn get(http: &reqwest::Client, url: &str, limit: usize) -> Result<Option<Value>, String> {
     let resp = http
         .get(url)
         .send()
@@ -174,12 +174,14 @@ async fn get(http: &reqwest::Client, url: &str) -> Result<Option<Value>, String>
         return Ok(None);
     }
     if !status.is_success() {
+        // Error answers are bounded too; the body itself is not used.
+        let _ = crate::network::read_body_limited(resp, crate::network::MONITOR_SMALL_LIMIT).await;
         return Err(format!("monitor replied {status}"));
     }
-    resp.json::<Value>()
+    crate::network::read_json_limited::<Value>(resp, limit)
         .await
         .map(Some)
-        .map_err(|e| format!("bad monitor reply: {}", e.without_url()))
+        .map_err(|e| format!("bad monitor reply: {e}"))
 }
 
 /// HTTP client for monitor requests: no proxy, no redirects.
@@ -200,12 +202,12 @@ async fn fetch(
     net_name: &str,
 ) -> Result<(NetworkStats, Option<NodeStats>, Option<Value>), String> {
     let http = crate::network::http_client(TIMEOUT)?;
-    let net = get(&http, &format!("{base}/v1/network"))
+    let net = get(&http, &format!("{base}/v1/network"), crate::network::MONITOR_LIMIT)
         .await?
         .ok_or_else(|| "monitor has no /v1/network".to_string())?;
     let mut network: NetworkStats =
         serde_json::from_value(net).map_err(|e| format!("bad /v1/network reply: {e}"))?;
-    let parsed = match get(&http, &format!("{base}/v1/locations")).await {
+    let parsed = match get(&http, &format!("{base}/v1/locations"), crate::network::MONITOR_LIMIT).await {
         Ok(Some(v)) => parse_locations(&v),
         _ => None,
     };
@@ -213,7 +215,7 @@ async fn fetch(
     (network.locations, network.unlocated) = parsed.unwrap_or_default();
     let node = match peer_id {
         None => None,
-        Some(id) => match get(&http, &format!("{base}/v1/nodes/{}", encode_segment(id))).await? {
+        Some(id) => match get(&http, &format!("{base}/v1/nodes/{}", encode_segment(id)), crate::network::MONITOR_LIMIT).await? {
             None => None,
             Some(v) => match serde_json::from_value::<NodeStats>(v) {
                 Ok(n) => Some(n),
@@ -224,7 +226,7 @@ async fn fetch(
             },
         },
     };
-    let gate = match get(&http, &format!("{base}/v1/{}/summary", encode_segment(net_name))).await {
+    let gate = match get(&http, &format!("{base}/v1/{}/summary", encode_segment(net_name)), crate::network::MONITOR_LIMIT).await {
         Ok(Some(v)) => parse_gate(&v),
         _ => None,
     };
@@ -393,7 +395,7 @@ async fn add_monitor_node(
     warned_addr: &mut bool,
     base: &str,
 ) -> Result<(), String> {
-    let Some(info) = get(http, &format!("{base}/v1/monitor")).await? else {
+    let Some(info) = get(http, &format!("{base}/v1/monitor"), crate::network::MONITOR_SMALL_LIMIT).await? else {
         tracing::debug!("monitor {base} has no /v1/monitor");
         return Ok(());
     };

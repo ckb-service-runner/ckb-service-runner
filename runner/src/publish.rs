@@ -104,9 +104,9 @@ async fn plain_cells(rpc: &RpcClient, lock: &Script) -> Result<Vec<Cell>, String
     });
     let mut out = Vec::new();
     let mut cursor = Value::Null;
-    for _ in 0..50 {
+    for _ in 0..400 {
         let r = rpc
-            .call("get_cells", json!([key, "asc", "0x200", cursor]))
+            .call("get_cells", json!([key, "asc", "0x40", cursor]))
             .await
             .map_err(|e| rpc_err("get_cells", e))?;
         let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
@@ -117,7 +117,7 @@ async fn plain_cells(rpc: &RpcClient, lock: &Script) -> Result<Vec<Cell>, String
             }
         }
         cursor = r["last_cursor"].clone();
-        if page.len() < 0x200 || cursor.is_null() {
+        if page.len() < 0x40 || cursor.is_null() {
             break;
         }
     }

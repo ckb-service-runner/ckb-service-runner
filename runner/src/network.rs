@@ -74,6 +74,44 @@ pub fn check_no_redirect(resp: &reqwest::Response) -> Result<(), String> {
     Ok(())
 }
 
+/// Limit for monitor check-in, identity, attest and `/v1/monitor` answers.
+pub const MONITOR_SMALL_LIMIT: usize = 16 * 1024;
+/// Limit for all other monitor answers.
+pub const MONITOR_LIMIT: usize = 256 * 1024;
+/// Limit for node RPC answers.
+pub const RPC_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Reads an answer body of at most `limit` bytes. A larger `Content-Length` is refused without reading;
+/// without a length the reading stops as soon as more than `limit` bytes arrived.
+pub async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Result<bytes::Bytes, String> {
+    let too_big = || format!("answer is larger than the limit of {limit} bytes");
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                if buf.len().checked_add(c.len()).is_none_or(|n| n > limit) {
+                    return Err(too_big());
+                }
+                buf.extend_from_slice(&c);
+            }
+            Ok(None) => return Ok(bytes::Bytes::from(buf)),
+            Err(e) => return Err(format!("reading answer: {}", e.without_url())),
+        }
+    }
+}
+
+/// `read_body_limited` followed by JSON parsing.
+pub async fn read_json_limited<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<T, String> {
+    let body = read_body_limited(resp, limit).await?;
+    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON answer: {e}"))
+}
+
 /// Switched on by the release that deploys mainnet (decision D5 B).
 pub fn mainnet_runtime_unlocked() -> bool {
     false
@@ -95,5 +133,61 @@ mod lock_tests {
         assert!(super::registration_locked("mainnet").is_some());
         assert!(super::registration_locked("testnet").is_none());
         assert!(super::registration_locked("devnet").is_none());
+    }
+}
+
+#[cfg(test)]
+mod audit_reader_tests {
+    use super::*;
+    use axum::{body::Body, routing::get, Router};
+
+    async fn serve(len_header: bool, size: usize) -> String {
+        let app = Router::new().route(
+            "/",
+            get(move || async move {
+                let data = vec![b'a'; size];
+                if len_header {
+                    axum::response::Response::new(Body::from(data))
+                } else {
+                    let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                        data.chunks(100).map(|c| Ok(c.to_vec())).collect();
+                    axum::response::Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    }
+
+    async fn fetch(url: &str) -> reqwest::Response {
+        http_client(std::time::Duration::from_secs(5)).unwrap().get(url).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn audit_c_reader_rejects_large_content_length() {
+        let r = fetch(&serve(true, 5000).await).await;
+        assert_eq!(r.content_length(), Some(5000));
+        let e = read_body_limited(r, 1000).await.unwrap_err();
+        assert!(e.contains("1000"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn audit_c_reader_stops_at_limit_without_length() {
+        let r = fetch(&serve(false, 5000).await).await;
+        assert_eq!(r.content_length(), None);
+        let e = read_body_limited(r, 1000).await.unwrap_err();
+        assert!(e.contains("1000"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn audit_c_reader_accepts_body_at_limit() {
+        for with_len in [true, false] {
+            let r = fetch(&serve(with_len, 1000).await).await;
+            assert_eq!(read_body_limited(r, 1000).await.unwrap().len(), 1000);
+        }
+        let r = fetch(&serve(true, 1001).await).await;
+        assert!(read_body_limited(r, 1000).await.is_err());
     }
 }

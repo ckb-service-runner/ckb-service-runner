@@ -257,7 +257,9 @@ pub async fn request(
         .map_err(|e| format!("monitor request failed: {}", e.without_url()))?;
     crate::network::check_no_redirect(&resp)?;
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let body: Value = crate::network::read_json_limited(resp, crate::network::MONITOR_SMALL_LIMIT)
+        .await
+        .unwrap_or(Value::Null);
     if status.as_u16() != 200 {
         let err = body.get("error").and_then(Value::as_str).unwrap_or("");
         let reason = body.get("reason").and_then(Value::as_str);

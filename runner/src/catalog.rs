@@ -267,15 +267,15 @@ pub async fn read_manifests(
     let mut out = Vec::new();
     let mut cursor = Value::Null;
     let mut complete = false;
-    for _ in 0..200 {
+    for _ in 0..3200 {
         let r = rpc
-            .call("get_cells", json!([key, "asc", "0x400", cursor]))
+            .call("get_cells", json!([key, "asc", "0x40", cursor]))
             .await
             .map_err(|e| format!("get_cells: {e}"))?;
         let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
         out.extend(page.iter().filter_map(|c| parse_raw(c, network)));
         cursor = r["last_cursor"].clone();
-        if page.len() < 0x400 || cursor.is_null() {
+        if page.len() < 0x40 || cursor.is_null() {
             complete = true;
             break;
         }

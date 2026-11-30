@@ -63,12 +63,12 @@ impl RpcClient {
             return Err(RpcError::Transport("unexpected redirect".into()));
         }
         if !resp.status().is_success() {
+            // The error answer is not read at all.
             return Err(RpcError::Transport(format!("HTTP {}", resp.status())));
         }
-        let v: Value = resp
-            .json()
+        let mut v: Value = crate::network::read_json_limited(resp, crate::network::RPC_LIMIT)
             .await
-            .map_err(|e| RpcError::Transport(format!("invalid response: {}", e.without_url())))?;
+            .map_err(|e| RpcError::Transport(format!("invalid response: {e}")))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             return Err(RpcError::Rpc {
                 code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
@@ -79,8 +79,8 @@ impl RpcClient {
                     .to_string(),
             });
         }
-        v.get("result")
-            .cloned()
+        v.get_mut("result")
+            .map(Value::take)
             .ok_or_else(|| RpcError::Transport("response has neither result nor error".into()))
     }
 }
@@ -91,5 +91,33 @@ pub fn hex_u64(v: &Value) -> Option<u64> {
         Value::String(s) => u64::from_str_radix(s.strip_prefix("0x")?, 16).ok(),
         Value::Number(n) => n.as_u64(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod audit_rpc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_p8_8_rpc_answer_over_limit_is_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        // An answer claiming more than RPC_LIMIT, sent without a body: it must be refused on the header alone.
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b).await;
+            let len = crate::network::RPC_LIMIT + 1024;
+            let _ = s
+                .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n{{\"id\":1,\"result\":\"").as_bytes())
+                .await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let r = RpcClient::new(&url).call("get_blockchain_info", json!([])).await;
+        match r {
+            Err(RpcError::Transport(m)) => assert!(m.contains("limit"), "{m}"),
+            other => panic!("expected a transport error, got {other:?}"),
+        }
     }
 }

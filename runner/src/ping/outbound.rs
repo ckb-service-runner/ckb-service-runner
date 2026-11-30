@@ -125,8 +125,7 @@ async fn checkin_once(
     if !resp.status().is_success() {
         return Err(format!("monitor replied {} to check-in", resp.status()));
     }
-    let v: Value = resp
-        .json()
+    let v: Value = crate::network::read_json_limited(resp, crate::network::MONITOR_SMALL_LIMIT)
         .await
         .map_err(|e| format!("bad check-in reply: {e}"))?;
     let challenge: Challenge =
@@ -298,7 +297,9 @@ async fn post_identity(http: &reqwest::Client, base: &str, proof: &Value) -> Pro
         Err(e) => return ProofOutcome::Failed(format!("request: {}", e.without_url())),
     };
     let st = resp.status().as_u16();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body: Value = crate::network::read_json_limited(resp, crate::network::MONITOR_SMALL_LIMIT)
+        .await
+        .unwrap_or_default();
     let code = body
         .get("error")
         .and_then(Value::as_str)
@@ -352,6 +353,78 @@ mod approved_services_tests {
         assert!(approved_services_from(&db, &cfg, "testnet").is_empty());
         db.set_service_status(&sid('a'), crate::registry::ENABLED).unwrap();
         assert!(approved_services_from(&db, &cfg, "mainnet").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_limit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn state(dir: &std::path::Path) -> Arc<crate::app::AppState> {
+        let mut cfg = crate::config::Config::default();
+        cfg.network = "testnet".into();
+        let id = crate::identity::Identity::load_or_create(dir).unwrap();
+        let p2p_key = crate::identity::ConfiguredP2pKey::load("");
+        let identity_status = RwLock::new(p2p_key.status(None));
+        Arc::new(crate::app::AppState {
+            config: RwLock::new(cfg),
+            config_path: dir.join("csr.toml"),
+            net_dir: dir.to_path_buf(),
+            started: Instant::now(),
+            service_pubkey: id.service_pubkey.clone(),
+            service_key: id.service_key,
+            storage_key: id.storage_key,
+            ping_nonces: Mutex::new(Default::default()),
+            db: crate::db::Db::open_memory(),
+            set_log_level: Box::new(|_| {}),
+            node: RwLock::new(crate::node::Polled::unknown()),
+            peer_id: RwLock::new(Some("QmTest".into())),
+            resources: RwLock::new(None),
+            last_check_ok_at: AtomicI64::new(0),
+            clock_skew_at: AtomicI64::new(0),
+            clock_skew_warned_at: AtomicI64::new(0),
+            config_write: Mutex::new(()),
+            wallet_tx: Default::default(),
+            monitor_cache: Default::default(),
+            sessions: Default::default(),
+            login_limiter: Default::default(),
+            p2p_key,
+            identity_status,
+            identity_proofs: Default::default(),
+            net_rpc_missing: Default::default(),
+            update: Default::default(),
+            catalog_busy: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn audit_p4_1_monitor_answer_over_limit_is_error() {
+        let tmp = crate::test_tmp();
+        let s = state(tmp.path());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        // A valid JSON answer of 1 MiB, streamed without a content length.
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 8192];
+            let _ = c.read(&mut b).await;
+            let _ = c
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"x\":[0")
+                .await;
+            for _ in 0..(1 << 19) / 1024 {
+                if c.write_all(&b",0".repeat(1024)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = c.write_all(b"]}").await;
+        });
+        let http = crate::network::http_client(Duration::from_secs(10)).unwrap();
+        let e = checkin_once(&s, &http, &url).await.unwrap_err();
+        assert!(e.contains("limit"), "{e}");
     }
 }
 

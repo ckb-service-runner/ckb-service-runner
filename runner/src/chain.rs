@@ -46,7 +46,7 @@ fn hx(b: impl AsRef<[u8]>) -> String {
 /// Occupied capacity in shannons (1 byte = 1 CKB shannon-unit of 1e8).
 pub(crate) fn occupied(lock: &Script, type_: Option<&Script>, data_len: usize) -> u64 {
     let script = |s: &Script| 32 + 1 + s.args().raw_data().len() as u64;
-    (8 + script(lock) + type_.map(script).unwrap_or(0) + data_len as u64) * CKB
+    (8 + script(lock) + type_.map(script).unwrap_or(0) + data_len as u64).saturating_mul(CKB)
 }
 
 /// `N` or `N.NNNNNNNN` CKB to shannons.
@@ -642,6 +642,13 @@ fn parse_registry_data(d: &[u8]) -> Option<RegistryData> {
     parse_registry_v2(d)
 }
 
+/// Sum of capacities; an overflow is an error, never a wrapped value.
+pub fn sum_capacity(it: impl IntoIterator<Item = u64>) -> Result<u64, String> {
+    it.into_iter()
+        .try_fold(0u64, |a, c| a.checked_add(c))
+        .ok_or_else(|| "capacity sum overflows".to_string())
+}
+
 /// Parses a molecule `Registry` v1/v2 (6 fields, or 7 with the `stake` out point of registry v2).
 fn parse_registry_v2(d: &[u8]) -> Option<RegistryData> {
     let u32_at = |o: usize| -> Option<usize> {
@@ -937,25 +944,25 @@ impl Chain {
         Err("the node's indexer does not catch up with the tip".into())
     }
 
-    /// All live cells matching the search key (at most 20 pages of 1024).
+    /// All live cells matching the search key (at most 320 pages of 64).
     async fn get_cells(&self, key: Value) -> Result<Vec<Cell>, String> {
         self.wait_indexer().await?;
         let mut cells = Vec::new();
         let mut cursor = Value::Null;
-        for _ in 0..20 {
+        for _ in 0..320 {
             let r = self
-                .call("get_cells", json!([key, "asc", "0x400", cursor]))
+                .call("get_cells", json!([key, "asc", "0x40", cursor]))
                 .await?;
             let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
             for c in page {
                 cells.push(parse_cell(c)?);
             }
             cursor = r["last_cursor"].clone();
-            if page.len() < 0x400 || cursor.is_null() {
+            if page.len() < 0x40 || cursor.is_null() {
                 return Ok(cells);
             }
         }
-        Err("get_cells: more than 20 pages of cells, the list would be incomplete".into())
+        Err("get_cells: more than 320 pages of cells, the list would be incomplete".into())
     }
 
     /// Cells without type script and data under a lock.
@@ -974,7 +981,7 @@ impl Chain {
 
     pub async fn runner_cell_status(&self) -> Result<Value, String> {
         let cells = self.runner_cells().await?;
-        let total: u64 = cells.iter().map(|c| c.capacity).sum();
+        let total = sum_capacity(cells.iter().map(|c| c.capacity))?;
         Ok(json!({
             "found": !cells.is_empty(),
             "outpoint": cells.first().map(|c| out_point_str(&c.out_point)),
@@ -985,7 +992,7 @@ impl Chain {
 
     /// Capacity of the runner wallet: the sum of all plain runner-lock cells.
     pub async fn wallet_capacity(&self) -> Result<u64, String> {
-        Ok(self.runner_cells().await?.iter().map(|c| c.capacity).sum())
+        sum_capacity(self.runner_cells().await?.iter().map(|c| c.capacity))
     }
 
     /// Cell dep of the secp256k1_blake160 dep group (found in the genesis block).
@@ -1029,18 +1036,20 @@ impl Chain {
         }
         let owner = &self.runner_lock;
         let change_min = occupied(owner, None, 0);
-        let in_extra: u64 = extra.iter().map(|c| c.capacity).sum();
-        let out_fixed: u64 = fixed.iter().map(|o| o.cap).sum();
-        let need = (out_fixed + FEE_RESERVE + change_min).saturating_sub(in_extra);
+        let in_extra = sum_capacity(extra.iter().map(|c| c.capacity))?;
+        let out_fixed = sum_capacity(fixed.iter().map(|o| o.cap))?;
+        let need = sum_capacity([out_fixed, FEE_RESERVE, change_min])?.saturating_sub(in_extra);
         let cells = self.runner_cells().await?;
-        let total: u64 = cells.iter().map(|c| c.capacity).sum();
+        let total = sum_capacity(cells.iter().map(|c| c.capacity))?;
         let mut picked: Vec<Cell> = Vec::new();
         let mut have = 0u64;
         for c in cells {
             if !picked.is_empty() && have >= need {
                 break;
             }
-            have += c.capacity;
+            have = have
+                .checked_add(c.capacity)
+                .ok_or("capacity sum overflows")?;
             picked.push(c);
         }
         if picked.is_empty() || have < need {
@@ -1077,12 +1086,15 @@ impl Chain {
             }
             b.build()
         };
-        let gross = have + in_extra - out_fixed;
+        let gross = have
+            .checked_add(in_extra)
+            .and_then(|v| v.checked_sub(out_fixed))
+            .ok_or("capacity sum overflows")?;
         // 2 shannons per byte (the node's minimum is 1) plus a constant.
-        let fee = build(gross).data().as_slice().len() as u64 * 2 + 1000;
+        let fee = (build(gross).data().as_slice().len() as u64).saturating_mul(2).saturating_add(1000);
         let change = gross.saturating_sub(fee);
         if change < change_min {
-            return Err(self.wallet_short(total, need.max(change_min) + fee));
+            return Err(self.wallet_short(total, need.max(change_min).saturating_add(fee)));
         }
         sign_wallet_inputs(&build(change), group, key)
     }
@@ -1141,9 +1153,9 @@ impl Chain {
         let mut out = Vec::new();
         let mut cursor = Value::Null;
         let mut complete = false;
-        for _ in 0..200 {
+        for _ in 0..3200 {
             let r = self
-                .call("get_cells", json!([key, "asc", "0x400", cursor]))
+                .call("get_cells", json!([key, "asc", "0x40", cursor]))
                 .await?;
             let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
             for c in page {
@@ -1170,7 +1182,7 @@ impl Chain {
                 });
             }
             cursor = r["last_cursor"].clone();
-            if page.len() < 0x400 || cursor.is_null() {
+            if page.len() < 0x40 || cursor.is_null() {
                 complete = true;
                 break;
             }
@@ -1751,16 +1763,15 @@ impl Chain {
         let job_op = out_point_from(&h, i)?;
         let sk = &job.skeleton;
         let sk_in: u64 = job.skeleton_input_capacity;
-        let sk_out: u64 = sk
-            .as_ref()
-            .map(|t| {
+        let sk_out: u64 = match sk.as_ref() {
+            Some(t) => sum_capacity(
                 t.raw()
                     .outputs()
                     .into_iter()
-                    .map(|o| Unpack::<u64>::unpack(&o.capacity()))
-                    .sum()
-            })
-            .unwrap_or(0);
+                    .map(|o| Unpack::<u64>::unpack(&o.capacity())),
+            )?,
+            None => 0,
+        };
         if sk_out > sk_in {
             return Err("the transaction skeleton creates capacity it does not bring".into());
         }
@@ -2142,6 +2153,17 @@ pub fn check_skeleton_input(
         return Ok(());
     };
     Err(format!("skeleton input {index} {reason}: a skeleton must not spend runner-owned cells"))
+}
+
+#[cfg(test)]
+mod audit_sum_tests {
+    #[test]
+    fn audit_p1_16_checked_capacity_sums() {
+        assert_eq!(super::sum_capacity([1, 2, 3]).unwrap(), 6);
+        assert_eq!(super::sum_capacity(Vec::new()).unwrap(), 0);
+        assert!(super::sum_capacity([u64::MAX, 1]).is_err());
+        assert!(super::sum_capacity([u64::MAX / 2 + 1, u64::MAX / 2 + 1]).is_err());
+    }
 }
 
 #[cfg(test)]
