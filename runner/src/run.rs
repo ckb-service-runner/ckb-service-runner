@@ -330,7 +330,11 @@ pub async fn run(
         identity_proofs: Default::default(),
         net_rpc_missing: Default::default(),
         catalog_busy: Default::default(),
+        bound_addr: Default::default(),
     });
+    if let Ok(a) = listener.local_addr() {
+        let _ = state.bound_addr.set(a);
+    }
     tracing::info!(
         "csr {} started on {} ({}), service key {}",
         env!("CARGO_PKG_VERSION"),

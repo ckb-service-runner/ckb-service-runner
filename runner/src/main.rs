@@ -95,6 +95,11 @@ enum Command {
         #[arg(long)]
         probe: bool,
     },
+    /// Show the network, the dashboard password state and the approved services
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Store a dashboard password hash in the config
     SetPassword {
         #[arg(long)]
@@ -755,6 +760,37 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Status { json } => match load_config(&cli) {
+            Ok(cfg) => {
+                let password_set = !cfg.dashboard.password_hash.is_empty();
+                let approved = &cfg.runtime.allowed_services;
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "network": cfg.network,
+                            "dashboard_password_set": password_set,
+                            "approved_services": approved,
+                        })
+                    );
+                } else {
+                    println!("network: {}", cfg.network);
+                    println!("dashboard password: {}", if password_set { "set" } else { "not set" });
+                    println!("approved services: {}", approved.len());
+                    for a in approved {
+                        println!("  {a}");
+                    }
+                    if !approved.is_empty() {
+                        println!("Check that you approved each of them (approvals made while no password was set can come from other local users); revoke the others with `csr service revoke`.");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
         Command::Identity { json } => {
             let r = (|| -> Result<serde_json::Value, String> {
                 let cfg = load_config(&cli)?;

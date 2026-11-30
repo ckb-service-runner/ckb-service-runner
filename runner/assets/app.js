@@ -86,6 +86,16 @@
     n.appendChild(a);
     view.insertBefore(n, view.firstChild);
   }
+  // Lists the approved services, so that an approval made while no password was set can be checked.
+  function approvedNotice() {
+    var list = (state.status && state.status.approved_services) || [];
+    var old = document.getElementById('approved-notice');
+    if (old) old.remove();
+    if (!list.length) return;
+    var n = el('div', 'msg', 'Approved services (' + list.length + '): ' + list.join(', ') + '. Check that you approved each of them; revoke the others on the Services page.');
+    n.id = 'approved-notice';
+    view.insertBefore(n, view.firstChild);
+  }
   function fmtUp(s) {
     var d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
     return (d ? d + 'd ' : '') + h + 'h ' + m + 'm';
@@ -1555,6 +1565,8 @@
     state.status = s;
     updateBadge();
     if (onStatus) onStatus();
+    var nm = location.hash.replace(/^#\//, '') || 'overview';
+    if (state.auth && (nm === 'overview' || nm === 'services') && !document.getElementById('approved-notice')) approvedNotice();
   }
 
   function route() {
@@ -1567,6 +1579,7 @@
     if (!state.auth) return renderLogin();
     view.textContent = '';
     pages[name](view);
+    if (name === 'overview' || name === 'services') approvedNotice();
     if (!state.pwReq && (name === 'wallet' || name === 'settings')) {
       pwNotice('No dashboard password is set: sending CKB, registration, service actions and settings changes are refused until you set one with "csr set-password".');
     }

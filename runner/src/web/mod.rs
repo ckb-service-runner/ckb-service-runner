@@ -4,6 +4,8 @@ mod auth;
 mod operator;
 mod routes;
 mod settings;
+#[cfg(test)]
+mod test_support;
 
 use crate::app::AppState;
 pub use auth::{LoginLimiter, Sessions};

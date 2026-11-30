@@ -215,6 +215,12 @@ fn check_manifest(
     Ok(())
 }
 
+/// A Type ID as `0x` + exactly 64 hex characters (ASCII), lower case; `None` for anything else.
+pub fn parse_type_id(s: &str) -> Option<String> {
+    let h = s.strip_prefix("0x")?;
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("0x{}", h.to_ascii_lowercase()))
+}
+
 /// Adds a service from its manifest cell: `target` is the manifest's Type ID (`0x` + 64 hex) or the out point
 /// of the manifest cell. Reads the manifest, the code cell and the data cells from the node. Nothing is stored
 /// when the manifest is not the one `shown`, needs a newer csr or, with `approve`, is deprecated.
@@ -231,11 +237,11 @@ pub async fn add_from_manifest(
         let cell = live_cell_type_args(rpc, target).await?;
         format!("0x{}", hex::encode(cell))
     } else {
-        target.to_ascii_lowercase()
+        target.to_string()
     };
-    if type_id.len() != 66 || hex::decode(&type_id[2..]).is_err() {
+    let Some(type_id) = parse_type_id(&type_id) else {
         return Err("--manifest must be a Type ID (0x + 64 hex) or a manifest out point 0x<tx hash>:<index>".to_string().into());
-    }
+    };
     let (cells, _) = catalog::read_manifests(rpc, script, network, Some(&type_id)).await?;
     let raw = cells
         .into_iter()

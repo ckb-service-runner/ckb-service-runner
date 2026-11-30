@@ -398,6 +398,7 @@ mod audit_limit_tests {
             net_rpc_missing: Default::default(),
             update: Default::default(),
             catalog_busy: Default::default(),
+        bound_addr: Default::default(),
         })
     }
 

@@ -60,6 +60,8 @@ pub struct AppState {
     pub update: crate::update::Cache,
     /// A catalog scan is running.
     pub catalog_busy: AtomicBool,
+    /// The address of the open dashboard listener, set once at start.
+    pub bound_addr: std::sync::OnceLock<std::net::SocketAddr>,
 }
 
 /// Shown when the node's Net RPC module is off (`add_node` and `get_peers` are "method not found").
@@ -133,6 +135,8 @@ impl AppState {
             "node_identity": self.identity_status.read().unwrap().state,
             "update": self.update.cached_json(),
             "catalog": crate::catalog::status_json(&self.db),
+            // Approved services (config `runtime.allowed_services`), so that operators can check them.
+            "approved_services": cfg.runtime.allowed_services,
             "ranking": {
                 "join": cfg.ranking.join,
                 "ping_mode": cfg.ranking.ping_mode,

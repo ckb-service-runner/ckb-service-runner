@@ -241,6 +241,9 @@ async fn catalog_add(
     let body = body.map_or(Value::Null, |b| b.0);
     let approve = body["approve"] == true;
     let bad = |m: String| (StatusCode::BAD_REQUEST, Json(json!({"error": m}))).into_response();
+    let Some(type_id) = crate::registry::parse_type_id(&type_id) else {
+        return bad("the Type ID must be 0x followed by 64 hex characters".into());
+    };
     let conflict = |v: Value| (StatusCode::CONFLICT, Json(v)).into_response();
     let shown = match (body["service_id"].as_str(), body["outpoint"].as_str()) {
         (Some(id), Some(op)) => Some(Shown {
@@ -450,6 +453,41 @@ mod audit_approval_tests {
         let (status, v) = post(&url, body(&id, &op)).await;
         assert_eq!((status, &v["status"]), (200, &json!("approved_enabled")), "{v}");
         assert!(r.st.config.read().unwrap().runtime.allowed_services.contains(&id));
+    }
+}
+
+#[cfg(test)]
+mod type_id_tests {
+    use super::super::test_support::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn audit_p3_9_multibyte_type_id_rejected() {
+        let tmp = crate::test_tmp();
+        let (_s, bind) = serve(tmp.path(), "127.0.0.1", |c| {
+            c.dashboard.password_hash = crate::password::hash("secret").unwrap()
+        })
+        .unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (_, cookie, csrf) = do_login(&h, &base, "secret").await;
+        // "€" is 3 bytes, so the 66-byte text has no character boundary at byte 2.
+        for id in [format!("%E2%82%AC{}", "a".repeat(63)), format!("0x{}", "%E2%82%AC".repeat(21)), "0xabc".into(), format!("0x{}", "g".repeat(64))] {
+            let r = h
+                .post(format!("{base}/api/catalog/{id}/add"))
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .expect("the server answers");
+            assert_eq!(r.status(), 400, "{id}");
+        }
+        assert_eq!(h.get(format!("{base}/api/session")).send().await.unwrap().status(), 200);
+        let ok = format!("0x{}", "AB".repeat(32));
+        assert_eq!(crate::registry::parse_type_id(&ok).unwrap(), format!("0x{}", "ab".repeat(32)));
+        for bad in ["", "0x", "ab", &format!("0x{}", "a".repeat(63)), &format!("€{}", "a".repeat(63)), &format!("0X{}", "a".repeat(64))] {
+            assert!(crate::registry::parse_type_id(bad).is_none(), "{bad}");
+        }
     }
 }
 

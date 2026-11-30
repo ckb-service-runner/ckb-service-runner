@@ -536,6 +536,7 @@ pub fn make_state(dir: &std::path::Path, cfg: Config) -> Arc<AppState> {
         net_rpc_missing: Default::default(),
         update: Default::default(),
         catalog_busy: Default::default(),
+        bound_addr: Default::default(),
     })
 }
 
