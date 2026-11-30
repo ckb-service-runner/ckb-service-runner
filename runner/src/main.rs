@@ -73,6 +73,12 @@ const NETWORKS: [&str; 3] = ["testnet", "mainnet", "devnet"];
 const NETWORKS: [&str; 2] = ["testnet", "mainnet"];
 
 #[derive(Subcommand)]
+enum DashboardAction {
+    /// Reset the dashboard login limits of a running service (it notices within a few seconds)
+    Unlock,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Print the version
     Version,
@@ -104,6 +110,11 @@ enum Command {
     SetPassword {
         #[arg(long)]
         password_stdin: bool,
+    },
+    /// Dashboard tools
+    Dashboard {
+        #[command(subcommand)]
+        action: DashboardAction,
     },
     /// Service tools
     Service {
@@ -1266,6 +1277,24 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::Dashboard { action: DashboardAction::Unlock } => {
+            let path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| data_root(&cli).join("csr.toml"));
+            let file = web::unlock_path(&path);
+            let stamp = format!("{}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+            match std::fs::write(&file, stamp) {
+                Ok(()) => {
+                    eprintln!("login limits reset: a running service notices within a few seconds");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("cannot write {}: {e}", file.display());
                     ExitCode::from(1)
                 }
             }

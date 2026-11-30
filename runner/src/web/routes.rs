@@ -27,6 +27,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/logs", get(logs_route))
         .route("/api/session", get(super::auth::session))
         .route("/api/login", post(super::auth::login))
+        .route("/api/logout", post(super::auth::logout))
         .route(
             "/api/settings",
             get(super::settings::get).put(super::settings::put),
@@ -176,7 +177,7 @@ async fn service_action(State(s): St, Path((hash, verb)): Path<(String, String)>
     let root = storage_root(&s);
     match act(&s.db, &mut cfg, &s.config_path, &root, &hash, action) {
         Ok(e) => {
-            *s.config.write().unwrap() = cfg;
+            s.adopt_config(cfg);
             tracing::info!("service {hash}: {verb}");
             Json(e).into_response()
         }
@@ -288,7 +289,7 @@ async fn catalog_add(
     let root = storage_root(&s);
     match act(&s.db, &mut cfg, &s.config_path, &root, &id, Action::Approve) {
         Ok(e) => {
-            *s.config.write().unwrap() = cfg;
+            s.adopt_config(cfg);
             tracing::info!("service {id}: added from the catalog and approved");
             Json(e).into_response()
         }

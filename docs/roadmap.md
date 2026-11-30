@@ -47,7 +47,7 @@ Node checks (R2)
 - [ ] Docs: R2 protects an honest operator and is not a remote proof of a full node
 
 Dashboard and password
-- [ ] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
+- [x] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
       and change only the requested fields (lock between processes)
 - [ ] Password prompt uses the OS terminal functions (Windows and Unix), and stops if input cannot be hidden
 - [ ] Every dashboard write needs the password by default (allow-list of the few exceptions), with a test over all

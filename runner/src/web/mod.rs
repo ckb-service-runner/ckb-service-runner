@@ -55,6 +55,21 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     r
 }
 
+/// Looks at the config file every 10 seconds: a password hash that another process changed is loaded and ends all
+/// sessions; the unlock file of `csr dashboard unlock` resets the login limits.
+pub async fn watch_password(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
+            _ = stop.changed() => return,
+        }
+        state.reload_password(true);
+        state.login_limiter.check_unlock(&auth::unlock_path(&state.config_path));
+    }
+}
+
+pub use auth::unlock_path;
+
 pub fn router(state: Arc<AppState>) -> Router {
     routes::routes()
         .fallback(static_file)

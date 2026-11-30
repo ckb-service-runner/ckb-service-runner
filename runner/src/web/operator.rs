@@ -3,11 +3,12 @@
 
 use crate::app::AppState;
 use crate::chain::Chain;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
@@ -88,8 +89,17 @@ pub async fn wallet_status(State(s): St) -> Response {
     }
 }
 
-/// Body: `to` (a full-format address of this network) and `ckb`.
-pub async fn wallet_send(State(s): St, Json(b): Json<Value>) -> Response {
+/// Body: `to` (a full-format address of this network), `ckb` and the dashboard `password`.
+pub async fn wallet_send(
+    State(s): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    // Sending funds asks for the password again (the same limits as the login).
+    if let Err(r) = super::auth::check_password(&s, peer, &headers, b["password"].as_str().unwrap_or("")).await {
+        return r;
+    }
     let (Some(to), Some(ckb)) = (b["to"].as_str(), amount(&b)) else {
         return fail(StatusCode::BAD_REQUEST, "to and ckb are required".into());
     };
@@ -272,6 +282,14 @@ pub async fn update_check(State(s): St) -> Response {
 }
 
 /// Downloads, verifies and stages the latest release; the root installer takes it from there.
-pub async fn update_install(State(s): St) -> Response {
+pub async fn update_install(
+    State(s): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    if let Err(r) = super::auth::check_password(&s, peer, &headers, b["password"].as_str().unwrap_or("")).await {
+        return r;
+    }
     reply(s.update.stage(&s.net_dir.join("update")).await)
 }

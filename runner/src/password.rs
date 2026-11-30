@@ -163,13 +163,37 @@ pub fn set_password(config_path: &Path, from_stdin: bool) -> Result<(), String> 
     if pw.is_empty() {
         return Err("the password must not be empty".into());
     }
-    let mut cfg = crate::config::Config::load_unvalidated(config_path)?;
-    cfg.dashboard.password_hash = hash(&pw)?;
+    let new_hash = hash(&pw)?;
     drop(pw);
-    cfg.validate()?;
-    cfg.save(config_path)?;
+    let saved = store_hash(config_path, &new_hash)?;
     eprintln!("password stored in {}", config_path.display());
+    if dashboard_is_listening(&saved.dashboard.bind) {
+        eprintln!(
+            "CSR is running: it loads the new password within a few seconds and ends all dashboard sessions \
+             (log in again). If it still accepts the old password after a minute, restart the service."
+        );
+    }
     Ok(())
+}
+
+/// Stores a password hash: the file is read again under the lock between processes, and only the hash changes.
+pub fn store_hash(config_path: &Path, new_hash: &str) -> Result<crate::config::Config, String> {
+    crate::config::Config::update_file(config_path, |c| {
+        c.dashboard.password_hash = new_hash.to_string();
+        Ok(())
+    })
+}
+
+/// A dashboard answers on the configured address (a running service). Loopback and wildcard addresses are
+/// tried on loopback; nothing is sent.
+fn dashboard_is_listening(bind: &str) -> bool {
+    let Ok(mut addr) = bind.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
 }
 
 #[cfg(test)]

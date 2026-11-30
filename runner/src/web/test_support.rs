@@ -43,7 +43,7 @@ pub fn cookie_of(r: &reqwest::Response) -> String {
         .to_string()
 }
 
-/// `GET /api/session`: (cookie set by the reply or "", body).
+/// `GET /api/session`: (cookie set by the reply, which is always ""; body). The answer has no token.
 pub async fn get_session(h: &reqwest::Client, base: &str, cookie: &str) -> (String, Value) {
     let mut q = h.get(format!("{base}/api/session"));
     if !cookie.is_empty() {
@@ -53,22 +53,27 @@ pub async fn get_session(h: &reqwest::Client, base: &str, cookie: &str) -> (Stri
     (cookie_of(&r), r.json().await.unwrap())
 }
 
-/// `POST /api/login` in a session: (status, new cookie, CSRF token of the new session).
-pub async fn login_in(h: &reqwest::Client, base: &str, cookie: &str, csrf: &str, pw: &str) -> (u16, String, String) {
-    let r = h
+/// `POST /api/login` the way the page sends it (the custom header, a JSON body):
+/// (status, session cookie, CSRF token of the new session).
+pub async fn login_in(h: &reqwest::Client, base: &str, cookie: &str, _csrf: &str, pw: &str) -> (u16, String, String) {
+    let mut q = h
         .post(format!("{base}/api/login"))
-        .header("cookie", cookie)
-        .header("x-csrf-token", csrf)
-        .json(&json!({"password": pw}))
-        .send()
-        .await
-        .unwrap();
+        .header("x-csr-request", "1")
+        .json(&json!({"password": pw}));
+    if !cookie.is_empty() {
+        q = q.header("cookie", cookie);
+    }
+    let r = q.send().await.unwrap();
     let (st, c) = (r.status().as_u16(), cookie_of(&r));
     let v: Value = r.json().await.unwrap_or_default();
     (st, c, v["csrf_token"].as_str().unwrap_or("").to_string())
 }
 
 pub async fn do_login(h: &reqwest::Client, base: &str, pw: &str) -> (u16, String, String) {
-    let (c, v) = get_session(h, base, "").await;
-    login_in(h, base, &c, v["csrf_token"].as_str().unwrap(), pw).await
+    login_in(h, base, "", "", pw).await
+}
+
+/// A request of a logged-in page: the cookie, the token and the page header.
+pub fn authed(r: reqwest::RequestBuilder, cookie: &str, csrf: &str) -> reqwest::RequestBuilder {
+    r.header("cookie", cookie).header("x-csrf-token", csrf).header("x-csr-request", "1")
 }

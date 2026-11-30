@@ -50,6 +50,8 @@ pub struct DashboardCfg {
     pub password_hash: String,
     /// Dashboard URL of this machine's other instance (testnet <-> mainnet, D32); empty = none.
     pub peer_url: String,
+    /// Addresses of reverse proxies whose `X-Forwarded-For` header is believed (empty = the header is ignored).
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -227,6 +229,7 @@ impl Default for DashboardCfg {
             bind: "127.0.0.1:8130".into(),
             password_hash: String::new(),
             peer_url: String::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -447,6 +450,22 @@ impl Config {
         })
     }
 
+    /// Changes the config file under a lock that works between processes: the file is read again after the lock
+    /// is taken, `change` edits only what it needs, and the result is validated and saved. Returns what was saved.
+    /// Every writer (CLI, dashboard, service actions) goes through here, so one writer never restores
+    /// values another one changed.
+    pub fn update_file(
+        path: &Path,
+        change: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, String> {
+        let _lock = FileLock::take(path)?;
+        let mut cfg = Config::load_unvalidated(path)?;
+        change(&mut cfg)?;
+        cfg.validate()?;
+        cfg.save(path)?;
+        Ok(cfg)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if cfg!(debug_assertions) {
             one_of("network", &self.network, &["testnet", "mainnet", "devnet"])?;
@@ -473,6 +492,14 @@ impl Config {
             &["inbound", "outbound", "both"],
         )?;
         validate_peer_url(&self.dashboard.peer_url)?;
+        if self.dashboard.trusted_proxies.len() > 16 {
+            return Err("dashboard.trusted_proxies has at most 16 entries".into());
+        }
+        for p in &self.dashboard.trusted_proxies {
+            if p.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("dashboard.trusted_proxies: \"{}\" is not an IP address", p.chars().take(64).collect::<String>()));
+            }
+        }
         one_of(
             "logging.level",
             &self.logging.level,
@@ -623,6 +650,74 @@ pub fn parse_pubkey(s: &str) -> Result<secp256k1::PublicKey, String> {
     }
     let bytes = hex::decode(h).map_err(|e| format!("invalid hex: {e}"))?;
     secp256k1::PublicKey::from_slice(&bytes).map_err(|e| format!("not a valid secp256k1 key: {e}"))
+}
+
+/// A lock between processes, held next to the config file while it is changed (`<config>.lock`).
+struct FileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl FileLock {
+    fn take(config: &Path) -> Result<FileLock, String> {
+        let name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let path = config.with_file_name(format!("{name}.lock"));
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let err = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)
+                .map_err(err)?;
+            // SAFETY: flock on a descriptor that stays open as long as the guard lives.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(err(std::io::Error::last_os_error()));
+            }
+            Ok(FileLock { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let start = std::time::Instant::now();
+            loop {
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(_) => return Ok(FileLock { path }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // A lock older than a minute was left by a process that died.
+                        let stale = std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|a| a > std::time::Duration::from_secs(60));
+                        if stale {
+                            let _ = std::fs::remove_file(&path);
+                        } else if start.elapsed() > std::time::Duration::from_secs(15) {
+                            return Err(format!("{} is locked by another process", path.display()));
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]

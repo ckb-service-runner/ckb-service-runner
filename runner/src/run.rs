@@ -717,6 +717,8 @@ pub async fn run(
         }
     }
 
+    let h = tasks.spawn(web::watch_password(state.clone(), stop_rx.clone()));
+    names.insert(h.id(), "password watch");
     let h = tasks.spawn(ping::outbound::run(state.clone(), stop_rx.clone()));
     names.insert(h.id(), "outbound check-in");
     let h = tasks.spawn(ping::outbound::identity_loop(state.clone(), stop_rx.clone()));

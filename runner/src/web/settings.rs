@@ -2,14 +2,15 @@
 
 use crate::app::AppState;
 use crate::config::Config;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::stream::{self, Stream};
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,10 +52,17 @@ pub async fn get(State(s): St) -> Json<Value> {
     Json(public_json(&s.config.read().unwrap()))
 }
 
-pub async fn put(State(s): St, Json(patch): Json<Value>) -> Response {
-    let Some(p) = patch.as_object() else {
+pub async fn put(
+    State(s): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(mut patch): Json<Value>,
+) -> Response {
+    let Some(p) = patch.as_object_mut() else {
         return bad("body must be a JSON object");
     };
+    // The password of the request is not a setting.
+    let password = p.remove("password");
     // D31: the network follows the node; it is set by the installer, never from the dashboard.
     if p.contains_key("network") {
         return bad("network follows the node and cannot be changed here");
@@ -67,31 +75,46 @@ pub async fn put(State(s): St, Json(patch): Json<Value>) -> Response {
             return bad("dashboard.password_set and the password hash are read-only (use `csr set-password`)");
         }
     }
+    // Changing the sweep address asks for the password again (the same limits as the login).
+    let new_sweep = p
+        .get("payout")
+        .and_then(|v| v.get("sweep_address"))
+        .map(|v| v.as_str().unwrap_or("\u{0}").to_string());
+    if let Some(new_sweep) = new_sweep {
+        if new_sweep != s.config.read().unwrap().payout.sweep_address {
+            let pw = password.as_ref().and_then(Value::as_str).unwrap_or("");
+            if let Err(r) = super::auth::check_password(&s, peer, &headers, pw).await {
+                return r;
+            }
+        }
+    }
     let _guard = s.config_write.lock().unwrap();
     let old = s.config.read().unwrap().clone();
-    let mut v = serde_json::to_value(&old).unwrap();
-    merge(&mut v, patch);
-    let new: Config = match serde_json::from_value(v) {
+    // The file is read again under the lock between processes; only the requested fields change in it.
+    let saved = Config::update_file(&s.config_path, |c| {
+        let mut v = serde_json::to_value(&*c).map_err(|e| e.to_string())?;
+        merge(&mut v, patch);
+        *c = serde_json::from_value(v).map_err(|e| format!("invalid settings: {e}"))?;
+        Ok(())
+    });
+    let new = match saved {
         Ok(c) => c,
-        Err(e) => return bad(format!("invalid settings: {e}")),
+        Err(e) if !e.starts_with("cannot ") => return bad(e),
+        Err(e) => {
+            tracing::error!("saving settings failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "cannot save the config file"})),
+            )
+                .into_response();
+        }
     };
-    if let Err(e) = new.validate() {
-        return bad(e);
-    }
-    if let Err(e) = new.save(&s.config_path) {
-        tracing::error!("saving settings failed: {e}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "cannot save the config file"})),
-        )
-            .into_response();
-    }
     let restart = old.needs_restart(&new);
     if old.logging.level != new.logging.level {
         (s.set_log_level)(&new.logging.level);
     }
     let out = public_json(&new);
-    *s.config.write().unwrap() = new;
+    s.adopt_config(new);
     tracing::info!("settings saved");
     Json(json!({"settings": out, "restart_required": restart})).into_response()
 }
@@ -105,18 +128,38 @@ fn comparable(mut v: Value) -> String {
 
 struct Sse1 {
     s: Arc<AppState>,
+    /// The session id of the request (when a password is set).
+    id: Option<String>,
     last: Option<String>,
     sent: Instant,
 }
 
-pub async fn events(State(s): St) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+/// The status stream (server-sent events on a plain `fetch`, so that the page can send its token). It needs the
+/// token like every other request, and the session is checked again before each event: the stream ends when
+/// the session has ended.
+pub async fn events(State(s): St, headers: HeaderMap) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let id = if s.password_required() {
+        let name = super::auth::cookie_name(&s.config.read().unwrap().network);
+        super::auth::cookie_value(&headers, name)
+    } else {
+        None
+    };
     let st = Sse1 {
         s,
+        id,
         last: None,
         sent: Instant::now(),
     };
     let stream = stream::unfold(st, |mut st| async move {
         loop {
+            if st.s.password_required()
+                && !st
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| st.s.sessions.valid(id, Instant::now()))
+            {
+                return None;
+            }
             let v = st.s.status_json();
             let key = comparable(v.clone());
             let first = st.last.is_none();

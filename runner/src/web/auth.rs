@@ -27,6 +27,10 @@ pub fn cookie_name(network: &str) -> &'static str {
     }
 }
 const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+/// A session that sends no request for this long ends.
+pub const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+/// First wait after the failure limit of a client is reached; every further failure doubles it (up to `LOGIN_WINDOW`).
+pub const LOGIN_BASE_DELAY: Duration = Duration::from_secs(15);
 pub const LOGIN_FAILURES_PER_CLIENT: u32 = 5;
 pub const LOGIN_FAILURES_GLOBAL: u32 = 50;
 pub const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -40,12 +44,14 @@ pub struct Session {
     pub csrf: String,
     pub authenticated: bool,
     created: Instant,
+    seen: Instant,
 }
 
 /// Writes that stay open without a dashboard password. Every other write needs one, so a new route is
 /// protected unless it is added here on purpose.
-const OPEN_WRITES: [&str; 4] = [
+const OPEN_WRITES: [&str; 5] = [
     "/api/login",
+    "/api/logout",
     "/api/registry/consent-message",
     "/api/catalog/seen",
     "/api/catalog/refresh",
@@ -107,6 +113,8 @@ pub const ARGON_SLOTS: usize = 2;
 /// before it waits for a hash, so parallel requests and disconnects cannot add free guesses.
 pub struct LoginLimiter {
     inner: Mutex<LimiterInner>,
+    /// Modification time of the unlock file when the limiter was last reset by it.
+    unlock_stamp: Mutex<Option<std::time::SystemTime>>,
     /// Slots for password hashes. A permit is moved into the hashing task and ends with the hash.
     pub hash_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -117,6 +125,46 @@ struct LimiterInner {
     global: Vec<(u64, Instant)>,
     next: u64,
     waiting: usize,
+}
+
+/// The key a client is counted under: an IPv6 address is grouped by its /64 network, an IPv4 address inside an
+/// IPv6 one counts as that IPv4 address.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let mut o = v6.octets();
+                o[8..].fill(0);
+                IpAddr::V6(o.into())
+            }
+        },
+    }
+}
+
+/// The address of the client: the connecting address, or, when that is a trusted proxy, the last address in
+/// `X-Forwarded-For` that is not a trusted proxy itself.
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[String]) -> IpAddr {
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|t| t.parse::<IpAddr>().is_ok_and(|t| client_key(t) == client_key(*ip)));
+    if !is_trusted(&peer) {
+        return peer;
+    }
+    let mut found = peer;
+    let all = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    for part in all.rsplit(',') {
+        match part.trim().parse::<IpAddr>() {
+            Ok(ip) if is_trusted(&ip) => found = ip,
+            Ok(ip) => return ip,
+            Err(_) => return found,
+        }
+    }
+    found
 }
 
 /// Why an attempt was not reserved.
@@ -159,6 +207,7 @@ impl LoginLimiter {
     pub fn new() -> Self {
         LoginLimiter {
             inner: Mutex::new(LimiterInner::default()),
+            unlock_stamp: Mutex::new(None),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(ARGON_SLOTS)),
         }
     }
@@ -170,6 +219,22 @@ impl LoginLimiter {
             v.retain(fresh);
             !v.is_empty()
         });
+    }
+
+    /// Wait before this client may try again: nothing below `LOGIN_FAILURES_PER_CLIENT` attempts in the window;
+    /// then `LOGIN_BASE_DELAY` after the newest attempt, doubled for every attempt beyond the limit.
+    pub fn client_delay(attempts: usize, newest: Instant, now: Instant) -> Option<Duration> {
+        let limit = LOGIN_FAILURES_PER_CLIENT as usize;
+        if attempts < limit {
+            return None;
+        }
+        let shift = (attempts - limit).min(16) as u32;
+        let delay = LOGIN_BASE_DELAY
+            .checked_mul(1u32 << shift)
+            .unwrap_or(LOGIN_WINDOW)
+            .min(LOGIN_WINDOW);
+        let rest = delay.saturating_sub(now.saturating_duration_since(newest));
+        (!rest.is_zero()).then_some(rest)
     }
 
     fn over(g: &LimiterInner, ip: IpAddr, now: Instant) -> Result<(), Duration> {
@@ -186,7 +251,7 @@ impl LoginLimiter {
         let a = g
             .per_client
             .get(&ip)
-            .and_then(|v| wait(v, LOGIN_FAILURES_PER_CLIENT));
+            .and_then(|v| v.last().and_then(|(_, t)| Self::client_delay(v.len(), *t, now)));
         let b = wait(&g.global, LOGIN_FAILURES_GLOBAL);
         match (a, b) {
             (None, None) => Ok(()),
@@ -194,8 +259,28 @@ impl LoginLimiter {
         }
     }
 
+    /// Forgets every counted attempt (`csr dashboard unlock`).
+    pub fn reset(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.per_client.clear();
+        g.global.clear();
+    }
+
+    /// Resets the limiter when the unlock file is newer than the last time it was seen.
+    pub fn check_unlock(&self, path: &std::path::Path) {
+        let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            return;
+        };
+        let mut stamp = self.unlock_stamp.lock().unwrap();
+        if *stamp != Some(t) {
+            *stamp = Some(t);
+            self.reset();
+        }
+    }
+
     /// Checks the limits and counts the attempt against the client and in total, in one step.
     pub fn reserve(&self, ip: IpAddr, now: Instant) -> Result<Reservation<'_>, Refused> {
+        let ip = client_key(ip);
         let mut g = self.inner.lock().unwrap();
         Self::prune(&mut g, now);
         Self::over(&g, ip, now).map_err(Refused::Limit)?;
@@ -213,6 +298,7 @@ impl LoginLimiter {
     /// `Err(wait)` when this client or all clients together are over the limit.
     #[cfg(test)]
     pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let ip = client_key(ip);
         let mut g = self.inner.lock().unwrap();
         Self::prune(&mut g, now);
         Self::over(&g, ip, now)
@@ -220,6 +306,7 @@ impl LoginLimiter {
 
     #[cfg(test)]
     pub fn failed(&self, ip: IpAddr, now: Instant) {
+        let ip = client_key(ip);
         let mut g = self.inner.lock().unwrap();
         Self::prune(&mut g, now);
         let id = g.next;
@@ -231,6 +318,7 @@ impl LoginLimiter {
     /// Removes the newest counted attempt of this client.
     #[cfg(test)]
     pub fn succeeded(&self, ip: IpAddr) {
+        let ip = client_key(ip);
         let mut g = self.inner.lock().unwrap();
         let id = g.per_client.get_mut(&ip).and_then(|v| v.pop()).map(|(i, _)| i);
         if let Some(id) = id {
@@ -251,12 +339,15 @@ impl Default for LoginLimiter {
 /// Authenticated and anonymous sessions live in separate pools.
 pub struct Sessions {
     inner: Mutex<HashMap<String, Session>>,
+    /// Modification time and size of the config file when the password hash was last compared.
+    pw_stamp: Mutex<Option<(std::time::SystemTime, u64)>>,
 }
 
 impl Sessions {
     pub fn new() -> Self {
         Sessions {
             inner: Mutex::new(HashMap::new()),
+            pw_stamp: Mutex::new(None),
         }
     }
 
@@ -270,6 +361,7 @@ impl Sessions {
             csrf: token(),
             authenticated,
             created: now,
+            seen: now,
         };
         let mut m = self.inner.lock().unwrap();
         m.retain(|_, v| Self::live(v, now));
@@ -297,6 +389,45 @@ impl Sessions {
         (id, s)
     }
 
+    /// The session if it is neither too old nor idle, and counts this as a request that keeps it alive.
+    pub fn touch(&self, id: &str, now: Instant) -> Option<Session> {
+        let mut m = self.inner.lock().unwrap();
+        match m.get_mut(id) {
+            Some(s) if Self::live(s, now) && now.saturating_duration_since(s.seen) < SESSION_IDLE => {
+                s.seen = now;
+                Some(s.clone())
+            }
+            Some(_) => {
+                m.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Whether the session is still valid, without counting as activity (the event stream uses this).
+    pub fn valid(&self, id: &str, now: Instant) -> bool {
+        let m = self.inner.lock().unwrap();
+        m.get(id).is_some_and(|s| {
+            Self::live(s, now) && now.saturating_duration_since(s.seen) < SESSION_IDLE
+        })
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.inner.lock().unwrap().remove(id);
+    }
+
+    /// Ends every session.
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub fn total(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get(&self, id: &str, now: Instant) -> Option<Session> {
         let mut m = self.inner.lock().unwrap();
         match m.get(id) {
@@ -336,7 +467,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let prefix = format!("{name}=");
     headers
         .get_all(header::COOKIE)
@@ -359,14 +490,29 @@ fn set_cookie(name: &str, id: &str, headers: &HeaderMap) -> (header::HeaderName,
     )
 }
 
+/// What a request must show to be accepted as coming from the dashboard page and not from another site:
+/// an `Origin` that names this host, or the custom header the page always sends (a cross-site page cannot add it
+/// without a CORS preflight, which this server never answers).
+pub const PAGE_HEADER: &str = "x-csr-request";
+
+fn from_page(headers: &HeaderMap, host: &str) -> bool {
+    let origin = headers.get(header::ORIGIN).map(|v| v.to_str().unwrap_or("null"));
+    origin.is_some_and(|o| origin_allowed(Some(o), host)) || headers.contains_key(PAGE_HEADER)
+}
+
 impl AppState {
     fn cookie(&self) -> &'static str {
         cookie_name(&self.config.read().unwrap().network)
     }
 
+    fn session_id(&self, headers: &HeaderMap) -> Option<String> {
+        cookie_value(headers, self.cookie())
+    }
+
+    /// The session of the request; it counts as activity (idle timeout).
     fn session(&self, headers: &HeaderMap) -> Option<(String, Session)> {
-        let id = cookie_value(headers, self.cookie())?;
-        let s = self.sessions.get(&id, Instant::now())?;
+        let id = self.session_id(headers)?;
+        let s = self.sessions.touch(&id, Instant::now())?;
         Some((id, s))
     }
 
@@ -387,16 +533,70 @@ impl AppState {
             .password_hash
             .is_empty()
     }
+
+    /// Takes a saved config as the running one. When the password hash is not the one in use, all sessions end.
+    pub fn adopt_config(&self, new: crate::config::Config) {
+        let mut cur = self.config.write().unwrap();
+        let changed = cur.dashboard.password_hash != new.dashboard.password_hash;
+        *cur = new;
+        drop(cur);
+        if changed {
+            self.sessions.clear();
+            tracing::info!("the dashboard password changed: all sessions ended");
+        }
+    }
+
+    /// Reads the config file again and, if another process changed the password hash, uses it and ends all
+    /// sessions. With `force` the file is read every time; otherwise only when its time or size changed.
+    pub fn reload_password(&self, force: bool) {
+        let meta = std::fs::metadata(&self.config_path).ok();
+        let stamp = meta.as_ref().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        if stamp.is_none() {
+            return;
+        }
+        if !force {
+            let mut last = self.sessions.pw_stamp.lock().unwrap();
+            if *last == stamp {
+                return;
+            }
+            *last = stamp;
+        } else {
+            *self.sessions.pw_stamp.lock().unwrap() = stamp;
+        }
+        let Ok(file) = crate::config::Config::load_unvalidated(&self.config_path) else {
+            return;
+        };
+        let changed = self.config.read().unwrap().dashboard.password_hash != file.dashboard.password_hash;
+        if changed {
+            self.config.write().unwrap().dashboard.password_hash = file.dashboard.password_hash;
+            self.sessions.clear();
+            tracing::info!("the dashboard password changed: all sessions ended");
+        }
+    }
+
+    fn unlock_path(&self) -> std::path::PathBuf {
+        unlock_path(&self.config_path)
+    }
+}
+
+/// The file `csr dashboard unlock` writes; the server resets its login limits when it changes.
+pub fn unlock_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    let name = config_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    config_path.with_file_name(format!("{name}.unlock"))
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error": msg}))).into_response()
 }
 
-/// Writes that need a dashboard password to be set: without one they are refused (403), so that
-/// nobody who reaches an unprotected dashboard can install software on the host.
-/// `csr update stage` stays available on the command line.
-/// Auth for `/api/*` (except session/login) and CSRF for every write.
+/// Auth for `/api/*` (except session/login) and CSRF for every request.
+///
+/// With a password set, every `/api/*` request except `/api/session` and `/api/login` needs the session cookie
+/// **and** the CSRF token of that session in `X-CSRF-Token`, reads included. The token is only given in the
+/// login answer, so a stolen cookie alone is not enough.
 pub async fn guard(State(s): St, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if !path.starts_with("/api/") {
@@ -411,6 +611,13 @@ pub async fn guard(State(s): St, req: Request, next: Next) -> Response {
     if !host_allowed(host.as_deref(), &bind) {
         return err(StatusCode::MISDIRECTED_REQUEST, "host not allowed");
     }
+    if req
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+    {
+        return err(StatusCode::FORBIDDEN, "cross-site requests are not accepted");
+    }
     let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if write {
         let origin = req
@@ -421,25 +628,28 @@ pub async fn guard(State(s): St, req: Request, next: Next) -> Response {
             return err(StatusCode::FORBIDDEN, "origin not allowed");
         }
     }
+    s.reload_password(false);
     let exempt = path == "/api/session" || path == "/api/login";
-    let sess = s.session(req.headers());
-    if !exempt && s.password_required() && !sess.as_ref().is_some_and(|(_, x)| x.authenticated) {
-        return err(StatusCode::UNAUTHORIZED, "authentication required");
+    if path == "/api/login" && !from_page(req.headers(), host.as_deref().unwrap_or("")) {
+        return err(StatusCode::FORBIDDEN, "request must come from the dashboard page");
     }
-    if write {
+    let required = s.password_required();
+    if !exempt && required {
+        let sess = s.session(req.headers());
         let sent = req
             .headers()
             .get("x-csrf-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !sess.as_ref().is_some_and(|(_, x)| ct_eq(&x.csrf, sent)) {
-            return err(
-                StatusCode::FORBIDDEN,
-                "missing or invalid session or CSRF token",
-            );
+        match sess {
+            Some((_, x)) if x.authenticated && ct_eq(&x.csrf, sent) => {}
+            Some((_, x)) if x.authenticated => {
+                return err(StatusCode::FORBIDDEN, "missing or invalid session or CSRF token");
+            }
+            _ => return err(StatusCode::UNAUTHORIZED, "authentication required"),
         }
     }
-    if write && !s.password_required() && write_needs_password(req.method(), req.uri().path()) {
+    if write && !required && write_needs_password(req.method(), path) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -449,25 +659,45 @@ pub async fn guard(State(s): St, req: Request, next: Next) -> Response {
         )
             .into_response();
     }
+    if write && !required && !exempt && !from_page(req.headers(), host.as_deref().unwrap_or("")) {
+        return err(StatusCode::FORBIDDEN, "request must come from the dashboard page");
+    }
     next.run(req).await
 }
 
+/// The state of the session. It gives no token and creates nothing.
 pub async fn session(State(s): St, headers: HeaderMap) -> Response {
-    let (existing, fresh) = match s.session(&headers) {
-        Some(x) => (x, false),
-        None => (s.sessions.create(false, Instant::now()), true),
-    };
-    let (id, sess) = existing;
-    let body = Json(json!({
-        "csrf_token": sess.csrf,
-        "authenticated": sess.authenticated || !s.password_required(),
-        "password_required": s.password_required(),
-    }));
-    if fresh {
-        ([set_cookie(s.cookie(), &id, &headers)], body).into_response()
-    } else {
-        body.into_response()
+    s.reload_password(false);
+    let required = s.password_required();
+    let authenticated = !required
+        || s.session_id(&headers)
+            .is_some_and(|id| s.sessions.valid(&id, Instant::now()));
+    Json(json!({
+        "authenticated": authenticated,
+        "password_required": required,
+    }))
+    .into_response()
+}
+
+/// `POST /api/logout`: ends this session, or every session with `{"all": true}`.
+pub async fn logout(State(s): St, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
+    let all = body
+        .as_ref()
+        .and_then(|b| b.get("all"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if all {
+        s.sessions.clear();
+    } else if let Some(id) = s.session_id(&headers) {
+        s.sessions.remove(&id);
     }
+    let name = s.cookie();
+    let gone = format!("{name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    (
+        [(header::SET_COOKIE, HeaderValue::from_str(&gone).unwrap())],
+        Json(json!({"ok": true})),
+    )
+        .into_response()
 }
 
 /// Runs `work` on a blocking thread while holding one hash slot. The permit moves into the thread, so
@@ -488,17 +718,23 @@ where
     .unwrap_or(false)
 }
 
-pub async fn login(
-    State(s): St,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let ip = addr.ip();
-    let hash = s.config.read().unwrap().dashboard.password_hash.clone();
+/// Checks a password with the login limits (the same counters as the login). `Err` is the answer to send.
+pub async fn check_password(
+    s: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    password: &str,
+) -> Result<(), Response> {
+    s.reload_password(true);
+    s.login_limiter.check_unlock(&s.unlock_path());
+    let (hash, trusted) = {
+        let c = s.config.read().unwrap();
+        (c.dashboard.password_hash.clone(), c.dashboard.trusted_proxies.clone())
+    };
     if hash.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "no password is set");
+        return Err(err(StatusCode::BAD_REQUEST, "no password is set"));
     }
+    let ip = client_ip(peer.ip(), headers, &trusted);
     // The attempt is counted now, before any waiting; a disconnect does not give it back.
     let reservation = match s.login_limiter.reserve(ip, Instant::now()) {
         Ok(r) => r,
@@ -510,14 +746,10 @@ pub async fn login(
             let mut r = err(StatusCode::TOO_MANY_REQUESTS, "too many failed logins, try later");
             r.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-            return r;
+            return Err(r);
         }
     };
-    let pw = body
-        .get("password")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let pw = password.to_string();
     let ok = run_in_slot(s.login_limiter.hash_slots.clone(), move || {
         let mut pw = pw;
         let r = crate::password::verify(&pw, &hash);
@@ -527,11 +759,27 @@ pub async fn login(
     .await;
     if !ok {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        tracing::warn!("dashboard login failed from {ip}");
-        return err(StatusCode::UNAUTHORIZED, "wrong password");
+        tracing::warn!("dashboard password check failed from {ip}");
+        return Err(err(StatusCode::UNAUTHORIZED, "wrong password"));
     }
     reservation.success();
-    // New session id and CSRF token on privilege change.
+    Ok(())
+}
+
+pub async fn login(
+    State(s): St,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let pw = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if let Err(r) = check_password(&s, addr, &headers, pw).await {
+        return r;
+    }
+    // A new session id and CSRF token for every login; an older session of this browser ends.
+    if let Some(old) = s.session_id(&headers) {
+        s.sessions.remove(&old);
+    }
     let (id, sess) = s.sessions.create(true, Instant::now());
     tracing::info!("dashboard login ok");
     ([set_cookie(s.cookie(), &id, &headers)], Json(json!({"csrf_token": sess.csrf}))).into_response()
@@ -578,8 +826,8 @@ mod tests {
         let tmp = crate::test_tmp();
         let (_s, bind) = serve(tmp.path(), "127.0.0.1", |_| {}).unwrap();
         let (h, base) = (client(), format!("http://{bind}"));
-        let (cookie, s) = get_session(&h, &base, "").await;
-        let csrf = s["csrf_token"].as_str().unwrap().to_string();
+        let (cookie, _) = get_session(&h, &base, "").await;
+        let csrf = "none".to_string();
         let mut checked = 0;
         for path in &paths {
             for m in [reqwest::Method::POST, reqwest::Method::PUT, reqwest::Method::DELETE, reqwest::Method::PATCH] {
@@ -591,6 +839,7 @@ mod tests {
                     .request(m.clone(), format!("{base}{path}"))
                     .header("cookie", &cookie)
                     .header("x-csrf-token", &csrf)
+                    .header("x-csr-request", "1")
                     .json(&json!({"approve": true}))
                     .send()
                     .await
@@ -603,7 +852,7 @@ mod tests {
         }
         assert!(checked >= 60, "{checked}");
         // The open writes are exactly the short list.
-        assert_eq!(OPEN_WRITES.len(), 4);
+        assert_eq!(OPEN_WRITES.len(), 5);
         for p in OPEN_WRITES {
             assert!(paths.iter().any(|x| x == p), "{p} is a route");
         }
@@ -619,8 +868,7 @@ mod tests {
         })
         .unwrap();
         let (h, base) = (client(), format!("http://{bind}"));
-        let (cookie, s) = get_session(&h, &base, "").await;
-        let csrf = s["csrf_token"].as_str().unwrap().to_string();
+        let (cookie, csrf) = (String::new(), String::new());
         let mut set = tokio::task::JoinSet::new();
         for i in 0..300 {
             let (h, base, cookie, csrf) = (h.clone(), base.clone(), cookie.clone(), csrf.clone());
@@ -760,5 +1008,389 @@ mod tests {
         assert!(write_needs_password(&Method::POST, "/api/update/install"));
         assert!(!write_needs_password(&Method::GET, "/api/update"));
         assert!(write_needs_password(&Method::POST, "/api/wallet/send"));
+    }
+
+    const SWEEP: &str = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvfcp906t0dguj7j9gzpjm40gsdx5l3p9qutm6yg";
+
+    fn with_pw(pw: &'static str) -> impl FnOnce(&mut crate::config::Config) {
+        move |c| c.dashboard.password_hash = crate::password::hash(pw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn audit_p2_2_password_change_reaches_running_server() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("old-password")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (st, cookie, csrf) = do_login(&h, &base, "old-password").await;
+        assert_eq!(st, 200);
+        let read = |c: &str, t: &str| authed(h.get(format!("{base}/api/settings")), c, t).send();
+        assert_eq!(read(&cookie, &csrf).await.unwrap().status(), 200);
+
+        // What `csr set-password` does, in its own process: a new hash in the file.
+        crate::password::store_hash(&state.config_path, &crate::password::hash("new-password").unwrap()).unwrap();
+
+        // The running server notices, ends all sessions and uses the new password.
+        let r = read(&cookie, &csrf).await.unwrap();
+        assert_eq!(r.status(), 401, "the session from before the change is over");
+        assert_eq!(do_login(&h, &base, "old-password").await.0, 401);
+        let (st, c2, t2) = do_login(&h, &base, "new-password").await;
+        assert_eq!(st, 200);
+        assert_eq!(read(&c2, &t2).await.unwrap().status(), 200);
+        // The watcher path (no request needed) does the same.
+        crate::password::store_hash(&state.config_path, &crate::password::hash("third").unwrap()).unwrap();
+        state.reload_password(true);
+        assert_eq!(state.sessions.total(), 0, "all sessions ended");
+        assert_eq!(do_login(&h, &base, "third").await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn audit_p2_2_settings_save_keeps_new_hash() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("old-password")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (_, cookie, csrf) = do_login(&h, &base, "old-password").await;
+        // The file gets a new hash while the server still holds the old one in memory.
+        let new_hash = crate::password::hash("new-password").unwrap();
+        crate::password::store_hash(&state.config_path, &new_hash).unwrap();
+        // A save from the dashboard reads the file again and changes only the requested field.
+        let r = crate::config::Config::update_file(&state.config_path, |c| {
+            c.logging.level = "debug".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(r.dashboard.password_hash, new_hash);
+        state.adopt_config(r);
+        assert_eq!(state.sessions.total(), 0, "a changed hash ends the sessions");
+        // The dashboard itself: save a setting with a session that was made after the change.
+        let (st, cookie2, csrf2) = do_login(&h, &base, "new-password").await;
+        assert_eq!(st, 200);
+        let r = authed(h.put(format!("{base}/api/settings")), &cookie2, &csrf2)
+            .json(&json!({"logging": {"level": "warn"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let disk = crate::config::Config::load(&state.config_path).unwrap();
+        assert_eq!(disk.logging.level, "warn");
+        assert!(crate::password::verify("new-password", &disk.dashboard.password_hash));
+        assert!(!crate::password::verify("old-password", &disk.dashboard.password_hash));
+        // The old session is gone, so it cannot save anything.
+        let r = authed(h.put(format!("{base}/api/settings")), &cookie, &csrf)
+            .json(&json!({"logging": {"level": "debug"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        // Two writers at once never lose a change: the lock covers read, change and save.
+        let path = state.config_path.clone();
+        let mut hs = Vec::new();
+        for i in 0..8 {
+            let path = path.clone();
+            hs.push(std::thread::spawn(move || {
+                crate::config::Config::update_file(&path, |c| {
+                    c.runtime.allowed_services.push(format!("0x{i:064x}"));
+                    Ok(())
+                })
+                .unwrap()
+            }));
+        }
+        for t in hs {
+            t.join().unwrap();
+        }
+        let disk = crate::config::Config::load(&path).unwrap();
+        assert_eq!(disk.runtime.allowed_services.len(), 8);
+        assert!(crate::password::verify("new-password", &disk.dashboard.password_hash));
+    }
+
+    #[tokio::test]
+    async fn audit_p3_4_send_needs_password_again() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (_, cookie, csrf) = do_login(&h, &base, "secret").await;
+        let post = |path: &str, body: Value| authed(h.post(format!("{base}{path}")), &cookie, &csrf).json(&body).send();
+        // Without the password, or with a wrong one, nothing is sent.
+        for body in [json!({"to": "x", "ckb": "1"}), json!({"to": "x", "ckb": "1", "password": "wrong"})] {
+            assert_eq!(post("/api/wallet/send", body).await.unwrap().status(), 401);
+        }
+        assert_eq!(post("/api/update/install", json!({})).await.unwrap().status(), 401);
+        let put = |body: Value| authed(h.put(format!("{base}/api/settings")), &cookie, &csrf).json(&body).send();
+        let r = put(json!({"payout": {"sweep_address": SWEEP}})).await.unwrap();
+        assert_eq!(r.status(), 401, "a new sweep address needs the password");
+        assert_eq!(state.config.read().unwrap().payout.sweep_address, "");
+        // Other settings do not.
+        assert_eq!(put(json!({"logging": {"level": "debug"}})).await.unwrap().status(), 200);
+        // With the password the request goes on (it fails later: this test has no node).
+        let r = post("/api/wallet/send", json!({"to": "x", "ckb": "1", "password": "secret"})).await.unwrap();
+        assert!(!matches!(r.status().as_u16(), 401 | 403 | 429), "{}", r.status());
+        let r = put(json!({"payout": {"sweep_address": SWEEP}, "password": "secret"})).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(state.config.read().unwrap().payout.sweep_address, SWEEP);
+        // The password is not stored as a setting.
+        assert!(!std::fs::read_to_string(&state.config_path).unwrap().contains("password = "));
+        // The checks share the login limits: wrong passwords run into them.
+        for _ in 0..6 {
+            post("/api/wallet/send", json!({"to": "x", "ckb": "1", "password": "wrong"})).await.unwrap();
+        }
+        let r = post("/api/wallet/send", json!({"to": "x", "ckb": "1", "password": "secret"})).await.unwrap();
+        assert_eq!(r.status(), 429);
+    }
+
+    #[tokio::test]
+    async fn audit_p3_4_cookie_alone_not_enough() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (st, operator_cookie, _csrf) = do_login(&h, &base, "secret").await;
+        assert_eq!(st, 200);
+        // The attacker has only the cookie value and never saw the token.
+        let (_, s) = get_session(&h, &base, &operator_cookie).await;
+        assert!(s.get("csrf_token").is_none(), "the session answer gives no token: {s}");
+        assert_eq!(s["authenticated"], true, "it only tells the state");
+        let r = h
+            .put(format!("{base}/api/settings"))
+            .header("cookie", &operator_cookie)
+            .header("x-csr-request", "1")
+            .json(&json!({"registry": {"auto_renew": false}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(state.config.read().unwrap().registry.auto_renew);
+        for guess in ["", "0", &"a".repeat(64)] {
+            let r = authed(h.post(format!("{base}/api/wallet/send")), &operator_cookie, guess)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "token {guess:?}");
+        }
+        // Reads need the token as well.
+        let r = h.get(format!("{base}/api/settings")).header("cookie", &operator_cookie).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        // A new tab (no token) has to log in: the state says authenticated only for the cookie, and the login
+        // gives a new token that the old one does not match.
+        let (_, _, t2) = do_login(&h, &base, "secret").await;
+        assert!(!t2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_p3_6_session_endpoint_stores_nothing() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (op_cookie, op_csrf) = {
+            let (_, c, t) = do_login(&h, &base, "secret").await;
+            (c, t)
+        };
+        assert_eq!(state.sessions.total(), 1);
+        for _ in 0..250 {
+            let r = h.get(format!("{base}/api/session")).send().await.unwrap();
+            assert!(!r.headers().contains_key("set-cookie"));
+            let v: Value = r.json().await.unwrap();
+            assert_eq!((v["authenticated"].clone(), v["password_required"].clone()), (json!(false), json!(true)));
+        }
+        assert_eq!(state.sessions.total(), 1, "no session was stored");
+        assert_eq!(state.sessions.anonymous_count(), 0);
+        // The login needs no session first, and the logged-in session was not pushed out.
+        assert_eq!(do_login(&h, &base, "secret").await.0, 200);
+        assert_eq!(authed(h.get(format!("{base}/api/settings")), &op_cookie, &op_csrf).send().await.unwrap().status(), 200);
+        // A login needs the page's header or a matching Origin, and a JSON body.
+        let r = h.post(format!("{base}/api/login")).json(&json!({"password": "secret"})).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        let r = h
+            .post(format!("{base}/api/login"))
+            .header("origin", format!("http://{bind}"))
+            .json(&json!({"password": "secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let r = h
+            .post(format!("{base}/api/login"))
+            .header("x-csr-request", "1")
+            .header("content-type", "text/plain")
+            .body(r#"{"password":"secret"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_client_error());
+    }
+
+    #[test]
+    fn audit_p3_6_lockout_uses_growing_delay() {
+        let l = LoginLimiter::new();
+        let ip = IpAddr::from([10, 0, 0, 7]);
+        let t0 = Instant::now();
+        let mut t = t0;
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            assert!(l.check(ip, t).is_ok());
+            l.failed(ip, t);
+        }
+        // From the fifth failure every further one doubles the wait; it is far below the old 15 minutes at first.
+        for _ in 0..5 {
+            assert!(l.check(ip, t).is_ok());
+            l.failed(ip, t);
+            let w = l.check(ip, t).unwrap_err();
+            waits.push(w);
+            assert!(l.check(ip, t + w - Duration::from_millis(1)).is_err(), "{waits:?}");
+            t += w;
+            assert!(l.check(ip, t).is_ok(), "the wait ends");
+        }
+        assert_eq!(waits[0], LOGIN_BASE_DELAY);
+        assert!(LOGIN_BASE_DELAY < LOGIN_WINDOW / 10);
+        for w in waits.windows(2) {
+            assert_eq!(w[1], (w[0] * 2).min(LOGIN_WINDOW), "{waits:?}");
+        }
+        // Other clients are not slowed down; an IPv6 /64 is one client; a v4 inside v6 is that v4.
+        assert!(l.check(IpAddr::from([10, 0, 0, 8]), t0).is_ok());
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        for _ in 0..5 {
+            l.failed(a, t0);
+        }
+        assert!(l.check(b, t0).is_err(), "same /64");
+        assert!(l.check(c, t0).is_ok(), "another /64");
+        assert_eq!(client_key("::ffff:10.0.0.7".parse().unwrap()), ip);
+        // The total limit stays.
+        let g = LoginLimiter::new();
+        for i in 0..LOGIN_FAILURES_GLOBAL {
+            g.failed(IpAddr::from([10, 1, (i / 250) as u8, (i % 250) as u8]), t0);
+        }
+        assert!(g.check(IpAddr::from([192, 168, 1, 1]), t0).is_err());
+        // The proxy header counts only from a listed proxy, and the last foreign address is used.
+        let mut hdr = HeaderMap::new();
+        hdr.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 9.9.9.9, 10.0.0.2"));
+        let proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(client_ip(proxy, &hdr, &[]), proxy, "ignored by default");
+        assert_eq!(client_ip(proxy, &hdr, &["10.0.0.2".into()]), IpAddr::from([9, 9, 9, 9]));
+        assert_eq!(client_ip(IpAddr::from([1, 2, 3, 4]), &hdr, &["10.0.0.2".into()]), IpAddr::from([1, 2, 3, 4]));
+    }
+
+    #[tokio::test]
+    async fn audit_p3_6_unlock_file_and_proxy_header() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        // Five failures: the right password waits for a short time (Retry-After), not 15 minutes.
+        for _ in 0..5 {
+            assert_eq!(do_login(&h, &base, "x").await.0, 401);
+        }
+        let r = h
+            .post(format!("{base}/api/login"))
+            .header("x-csr-request", "1")
+            .json(&json!({"password": "secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 429);
+        let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!(wait <= LOGIN_BASE_DELAY.as_secs(), "{wait}");
+        // `csr dashboard unlock` writes the file; the server resets the limits.
+        std::fs::write(unlock_path(&state.config_path), "1").unwrap();
+        assert_eq!(do_login(&h, &base, "secret").await.0, 200);
+
+        // X-Forwarded-For counts only from a listed proxy.
+        let tmp = crate::test_tmp();
+        let (_s, bind) = serve(tmp.path(), "127.0.0.1", |c| {
+            c.dashboard.password_hash = crate::password::hash("secret").unwrap();
+            c.dashboard.trusted_proxies = vec!["127.0.0.1".into()];
+        })
+        .unwrap();
+        let base = format!("http://{bind}");
+        let login_as = |ip: &'static str, pw: &'static str| {
+            h.post(format!("{base}/api/login"))
+                .header("x-csr-request", "1")
+                .header("x-forwarded-for", ip)
+                .json(&json!({"password": pw}))
+                .send()
+        };
+        for _ in 0..5 {
+            assert_eq!(login_as("203.0.113.5", "x").await.unwrap().status(), 401);
+        }
+        assert_eq!(login_as("203.0.113.5", "secret").await.unwrap().status(), 429);
+        assert_eq!(login_as("203.0.113.6", "secret").await.unwrap().status(), 200, "another client behind the proxy");
+        assert!(crate::config::Config::parse("[dashboard]\ntrusted_proxies = [\"not an ip\"]").is_err());
+    }
+
+    #[tokio::test]
+    async fn audit_p3_7_logout_ends_session() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (_, c1, t1) = do_login(&h, &base, "secret").await;
+        let (_, c2, t2) = do_login(&h, &base, "secret").await;
+        let get = |c: &str, t: &str| authed(h.get(format!("{base}/api/settings")), c, t).send();
+        assert_eq!(get(&c1, &t1).await.unwrap().status(), 200);
+        // A logout needs the token.
+        let r = h.post(format!("{base}/api/logout")).header("cookie", &c1).header("x-csr-request", "1").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(get(&c1, &t1).await.unwrap().status(), 200);
+        let r = authed(h.post(format!("{base}/api/logout")), &c1, &t1).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(get(&c1, &t1).await.unwrap().status(), 401, "the session is gone on the server");
+        assert_eq!(get(&c2, &t2).await.unwrap().status(), 200, "another tab is not affected");
+        // Log out everywhere.
+        let r = authed(h.post(format!("{base}/api/logout")), &c2, &t2).json(&json!({"all": true})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(state.sessions.total(), 0);
+        assert_eq!(get(&c2, &t2).await.unwrap().status(), 401);
+        // An idle session ends after 30 minutes; the event stream does not keep it alive.
+        let ss = Sessions::new();
+        let t = Instant::now();
+        let (id, _) = ss.create(true, t);
+        assert!(ss.touch(&id, t + Duration::from_secs(29 * 60)).is_some());
+        assert!(ss.valid(&id, t + Duration::from_secs(29 * 60 + 30)));
+        assert!(!ss.valid(&id, t + Duration::from_secs(60 * 60)));
+        assert!(ss.touch(&id, t + Duration::from_secs(60 * 60)).is_none());
+        // The stream needs the token and ends with the session.
+        let r = h.get(format!("{base}/api/events")).header("cookie", &c1).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        let (_, c3, t3) = do_login(&h, &base, "secret").await;
+        let mut r = authed(h.get(format!("{base}/api/events")), &c3, &t3).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let first = r.chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("event: status"));
+        state.sessions.clear();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async { while r.chunk().await.ok().flatten().is_some() {} }).await;
+        assert!(ended.is_ok(), "the stream closes when the session ended");
+    }
+
+    #[tokio::test]
+    async fn audit_p3_7_cross_site_session_request_refused() {
+        let tmp = crate::test_tmp();
+        let (state, bind) = serve(tmp.path(), "127.0.0.1", with_pw("secret")).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        let (_, old, csrf) = do_login(&h, &base, "secret").await;
+        // A cross-site top-level navigation to /api/session: refused, nothing is set or replaced.
+        let r = h
+            .get(format!("{base}/api/session"))
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(!r.headers().contains_key("set-cookie"));
+        for path in ["/api/settings", "/api/status"] {
+            let r = authed(h.get(format!("{base}{path}")), &old, &csrf).header("sec-fetch-site", "cross-site").send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+        }
+        let r = h
+            .post(format!("{base}/api/login"))
+            .header("x-csr-request", "1")
+            .header("sec-fetch-site", "cross-site")
+            .json(&json!({"password": "secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(state.sessions.total(), 1, "the session of the operator is untouched and no other was made");
+        let ok = authed(h.get(format!("{base}/api/settings")), &old, &csrf).header("sec-fetch-site", "same-origin").send().await.unwrap();
+        assert_eq!(ok.status(), 200);
     }
 }

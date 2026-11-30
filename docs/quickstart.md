@@ -84,7 +84,7 @@ wallet, registration or settings changes). To set or change it:
 
 ```bash
 sudo -u csr csr --data-root /var/lib/csr --config /var/lib/csr/csr-testnet.toml set-password
-sudo systemctl restart csr@testnet
+sudo systemctl restart csr@testnet   # only needed for an older running service: the new one loads it by itself
 ```
 
 Do not expose the dashboard to the internet: it speaks plain HTTP.

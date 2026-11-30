@@ -130,6 +130,16 @@ reverse proxy in front that sets `X-Forwarded-Proto: https` (the session cookie 
 A dashboard password is required for wallet, registration, service and settings changes; without one
 these writes are refused, and only the read-only pages work.
 
+Login is per browser tab: the page keeps the session token in the tab (`sessionStorage`), so a new tab
+(or a copied cookie) needs a login. Sending CKB, changing the sweep address and installing an update ask
+for the password again; **Log out** and **Log out everywhere** are on the Settings page; an idle session
+ends after 30 minutes. Failed logins wait 15 s after the fifth, then twice as long for each further one
+(per client; an IPv6 address counts by its /64). `csr dashboard unlock` resets the waits of a running
+service. Behind a reverse proxy the client address is the proxy's, unless you list the proxy in
+`[dashboard] trusted_proxies = ["127.0.0.1"]`: only then is its `X-Forwarded-For` header used (the last
+address that is not a listed proxy). `csr set-password` is noticed by a running service within about 10
+seconds and ends all sessions; if the old password is still accepted after a minute, restart the service.
+
 ## Stolen disk
 
 The storage key lives in `keys/` beside the data it protects, so it does not help against a stolen disk

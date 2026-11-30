@@ -2,9 +2,12 @@
   'use strict';
   var NS = 'http://www.w3.org/2000/svg';
   var view = document.getElementById('view');
-  var state = { status: null, csrf: '', auth: true, pwReq: false };
+  // The CSRF token comes only in the login answer and lives in this tab's sessionStorage: a new tab logs in again.
+  function loadToken() { try { return sessionStorage.getItem('csr-token') || ''; } catch (x) { return ''; } }
+  function saveToken(t) { try { if (t) sessionStorage.setItem('csr-token', t); else sessionStorage.removeItem('csr-token'); } catch (x) { /* ignore */ } }
+  var state = { status: null, csrf: loadToken(), auth: true, pwReq: false };
   var timers = [];
-  var es = null;
+  var stream = null;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -45,18 +48,22 @@
   }
   function api(path, opts) {
     opts = opts || {};
-    var h = { Accept: 'application/json' };
+    var h = { Accept: 'application/json', 'X-CSR-Request': '1', 'X-CSRF-Token': state.csrf };
     var o = { method: opts.method || 'GET', headers: h, credentials: 'same-origin' };
     if (opts.body !== undefined) {
       h['Content-Type'] = 'application/json';
-      h['X-CSRF-Token'] = state.csrf;
       o.body = JSON.stringify(opts.body);
     }
     return fetch(path, o).then(function (r) {
-      if (r.status === 401) {
-        state.auth = false;
-        route();
-        throw new Error('authentication required');
+      if (r.status === 401 && path !== '/api/login') {
+        // A wrong password in a funds, sweep-address or update request is not the end of the session.
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j.error === 'wrong password' || j.error === 'no password is set') throw new Error(j.error);
+          state.auth = false; state.csrf = ''; saveToken('');
+          stopStream();
+          route();
+          throw new Error('authentication required');
+        });
       }
       return r.json().then(function (j) {
         if (!r.ok && j.error === 'password_required') {
@@ -158,7 +165,7 @@
     f.addEventListener('submit', function (e) {
       e.preventDefault();
       api('/api/login', { method: 'POST', body: { password: i.value } }).then(function (j) {
-        state.csrf = j.csrf_token; state.auth = true; i.value = '';
+        state.csrf = j.csrf_token; saveToken(state.csrf); state.auth = true; i.value = '';
         connect();
         route();
       }).catch(function (x) { m.textContent = x.message; });
@@ -603,7 +610,8 @@
     var go = el('button', 'btn primary', 'Update'); go.hidden = true;
     var sure = el('button', 'btn primary', 'Yes, download and install'); sure.hidden = true;
     var cancel = el('button', 'btn', 'Cancel'); cancel.hidden = true;
-    [check, go, sure, cancel].forEach(function (b) { b.type = 'button'; row.appendChild(b); });
+    var upwBox = el('input'); upwBox.type = 'password'; upwBox.autocomplete = 'current-password'; upwBox.placeholder = 'dashboard password'; upwBox.hidden = true;
+    [check, go, upwBox, sure, cancel].forEach(function (b) { b.type = b === upwBox ? 'password' : 'button'; row.appendChild(b); });
     [note, info, row, msg].forEach(function (x) { c.appendChild(x); });
     function say(cls, text) { msg.className = 'msg' + (cls ? ' ' + cls : ''); msg.textContent = text; }
     function link(u) { var a = el('a', '', 'Release notes'); a.href = u; a.target = '_blank'; a.rel = 'noopener noreferrer'; return a; }
@@ -624,19 +632,20 @@
         .then(function () { check.disabled = false; });
     });
     go.addEventListener('click', function () {
-      go.hidden = true; sure.hidden = false; cancel.hidden = false;
+      go.hidden = true; sure.hidden = false; cancel.hidden = false; upwBox.hidden = !state.pwReq;
       msg.className = 'msg'; msg.textContent = 'Download the release, verify its signature and install it? The runner restarts afterwards.';
     });
-    cancel.addEventListener('click', function () { go.hidden = false; sure.hidden = true; cancel.hidden = true; msg.textContent = ''; });
+    cancel.addEventListener('click', function () { go.hidden = false; sure.hidden = true; cancel.hidden = true; upwBox.hidden = true; msg.textContent = ''; });
     sure.addEventListener('click', function () {
       sure.disabled = cancel.disabled = check.disabled = true;
       msg.className = 'msg'; msg.textContent = 'Downloading and verifying the release (binary, SHA256SUMS, SHA256SUMS.sig)…';
-      api('/api/update/install', { method: 'POST', body: {} }).then(function (r) {
-        sure.hidden = cancel.hidden = true;
+      var upw = upwBox.value; upwBox.value = '';
+      api('/api/update/install', { method: 'POST', body: { password: upw } }).then(function (r) {
+        sure.hidden = cancel.hidden = true; upwBox.hidden = true;
         msg.className = 'msg ok'; msg.textContent = r.message || 'Update staged; the runner will restart.';
       }).catch(function (x) {
         msg.className = 'msg err'; msg.textContent = 'Update failed: ' + x.message;
-        sure.hidden = cancel.hidden = true; go.hidden = false;
+        sure.hidden = cancel.hidden = true; upwBox.hidden = true; go.hidden = false;
       }).then(function () { sure.disabled = cancel.disabled = check.disabled = false; });
     });
     return {
@@ -872,6 +881,9 @@
       allowed.value = (getp(cfg, 'runtime.allowed_services') || []).join(',');
       var al = el('label', '', 'Allowed services (comma separated)'); al.htmlFor = 'f-allowed';
       f.appendChild(al); f.appendChild(allowed);
+      var spwl = el('label', '', 'Dashboard password (needed to change the sweep address)');
+      var spw = el('input'); spw.type = 'password'; spw.autocomplete = 'current-password'; spw.id = spwl.htmlFor = 'f-password';
+      f.appendChild(spwl); f.appendChild(spw);
       var b = el('button', 'btn primary', 'Save'); b.type = 'submit';
       var m = el('div', 'msg');
       f.appendChild(el('p')); f.appendChild(b); f.appendChild(m);
@@ -886,12 +898,25 @@
           setp(patch, fd[0], v);
         });
         setp(patch, 'runtime.allowed_services', allowed.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean));
+        if (spw.value) { patch.password = spw.value; spw.value = ''; }
         api('/api/settings', { method: 'PUT', body: patch }).then(function (r) {
           m.className = 'msg ok';
           m.textContent = 'Saved.' + (r.restart_required ? ' Restart required for some changes to take effect.' : '');
         }).catch(function (x) { m.className = 'msg err'; m.textContent = x.message; });
       });
       c.appendChild(f);
+      // Log out: this tab's session, or every session.
+      var lo = el('div', 'row');
+      [['Log out', false], ['Log out everywhere', true]].forEach(function (d) {
+        var lb = el('button', 'btn', d[0]); lb.type = 'button';
+        lb.addEventListener('click', function () {
+          api('/api/logout', { method: 'POST', body: { all: d[1] } }).catch(function () {}).then(function () {
+            stopStream(); state.csrf = ''; saveToken(''); state.auth = false; route();
+          });
+        });
+        lo.appendChild(lb);
+      });
+      c.appendChild(lo);
     }).catch(function (x) { c.appendChild(el('p', 'msg err', x.message)); });
   };
 
@@ -1171,14 +1196,17 @@
     var arow = addr;
     var to = el('input'); to.placeholder = 'to: ckb1…/ckt1… address'; to.size = 50;
     var amt = el('input'); amt.placeholder = 'CKB'; amt.size = 10;
+    var spw = el('input'); spw.type = 'password'; spw.autocomplete = 'current-password'; spw.placeholder = 'dashboard password'; spw.size = 20;
     var send = el('button', 'btn', 'Send'); send.type = 'button';
     send.addEventListener('click', function () {
       if (!to.value.trim() || !amt.value.trim()) return say('Enter the address and the amount.', true);
-      api('/api/wallet/send', { method: 'POST', body: { to: to.value.trim(), ckb: amt.value.trim() } })
+      if (state.pwReq && !spw.value) return say('Enter the dashboard password to send.', true);
+      var pw = spw.value; spw.value = '';
+      api('/api/wallet/send', { method: 'POST', body: { to: to.value.trim(), ckb: amt.value.trim(), password: pw } })
         .then(function (j) { say('Sent: ' + j.tx_hash); load(); })
         .catch(function (x) { say(x.message, true); });
     });
-    var srow = el('div', 'row'); [to, amt, send].forEach(function (n) { srow.appendChild(n); });
+    var srow = el('div', 'row'); [to, amt, spw, send].forEach(function (n) { srow.appendChild(n); });
     [el('h3', '', 'Runner address'), arow, info, el('h3', '', 'Send'), srow].forEach(function (n) { c.appendChild(n); });
 
     var cr = card('Stake and registration');
@@ -1588,12 +1616,42 @@
   function poll() {
     api('/api/status').then(setStatus).catch(function () {});
   }
+  // The status stream is a plain fetch that sends the token (an EventSource cannot send headers). It ends when the
+  // session ends; the poll below takes over.
+  function stopStream() {
+    if (stream) { stream.abort(); stream = null; }
+  }
   function connect() {
-    if (es) es.close();
-    if (!window.EventSource) return;
-    es = new EventSource('/api/events');
-    es.addEventListener('status', function (e) {
-      try { setStatus(JSON.parse(e.data)); } catch (x) { /* ignore */ }
+    stopStream();
+    if (!window.AbortController || !window.TextDecoder) return;
+    var ctl = new AbortController();
+    stream = ctl;
+    fetch('/api/events', {
+      credentials: 'same-origin', signal: ctl.signal,
+      headers: { Accept: 'text/event-stream', 'X-CSR-Request': '1', 'X-CSRF-Token': state.csrf }
+    }).then(function (r) {
+      if (!r.ok || !r.body) throw new Error('no stream');
+      var rd = r.body.getReader(), dec = new TextDecoder(), buf = '';
+      function pump() {
+        return rd.read().then(function (x) {
+          if (x.done) return;
+          buf += dec.decode(x.value, { stream: true });
+          var parts = buf.split('\n\n');
+          buf = parts.pop();
+          parts.forEach(function (block) {
+            var ev = '', data = [];
+            block.split('\n').forEach(function (ln) {
+              if (ln.indexOf('event:') === 0) ev = ln.slice(6).trim();
+              else if (ln.indexOf('data:') === 0) data.push(ln.slice(5).replace(/^ /, ''));
+            });
+            if (ev === 'status') { try { setStatus(JSON.parse(data.join('\n'))); } catch (e) { /* ignore */ } }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () { /* the poll continues */ }).then(function () {
+      if (stream === ctl) stream = null;
     });
   }
 
@@ -1611,10 +1669,12 @@
   });
 
   window.addEventListener('hashchange', route);
-  fetch('/api/session', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (s) {
-    state.csrf = s.csrf_token; state.auth = s.authenticated; state.pwReq = s.password_required;
+  fetch('/api/session', { credentials: 'same-origin', headers: { 'X-CSR-Request': '1' } }).then(function (r) { return r.json(); }).then(function (s) {
+    state.pwReq = s.password_required;
+    // The answer has no token: a tab without one (a new tab) has to log in.
+    state.auth = s.authenticated && (!s.password_required || !!state.csrf);
     route();
     if (state.auth) { poll(); connect(); }
   }).catch(function () { view.textContent = 'Cannot reach CSR.'; });
-  setInterval(function () { if (state.auth && (!es || es.readyState !== 1)) poll(); }, 10000);
+  setInterval(function () { if (state.auth && !stream) poll(); }, 10000);
 })();

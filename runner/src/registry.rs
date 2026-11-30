@@ -336,15 +336,20 @@ pub fn act(
         Action::Enable => ENABLED,
         Action::Disable => DISABLED,
     };
-    let allowed = &mut cfg.runtime.allowed_services;
-    allowed.retain(|a| {
-        !a.trim_start_matches("0x")
-            .eq_ignore_ascii_case(&code_hash[2..])
-    });
-    if new != NOT_APPROVED {
-        allowed.push(code_hash.clone());
-    }
-    cfg.save(config_path).map_err(ActionError::Other)?;
+    // The file is read again under the cross-process lock and only the allow-list is changed in it.
+    let saved = Config::update_file(config_path, |c| {
+        let allowed = &mut c.runtime.allowed_services;
+        allowed.retain(|a| {
+            !a.trim_start_matches("0x")
+                .eq_ignore_ascii_case(&code_hash[2..])
+        });
+        if new != NOT_APPROVED {
+            allowed.push(code_hash.clone());
+        }
+        Ok(())
+    })
+    .map_err(ActionError::Other)?;
+    *cfg = saved;
     db.set_service_status(&code_hash, new)
         .map_err(ActionError::Other)?;
     let totals = db.service_totals().map_err(ActionError::Other)?;

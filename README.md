@@ -114,7 +114,7 @@ Per-network state lives in `<data-root>/<network>/` (keys, SQLite database, logs
 
 ## Dashboard
 
-Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a password (`csr set-password`). All writes need the session cookie and the CSRF token.
+Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a password (`csr set-password`). Every login is per browser tab: the login answer gives the page its CSRF token, which it keeps in that tab's `sessionStorage`, and every request (reads included) sends it with the session cookie. A new tab needs a new login; a stolen cookie alone is not enough. **Log out** and **Log out everywhere** are on the Settings page; an idle session ends after 30 minutes. Sending CKB, changing `payout.sweep_address` and installing an update ask for the password again. Failed logins wait longer each time (per client, IPv6 per /64); `csr dashboard unlock` resets the limits. `csr set-password` also takes effect in a running service within seconds and ends all sessions.
 
 | Page | Content |
 |---|---|
