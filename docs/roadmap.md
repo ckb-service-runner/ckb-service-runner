@@ -16,6 +16,69 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 - [ ] Monitor endpoints: `GET /v1/<network>/services`, `runtime_unlocked`
 - [ ] Measure `max_cycles` of the service
 
+### 0.7.1 also: hardening from the AI-assisted security review of v0.7.0
+
+A structured, AI-assisted security review of v0.7.0 (commit `78a411b`) is in progress. It is **not** the independent
+audit (see 0.7.0, Transparency). Its findings are fixed in 0.7.1. Details stay private until the fixed release is out;
+the full report is then published as `docs/security-review-2026-12.md`.
+
+Runner wallet
+- [ ] Wallet cell selection: query cells by exact lock, keep only cells whose lock equals the runner lock, and refuse to
+      sign any input with another lock (send, sweep, registration, settlement)
+- [ ] One wallet transaction journal shared by the daemon and the CLI, with a lock between processes: inputs stay
+      reserved until a transaction is committed or definitely rejected; replaced payments are shown to the operator
+
+Dashboard and password
+- [ ] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
+      and change only the requested fields (lock between processes)
+- [ ] Login rate limit counted before the password check, with a limit on waiting requests
+- [ ] Password prompt uses the OS terminal functions (Windows and Unix), and stops if input cannot be hidden
+
+Service Runtime and sandbox
+- [ ] Validate every enum value in data that comes from a service (transaction skeleton, `cells_query` script) before use;
+      an invalid value fails only that run
+- [ ] A panic in one run or one service never ends the daemon or aborts other services' runs
+- [ ] Limits on transaction skeletons (size, inputs, deps, outputs, no repeated out points) checked before any node request
+- [ ] Wall-time limit also covers host calls (node requests); no indexer wait inside `cells_query`
+- [ ] Host work charged by its real size (storage reads and writes, data hashes, `chain_read`)
+- [ ] Revoking a service also stops its runs in the current batch, before signing and sending
+- [ ] `csr service run-local`: temporary data root by default, manifest files restricted to the manifest folder, service
+      ID computed from the code that actually runs
+
+Service storage
+- [ ] One lock per service (and between processes) for every storage change and for `delete_on_consume`
+- [ ] Quota counts real disk use per entry, with a limit on the number of entries; totals kept in an index
+- [ ] `delete_on_consume`: rules handled per service; a key whose cell is already consumed cannot be written again;
+      deletion waits a configurable number of confirmations (default 24 blocks)
+- [ ] Leftover temporary files removed at start; directory sync after rename and delete
+
+Keys and identity
+- [ ] Node P2P key kept in one erasable buffer and read only when a proof is signed; security model wording updated
+- [ ] Windows: the installer creates the data folder with its final owner and permissions, and refuses an existing folder
+      it cannot trust; the runner refuses key files with an untrusted owner on Windows
+
+Job handling
+- [ ] The runner skips underfunded jobs and jobs above the payload limit before running them
+- [ ] Catalog shows the manifest publisher as "not verified" until the new manifest contract is deployed
+
+Contracts (one testnet redeploy; old testnet cells keep the old code)
+- [ ] Service manifest: creation needs an input with the publisher's lock
+- [ ] Job lock: refund and tip outputs must be plain cells (no type, no data); the refund path checks the refunded amount
+- [ ] Job type: updates keep the lock and the full funding; payload size limit
+- [ ] Registry and stake: only locks that need a signature count as authorisation; stake consent v2 with owner, deployment
+      and expiry
+- [ ] Config cell: clock bounded by a header dep; decide and document whether its lock may change
+- [ ] One tip output per job, so jobs under two job-lock versions cannot share a tip
+
+Monitor protocol (with the monitor repository)
+- [ ] Signed attestation request with stake, monitor, time and nonce; node-identity proof names its monitor
+
+Dependencies and release
+- [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
+- [ ] Items from the remaining review passes (dashboard, ping and monitor client, settlement, installers and update,
+      full-node checks) are added here when those passes are done
+- [ ] Publish the review report with the 0.7.1 release
+
 ## Runner release 0.7.0: security hardening (merged 27 Nov 2026, release pending)
 
 Community feedback (Telegram, Nov 2026) on the Windows beta: it runs as SYSTEM, reads the node's P2P identity key
