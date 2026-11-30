@@ -85,14 +85,16 @@ deadline before pledges can be released or refunded; today a keeper bot does it.
   Create the job in a transaction that has the refund lock on an output or a spent cell, such as the change cell.
   A repeating job needs this too. A runner that has not seen the job before reads at most 16 transactions to find
   the refund lock, so after about 14 runs it may no longer find it.
-- **No runner approved the service:** the job is never run. After `expiry_block` the owner of `refund_lock_hash`
-  can reclaim; without that the capacity stays parked.
-- **Refund after `expiry_block`:** only a transaction with an input whose lock hash is `refund_lock_hash`, and
-  whose job input has `since` an absolute block number ≥ `expiry_block`, can spend the job cell (the run path is
-  not needed). The app or user must reclaim it. With the SDK, rebuild the cell deps with `jobCellDeps(deployment)`
-  (no registry dep; `reclaimJob` returns them with the job input), spend the job cell with `since = expiryBlock` (absolute block, `0x0000000000000000` flags
-  with the value), add an input from the user's wallet (lock hash = `refund_lock_hash`) and an output to the user.
-  A "reclaim" button in the app is a good place for this.
+- **No runner approved the service:** the job is never run. After `expiry_block` the job
+  can be refunded to `refund_lock_hash`; without that the capacity stays parked.
+- **Refund after `expiry_block`:** the job input has `since` = an absolute block number ≥ `expiry_block` (flags 0,
+  so just the number). The output **at the job input's index** must be a plain cell (no type script, empty data)
+  of the refund lock with at least the job capacity minus `maxFeeShannons`. No signature, registry dep or input of
+  the refund lock is needed, so anyone can send this transaction. The app or user should do it, and can then keep
+  the fee low. With the SDK, `reclaimJob` returns the cell deps and the job input. Put the job input first and the
+  refund first in the outputs. To pay the fee from the user's wallet, add a wallet input and a change output:
+  an input of the refund lock must come back on top of the refund, apart from at most `maxFeeShannons` in
+  total. A "reclaim" button in the app is a good place for this.
 - **Runner race:** several runners may try the same job. One transaction wins; the others fail at submit and pay
   nothing.
 - **Service bugs:** a job whose run fails is retried; after **3 failures runners skip it**, so test the service on

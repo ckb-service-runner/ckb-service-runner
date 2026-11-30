@@ -247,7 +247,8 @@ enum RegisterAction {
         #[arg(long)]
         json: bool,
     },
-    /// Who signed a message (lock args and address of the signer); needs no node
+    /// Who signed a message (lock args and address of the signer) and, for a consent text, what it says; a
+    /// consent text of an older version is refused; needs no node
     VerifyConsent {
         #[arg(long)]
         message: String,
@@ -264,6 +265,9 @@ enum RegisterAction {
         /// The stake owner's signature of the consent message (0x + 65 bytes)
         #[arg(long)]
         consent: String,
+        /// The expiry in the consent message (`expiry_ms` of `csr register consent-message`)
+        #[arg(long)]
+        consent_expiry: u64,
         /// The monitor's attestation (file); without it the monitor is asked
         #[arg(long)]
         attestation: Option<PathBuf>,
@@ -911,10 +915,14 @@ fn main() -> ExitCode {
                     let cfg = load_config(&cli)?;
                     let sig = consent::parse_signature_hex(signature)?;
                     let args = consent::recover_signer(message, &sig)?;
-                    Ok(serde_json::json!({
+                    let mut v = serde_json::json!({
                         "lock_args": format!("0x{}", hex::encode(args)),
                         "address": address::sighash_address(&cfg.network, &args),
-                    }))
+                    });
+                    if let Some(terms) = consent::terms_of(message) {
+                        v["consent"] = terms?;
+                    }
+                    Ok(v)
                 })();
                 print_result(r, *json)
             }
@@ -932,6 +940,7 @@ fn main() -> ExitCode {
             RegisterAction::Create {
                 stake,
                 consent,
+                consent_expiry,
                 attestation,
                 json,
             } => {
@@ -949,7 +958,7 @@ fn main() -> ExitCode {
                                 .await?
                         }
                     };
-                    let r = c.register_create(&att, stake, consent).await?;
+                    let r = c.register_create(&att, stake, consent, *consent_expiry).await?;
                     // A new attestation is in the cell: an error of an earlier renewal no longer applies.
                     if let Ok(db) = db::Db::open(&net_dir.join("csr.db")) {
                         let _ = db.put_setting(crate::renew::RENEWAL_ERROR, "");

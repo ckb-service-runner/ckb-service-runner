@@ -3,13 +3,22 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn reply(method: &str) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let tip = format!(
+        r#"{{"number":"0x3e8","hash":"0xab","epoch":"0x1","timestamp":"{:#x}"}}"#,
+        now.as_millis()
+    );
     let result = match method {
         "get_blockchain_info" => r#"{"chain":"ckb_testnet","is_initial_block_download":false}"#,
         "sync_state" => r#"{"ibd":false,"best_known_block_number":"0x3e8"}"#,
-        "get_tip_header" => r#"{"number":"0x3e8","hash":"0xab","epoch":"0x1"}"#,
+        "get_tip_header" => &tip,
+        // the testnet genesis block
+        "get_block_hash" => {
+            r#""0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606""#
+        }
         "local_node_info" => r#"{"version":"0.210.0","node_id":"QmMock"}"#,
         "get_peers" => r#"[{"is_outbound":true}]"#,
         "get_indexer_tip" => r#"{"block_number":"0x3e8"}"#,

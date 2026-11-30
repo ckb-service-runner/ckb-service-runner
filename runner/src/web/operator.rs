@@ -160,7 +160,8 @@ pub async fn consent_message(State(s): St, Json(b): Json<Value>) -> Response {
     }
 }
 
-/// Body: `stake`, `consent` (the stake owner's signature) and optionally `attestation` (the monitor's
+/// Body: `stake`, `consent` (the stake owner's signature), `consent_expiry_ms` (`expiry_ms` of the answer with the
+/// consent message) and optionally `attestation` (the monitor's
 /// attestation object; without it the monitor is asked).
 pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
     if let Some(r) = locked(&s) {
@@ -174,6 +175,12 @@ pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
         return fail(
             StatusCode::BAD_REQUEST,
             "consent is required (the stake owner's signature of the consent message)".into(),
+        );
+    };
+    let Some(expiry) = b["consent_expiry_ms"].as_u64() else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "consent_expiry_ms is required (the expiry in the consent message)".into(),
         );
     };
     let att = match &b["attestation"] {
@@ -204,7 +211,7 @@ pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
     if let Some(r) = busy(&s) {
         return r;
     }
-    let r = c.register_create(&att, &stake, consent).await;
+    let r = c.register_create(&att, &stake, consent, expiry).await;
     if let Ok(v) = &r {
         // A new attestation is in the cell: an error of an earlier renewal no longer applies.
         let _ = s.db.put_setting(crate::renew::RENEWAL_ERROR, "");

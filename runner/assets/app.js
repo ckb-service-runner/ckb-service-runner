@@ -1210,7 +1210,7 @@
     [el('h3', '', 'Runner address'), arow, info, el('h3', '', 'Send'), srow].forEach(function (n) { c.appendChild(n); });
 
     var cr = card('Stake and registration');
-    cr.appendChild(el('p', '', 'The stake is a Nervos DAO deposit of at least 10,000 CKB in your own wallet; it stays there. Its owner consents by signing a one-line text.'));
+    cr.appendChild(el('p', '', 'The stake is a Nervos DAO deposit of at least 10,000 CKB in your own wallet; it stays there. Its owner consents by signing a one-line text, which names this deposit, this runner as owner of the registration, the registry and an expiry.'));
     // Auto renew (registry.auto_renew, on by default): its own setting, independent of the service runtime.
     var autoBox = el('div', 'setting');
     var autoTxt = el('div');
@@ -1236,10 +1236,10 @@
     var getText = el('button', 'btn', 'Show text to sign'); getText.type = 'button';
     var textBox = el('div'); textBox.hidden = true;
     var text = el('textarea'); text.readOnly = true; text.rows = 4; text.cols = 70; text.setAttribute('aria-label', 'Text to sign');
-    var owner = el('p');
+    var owner = el('p'), until = el('p'), consentFor = null; // stake and expiry of the text shown
     var trow = el('div', 'row'); trow.appendChild(text); trow.appendChild(copyBtn(function () { return text.value; }, text));
-    [el('label', '', 'Text to sign'), trow, owner,
-      el('p', '', 'Sign this text in your wallet with the address of the DAO deposit (Neuron: Tools → Sign/Verify Message) and paste the signature below.')]
+    [el('label', '', 'Text to sign'), trow, owner, until,
+      el('p', '', 'Sign this text in your wallet with the address of the DAO deposit (Neuron: Tools → Sign/Verify Message), paste the signature below and register before the consent expires.')]
       .forEach(function (n) { textBox.appendChild(n); });
     var sig = el('input'); sig.placeholder = 'Signature 0x…'; sig.size = 50; sig.setAttribute('aria-label', 'Signature');
     var reg = el('button', 'btn', 'Register'); reg.type = 'button';
@@ -1254,13 +1254,16 @@
       api('/api/registry/consent-message', { method: 'POST', body: { stake: stake.value.trim() } }).then(function (j) {
         text.value = j.message;
         owner.textContent = 'Stake owner: ' + j.stake_owner_address;
+        until.textContent = 'The consent expires on ' + new Date(j.expiry_ms).toLocaleString() + '.';
+        consentFor = { stake: stake.value.trim(), expiry: j.expiry_ms };
         textBox.hidden = false;
         say('');
       }).catch(function (x) { say(x.message, true); });
     });
     reg.addEventListener('click', function () {
       if (!stake.value.trim() || !sig.value.trim()) return say('Enter the stake and the signature.', true);
-      api('/api/registry/create', { method: 'POST', body: { stake: stake.value.trim(), consent: sig.value.trim() } })
+      if (!consentFor || consentFor.stake !== stake.value.trim()) return say('Show the text to sign for this stake first: its expiry is needed.', true);
+      api('/api/registry/create', { method: 'POST', body: { stake: stake.value.trim(), consent: sig.value.trim(), consent_expiry_ms: consentFor.expiry } })
         .then(function (j) { say((j.updated ? 'Registration updated: ' : 'Registered: ') + j.tx_hash); load(); })
         .catch(function (x) { say(x.message, true); });
     });

@@ -172,8 +172,8 @@ contract version or fixed limit does.
 ## Registration
 
 A registration cell (`csr-registry` type, `csr-dual-lock`) is owned by the runner and references a **stake**: a
-Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. The stake owner consents once by
-signing a text. The runner signs and sends all of its own transactions: registration, update, removal, settlement,
+Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. The stake owner consents by
+signing a text (`CSR-STAKE-CONSENT-v2`: deposit, node, owner, registry and expiry). The runner signs and sends all of its own transactions: registration, update, removal, settlement,
 sweep and `wallet send`. It never signs for the operator.
 
 ## Operator safety rules

@@ -368,6 +368,20 @@ fn deploy(
         if chain.cell_by_type(&script)?.is_none() {
             return Err("--keep-config: the kept config cell is not live".into());
         }
+        // A registration must never serve two job-lock versions (`docs/release.md`): the config cell (the registry's
+        // args) and an unchanged registry give the same registry type hash as before.
+        let changed = |name: &str| {
+            let bin = &bins.iter().find(|(n, _)| *n == name).expect("listed").1;
+            let old = k["scripts"][name]["code_hash"].as_str().unwrap_or("");
+            !old.eq_ignore_ascii_case(&h(data_hash(bin)))
+        };
+        if changed("job_lock") && !changed("registry") {
+            return Err(
+                "--keep-config: the job lock changed but the registry type hash would stay the same; \
+                 deploy without --keep-config (a new config cell gives a new registry type hash)"
+                    .into(),
+            );
+        }
     }
     let mut scripts = serde_json::Map::new();
     let mut hashes = std::collections::HashMap::new();
@@ -410,10 +424,11 @@ fn deploy(
         None => {
             // Monitor config cell: type csr-config-type (args = Type ID), data = pubkey || clock_ms ||
             // reserved, lock = monitor key.
-            let clock = chain.tip_timestamp()?;
+            // The clock needs a header dep (`spec/registry.md` §1).
+            let (clock, header) = chain.tip_header()?;
             let data = config_data(&ctx.monitor.pubkey, clock);
             let code = hex_arg(&hashes["config_type"], 32, "hash")?;
-            let tx = chain.build_funded(
+            let tx = chain.build_funded_with(
                 &ctx.funder,
                 vec![Out {
                     capacity: CONFIG_CELL_CKB * CKB,
@@ -423,6 +438,7 @@ fn deploy(
                     type_id: true,
                 }],
                 vec![dep_script(&json!({"scripts": scripts.clone()}), "config_type")?.1],
+                vec![header],
             )?;
             let type_script = tx
                 .output(0)
@@ -534,9 +550,10 @@ fn clock_update(ctx: &Ctx, path: &Path) -> Result<Value, String> {
         return Err("config cell data is malformed".into());
     }
     let type_script = config_type_script(&dep)?;
-    // csr-config-type lets clock_ms only grow or stay (D24 A).
+    // csr-config-type lets clock_ms only grow or stay (D24 A), and only up to a header dep's timestamp + 10 minutes.
     let old_clock = u64::from_le_bytes(data[33..41].try_into().unwrap());
-    let clock = chain.tip_timestamp()?.max(old_clock);
+    let (tip_time, header) = chain.tip_header()?;
+    let clock = tip_time.max(old_clock);
     let mut new_data = data.clone();
     new_data[33..41].copy_from_slice(&clock.to_le_bytes());
     let secp = chain.secp_dep()?;
@@ -555,6 +572,7 @@ fn clock_update(ctx: &Ctx, path: &Path) -> Result<Value, String> {
         ckb_types::core::TransactionBuilder::default()
             .cell_deps(type_dep.clone())
             .cell_dep(secp.clone())
+            .header_dep(header.clone())
             .input(packed::CellInput::new(cell.out_point.clone(), 0))
             .output(out)
             .output_data(Bytes::from(new_data.clone()).pack())

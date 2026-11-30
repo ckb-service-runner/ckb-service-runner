@@ -20,7 +20,8 @@ import * as csr from 'https://raw.githubusercontent.com/ckb-service-runner/ckb-s
 | `jobCellDeps(deployment)` | cell deps of `csr-job-type` and `csr-job-lock` (`depType: 'code'`) |
 | `watchPayload(outPoint, innerHex)` | `CSRW` header + inner payload |
 | `crowdcellFinalizePayload({ typeScript, campaignCodeOutPoint, lockCodeOutPoint })` | 0x-hex payload of the `crowdcell-finalize` service (script ≤ 4096 bytes) |
-| `reclaimJob({ deployment, jobOutPoint, expiryBlock })` | `{ cellDeps, jobInput }` to refund a job cell after `expiry_block` (`since = expiryBlock`) |
+| `reclaimJob({ deployment, jobOutPoint, expiryBlock })` | `{ cellDeps, jobInput }` to refund a job cell after `expiry_block` (`since = expiryBlock`); see "Refund" below |
+| `JOB_PAYLOAD_MAX` | `65536`: largest payload in bytes; `encodeJob` refuses a larger one |
 | `loadDeployment(json)` | checks the content of `deployments/<network>.json` |
 | `serviceId(codeHash, argsHex, dataHashes)` | service ID (D49, `spec/service-manifest.md`) |
 
@@ -60,6 +61,27 @@ await tx.completeFeeBy(signer);
 ```
 
 To make the job watch a cell, set `payload` to `csr.watchPayload({ txHash, index }, innerHex)`.
+
+## Refund
+
+After `expiry_block` anyone can refund a job cell, without a signature of the refund lock. `reclaimJob` returns the
+cell deps and the job input. The transaction must also meet these rules (`spec/job-cell-standard.md`, "Refund path"):
+
+- The output **at the job input's index** is a plain cell (no type script, empty data) of the refund lock with at
+  least the job capacity − `maxFeeShannons`.
+- If other inputs have the refund lock too (for example to pay the fee), their capacity must come back in plain
+  outputs of that lock as well. In total, at most `maxFeeShannons` may be missing.
+
+```js
+const { cellDeps, jobInput } = csr.reclaimJob({ deployment, jobOutPoint, expiryBlock });
+// inputs:  [jobInput]
+// outputs: [{ lock: userLock, capacity: jobCapacity - fee }]   // fee <= maxFeeShannons, data '0x'
+```
+
+These rules, and the payload limit in `csr-job-type`, apply to the contracts deployed from this version on. Cells of
+an older deployment keep its rules: there, a refund also needs an input of the refund lock. A refund with that
+input that follows both sets of rules works for both. Always use the deployment file (`loadDeployment`) that
+matches the job cell.
 
 TypeScript declarations: `csr-job.d.ts`. CrowdCell example: `examples/crowdcell-create-with-finalize.mjs`.
 

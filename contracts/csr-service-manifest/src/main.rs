@@ -4,11 +4,18 @@
 //! - Type ID semantics (`ckb_std::type_id`), like `csr-config-type`.
 //! - Every output of the group holds a valid `ServiceManifestV1` (molecule table, all caps, UTF-8, https URLs).
 //! - Creation: the code cell (and every data cell) is a cell dep with the stated out point and data hash, and the
-//!   code cell's lock is the manifest's lock (publisher binding).
+//!   code cell's lock is the manifest's lock, and an input with this lock signs (manifest publisher).
 //! - Update: binary, args and data cells are fixed; the lock is fixed; the text fields and `deprecated` change.
 //! - Destruction is allowed (the lock authorises it). At most one input and one output of the group.
 #![no_std]
 #![no_main]
+
+#[path = "../../csr-registry/src/mol.rs"]
+#[allow(dead_code)]
+mod mol;
+#[path = "../../csr-registry/src/signing.rs"]
+#[allow(dead_code)]
+mod signing;
 
 use alloc::vec::Vec;
 use ckb_std::ckb_constants::{CellField, Source};
@@ -34,6 +41,8 @@ const ERR_DATA_DEP: i8 = 17;
 const ERR_UPDATE_FIXED: i8 = 18;
 const ERR_UPDATE_LOCK: i8 = 19;
 const ERR_MIN_CSR: i8 = 20;
+/// Creation: no input with the manifest's lock, or that lock is no signing lock.
+const ERR_NOT_SIGNED: i8 = 21;
 
 const MAX_DATA_CELLS: usize = 4;
 const CELL_DEP_SIZE: usize = 37;
@@ -293,6 +302,9 @@ fn check_creation(m: &Manifest, out_lock_hash: &[u8; 32]) -> Result<(), i8> {
     let code = find_dep(&deps, m.code_cell, m.code_hash)?.ok_or(ERR_CODE_DEP)?;
     if cell_hash(code, Source::CellDep, CellField::LockHash)? != *out_lock_hash {
         return Err(ERR_PUBLISHER);
+    }
+    if !signing::signed_by(out_lock_hash).map_err(sys)? {
+        return Err(ERR_NOT_SIGNED);
     }
     for (op, h) in m.data_cells.chunks(36).zip(m.data_hashes.chunks(32)) {
         find_dep(&deps, op, h)?.ok_or(ERR_DATA_DEP)?;

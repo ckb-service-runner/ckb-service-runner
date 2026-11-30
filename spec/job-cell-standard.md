@@ -66,12 +66,16 @@ Example header for cell `0xaa…aa:1` (tx hash of 32 × `aa`, index 1):
 `remaining_runs`, every other trigger requires `remaining_runs == 1`; capacity ≥ occupied capacity +
 `remaining_runs × (tip_shannons + max_fee_shannons)`. Occupied capacity = 8 (capacity field) + lock
 (32 + 1 + args) + type (32 + 1 + args) + data length, in CKBytes (10^8 shannons each); the sum is computed
-without overflow (u128).
+without overflow (u128). The payload has at most `JOB_PAYLOAD_MAX` = 65536 bytes (64 KiB, else error 11).
 
-**Update** (group input and output; only reachable for `Every`, since the lock forces it): the input trigger
-is `Every` (else 9); every field identical except `remaining_runs` = input − 1 ≥ 1 (else 10). Because
+**Update** (group input and output): the input trigger is `Every` (else 9); every field identical except
+`remaining_runs` = input − 1 ≥ 1 (else 10); the output has the **same lock** as the input (else 12) and a
+capacity of at least occupied capacity + its `remaining_runs × (tip_shannons + max_fee_shannons)` (else 8). A run
+of a fully funded job always passes: the data keeps its size, and a run takes at most one tip and one fee.
+Because
 `remaining_runs` is the last, fixed-size field of the table, "identical except `remaining_runs`" is checked as
-"same length and all bytes but the last 4 equal".
+"same length and all bytes but the last 4 equal". Both scripts compare the data in chunks, so a run with
+recreation works for every payload up to the limit (tested up to twice the limit).
 
 **Consume** (group input without output): allowed by the type script; the lock decides.
 
@@ -90,13 +94,23 @@ supported**; use one transaction per job (the job lock also allows only one job 
 * *One job input*: no other input may be locked by the same job-lock code hash (any args, any data hash type),
   so two jobs can never share one tip (error 7). A deployment that references the lock both by data hash and
   by type ID is not covered; CSR references it by data hash only.
-* *Refund path*: the job input's `since` is an absolute block number ≥ `expiry_block`, and an input with lock
-  hash `refund_lock_hash` is present → anything allowed.
-* *Run path* (taken when the refund conditions do not hold **and** a registry cell dep is present):
+* *Plain cell*: no type script and empty data. Only plain cells count as a refund or a tip. The **net inflow** of a lock is
+  Σ capacity(outputs) − Σ capacity(inputs) of the cells with that lock hash. It must reach the required amount
+  **twice**: for all cells, and for plain cells only. Cells with a type script or data may be spent and
+  recreated in the same transaction.
+* *Refund path*: the job input's `since` is an absolute block number ≥ `expiry_block`, and the outputs pay the
+  refund. **No signature and no input of the refund lock is needed**; anyone may send this transaction. Let *i* be
+  the index of the job input and *m* = job capacity − `max_fee_shannons` (at least 0):
+  * the net inflow to `refund_lock_hash` is at least *m* (all cells: else 13, plain cells only: else 20);
+  * **output *i*** has lock hash `refund_lock_hash` (else 19), is a plain cell (else 20) and holds at least *m*
+    (else 19).
+
+  If these checks fail, the run path can still apply. Without a registry cell dep the code above is reported.
+* *Run path* (taken when the refund path does not apply **and** a registry cell dep is present):
   1. The trigger holds (table above).
   2. Exactly one cell dep with type hash `registry_type_hash` exists; its data must be a valid **`RegistryV3`**
      (10 fields, `version = 3`; a v1/v2 table is error 10); its `payout_lock_hash` = F, and
-     Σ capacity(outputs with lock hash F) − Σ capacity(inputs with lock hash F) ≥ `tip_shannons`.
+     the net inflow to lock hash F is ≥ `tip_shannons` (all cells: else 11, plain cells only: else 21).
   3. *Registered runner* (F2): the registry cell dep's **lock** (a `csr-dual-lock`) must parse as a script with
      **64- or 32-byte** args (else 10); its runner lock hash R = the last 32 bytes (`args[32..64]`, or the
      whole 32-byte args of a runner-owned cell). An input with lock hash R must exist – the node's runner key
@@ -115,17 +129,18 @@ supported**; use one transaction per job (the job lock also allows only one job 
      * If `remaining_runs > 1` there is exactly one output with the same job lock and job type (byte-identical
        scripts) (else 12); it must be **output *i*** (else **19**); its data equals the input data except
        `remaining_runs − 1`, and its capacity ≥ input capacity − `tip_shannons` − `max_fee_shannons` (else 12).
-     * If `remaining_runs ≤ 1` the job cell is consumed: Σ capacity(outputs with `refund_lock_hash`) −
-       Σ capacity(inputs with `refund_lock_hash`) ≥ input capacity − `tip_shannons` − `max_fee_shannons` (else
-       13), and **output *i*** has lock hash `refund_lock_hash` and on its own at least that capacity (else
-       **19**).
+     * If `remaining_runs ≤ 1` the job cell is consumed: the same checks as on the refund path (13, 19, 20), with
+       *m* = input capacity − `tip_shannons` − `max_fee_shannons`.
+
+     A recreated job cell needs no plain-cell check: its lock and type must be exactly those of the job input,
+     and its data is fixed.
 
      Why (F-CON-003): the "one job input" rule only counts inputs of the **same** job-lock code. Jobs of two
      job-lock versions (two deployments, or the old and the new code during a migration) in one transaction
      each saw one job input and could both be satisfied by one shared refund or one shared recreated output.
      With the output at the job input's own index, two jobs need two outputs
      (`job_two_lock_versions_share_refund_rejected`).
-* *Neither*: no registry cell dep and the refund conditions do not hold → error 14. The set of accepted
+* *Neither*: no registry cell dep and the `since` condition of the refund path does not hold → error 14. The set of accepted
   transactions is exactly "refund path or run path"; the registry cell dep only selects which error is
   reported (a refund transaction never carries a registry dep, a run always does).
 
@@ -139,8 +154,18 @@ transaction spends and recreates with the tip added (inputs `[runner wallet cell
 that need a bond define it in their own contracts.
 
 Rule order (determines the reported code): job inputs (7), data (6), refund path, registry dep (14/10),
-trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), recreation/refund
-(12/19 for a recreation, 13/19 for a refund).
+trigger (8/9), tip (11/21), registered runner (10/15), attestation (10/16/17/18), recreation/refund
+(12/19 for a recreation, 13/20/19 for a refund). A failed refund path reports its code (13/20/19) only when there
+is no registry cell dep.
+
+### Job-lock versions (AD14)
+
+Every redeploy of `csr-job-lock` with new code must also create a **new registry type hash**. The registry type hash
+depends on the `csr-registry` code and on its args (the `config_id`). If neither the registry code nor
+`csr-config-type` changed, a new config cell gives a new hash. The job lock's args and every attestation contain
+the registry type hash, so one registration never serves jobs of two job-lock versions. Never reuse a registry type hash for another build of the job lock. `csr-dev deploy-contracts` refuses to
+(`--keep-config` with a changed job lock and an unchanged registry). Jobs of the old deployment end there: they are
+settled by runners that are still registered there, or refunded after `expiry_block`. See also `docs/release.md`.
 
 ### Limits (by design)
 
@@ -156,7 +181,8 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
   recreated job's capacity) up to `max_fee_shannons` of the job capacity is not bound to the miner fee: the
   transaction builder (the runner) may send it to any output, e.g. its own cell. This is bounded by what the
   consumer chose in `max_fee_shannons` (and prepaid on creation, `runs × (tip + max_fee)`); consumers should
-  set `max_fee_shannons` to a realistic fee, not a large allowance.
+  set `max_fee_shannons` to a realistic fee, not a large allowance. The same holds for the refund path, which
+  anyone can use after `expiry_block`.
 * **F7 – job lock without job type (documented, no code change).** The job lock does not require the job input
   to carry `csr-job-type`. A cell that has only the job lock skips the creation checks (funding, run counts)
   and the update rules of the type script; that is the creator's own risk (e.g. `remaining_runs = 0`, an
@@ -180,9 +206,11 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
 | 5 | args are not 32 bytes |
 | 6 | job data not valid molecule |
 | 7 | `remaining_runs` invalid for the trigger |
-| 8 | capacity below occupied + runs × (tip + max_fee) |
+| 8 | creation or update: capacity below occupied + runs × (tip + max_fee) |
 | 9 | update of a non-`Every` job, or more than one input/output in the group |
 | 10 | update changed a field other than `remaining_runs` / wrong decrement |
+| 11 | the payload is larger than `JOB_PAYLOAD_MAX` (65,536 bytes) |
+| 12 | update changed the lock |
 
 `csr-job-lock`:
 
@@ -198,12 +226,14 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
 | 11 | tip not paid to the registered payout cell |
 | 12 | recreated job cell missing / wrong (count, data, capacity) |
 | 13 | refund too small |
-| 14 | neither path: no registry cell dep and the refund conditions (`since` absolute block ≥ `expiry_block`, `refund_lock_hash` input) do not hold |
+| 14 | neither path: no registry cell dep and the `since` is not an absolute block ≥ `expiry_block` |
 | 15 | `ERR_NOT_REGISTERED_RUNNER`: no input with the registry dep's runner lock hash (last 32 bytes of its args) |
 | 16 | `ERR_CONFIG_DEP`: not exactly one config cell dep (`csr-config-type`, `data2`, args = the registry's `config_id`), or its data shorter than 41 bytes |
 | 17 | `ERR_ATTESTATION_EXPIRED`: registry `expiry_ms ≤ clock_ms` of the config cell |
 | 18 | `ERR_LIFETIME_CAP`: attestation lifetime over the cap, `expiry_ms − clock_ms` > 8 days |
 | 19 | `ERR_OUTPUT_INDEX`: the refund (last run) or the recreated job cell (`Every`) is not at the job input's index, or the refund output at that index is short |
+| 20 | `ERR_REFUND_NOT_PLAIN`: the refund is paid with a cell that has a type script or data |
+| 21 | `ERR_TIP_NOT_PLAIN`: the tip is paid with a cell that has a type script or data |
 
 Error 10 additionally covers a registry dep whose lock args are neither 32 nor 64 bytes or whose type args are
 not 32 bytes.
@@ -223,29 +253,35 @@ wallet cell (lock hash = the registry's runner lock hash) is signed with the ser
 *Every(10) run.* Inputs `[runner wallet cell, job cell (since = relative 10 blocks)]`, outputs
 `[runner wallet cell (+tip), job cell with `remaining_runs − 1` and capacity ≥ in − tip − max_fee]`.
 
-*Last Every run.* As above with `remaining_runs == 1`: no recreated job cell, a refund cell at output 0 instead.
+*Last Every run.* As above with `remaining_runs == 1`: instead of the recreated job cell, a plain refund cell at
+the job input's index (here output 1).
 
 *Rejected:* the refund at another output than the job input's index (19, `job_lock_refund_at_other_index_rejected`);
 one job of each of two job-lock builds with one shared refund (the second job's lock: 19,
 `job_two_lock_versions_share_refund_rejected`); a registry dep whose attestation runs more than 8 days beyond the
 clock (18, `job_lock_attestation_lifetime_over_cap_rejected`).
 
-*Refund after expiry.* Inputs `[job cell (since = absolute block ≥ expiry_block), refund-lock cell]`, outputs
-anything; no registry or config cell dep needed.
+*Refund after expiry.* Inputs `[job cell (since = absolute block ≥ expiry_block)]`, outputs `[plain refund cell of
+the refund lock with at least the job capacity − max_fee]`; no signature and no registry or config cell dep
+needed (`job_lock_refund_path_full_refund_ok`). Further inputs may follow. If one of them has the refund lock, its
+capacity must come back as well: the net inflow counts. A change output of the refund lock does this; the fee
+can come from the job capacity, up to `max_fee_shannons`. *Rejected:* a smaller refund (13); a refund with a type script or data (20); a refund at another index (19)
+(`job_lock_refund_path_short_refund_rejected`).
 
 Every run transaction carries both the registry cell and the monitor config cell as cell deps.
 
 ## 6. Cycles
 
-Measured with ckb-testtool (release build, `opt-level = "s"`; job-type binary 9,320 bytes, job-lock 93,680 bytes
+Measured with ckb-testtool (release build, `opt-level = "s"`; job-type binary 9,920 bytes, job-lock 94,240 bytes
 since v3 includes `k256`), contracts v3:
 
 | transaction | cycles |
 |-------------|-------:|
-| OnDemand run, `csr-job-lock` alone (no job type; runner wallet cell and wallet are an always-success cell) | 7,935,959 |
-| OnDemand run, whole tx (job lock + job type + always-success payout + system lock) | 9,629,047 |
-| Every run with recreation, whole tx | 9,685,387 |
-| settlement into the runner wallet, whole tx | 9,622,456 |
+| OnDemand run, `csr-job-lock` alone (no job type; runner wallet cell and wallet are an always-success cell) | 7,944,976 |
+| OnDemand run, whole tx (job lock + job type + always-success payout + system lock) | 9,583,731 |
+| Every run with recreation, whole tx | 9,652,561 |
+| Every run with recreation, payload of 65,536 bytes, whole tx | 13,534,911 |
+| settlement into the runner wallet, whole tx | 9,601,769 |
 
 Before v3 (no signature check in the job lock): 51,406 / 1,779,894 / 1,780,935. The attestation signature
 recovery (D21 A) costs ~7.9M cycles per run, well below the 70M limit.

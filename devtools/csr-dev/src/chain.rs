@@ -93,8 +93,12 @@ impl Chain {
         }
     }
 
-    pub fn tip_timestamp(&self) -> Result<u64, String> {
-        hex_u64(&self.rpc.call("get_tip_header", json!([]))?["timestamp"])
+    /// Timestamp (ms) and hash of the tip header, e.g. for a header dep.
+    pub fn tip_header(&self) -> Result<(u64, packed::Byte32), String> {
+        let header = self.rpc.call("get_tip_header", json!([]))?;
+        let hash = crate::hex_arg(header["hash"].as_str().unwrap_or(""), 32, "header hash")?;
+        let hash = packed::Byte32::from_slice(&hash).map_err(|e| e.to_string())?;
+        Ok((hex_u64(&header["timestamp"])?, hash))
     }
 
     pub fn wait_indexer(&self) -> Result<(), String> {
@@ -238,8 +242,19 @@ impl Chain {
     pub fn build_funded(
         &self,
         key: &Key,
+        outs: Vec<Out>,
+        deps: Vec<CellDep>,
+    ) -> Result<TransactionView, String> {
+        self.build_funded_with(key, outs, deps, vec![])
+    }
+
+    /// `build_funded` with header deps (block hashes).
+    pub fn build_funded_with(
+        &self,
+        key: &Key,
         mut outs: Vec<Out>,
         mut deps: Vec<CellDep>,
+        header_deps: Vec<packed::Byte32>,
     ) -> Result<TransactionView, String> {
         deps.insert(0, self.secp_dep()?);
         let need: u64 = outs.iter().map(|o| o.capacity).sum();
@@ -277,6 +292,7 @@ impl Chain {
         let build = |outs: &[Out]| -> TransactionView {
             let mut b = TransactionBuilder::default()
                 .cell_deps(deps.clone())
+                .header_deps(header_deps.clone())
                 .inputs(inputs.clone());
             for (i, o) in outs.iter().enumerate() {
                 let type_ = if o.type_id {

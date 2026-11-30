@@ -7,6 +7,7 @@
 mod attest;
 mod consent;
 mod mol;
+mod signing;
 
 use alloc::vec::Vec;
 use ckb_std::ckb_constants::{CellField, Source};
@@ -14,6 +15,7 @@ use ckb_std::error::SysError;
 use ckb_std::syscalls;
 use attest::{AttestError, RegistryV3, HASH_TYPE_DATA1, HASH_TYPE_DATA2};
 use k256::ecdsa::Signature;
+use signing::{HASH_TYPE_TYPE, SIGHASH_ALL};
 
 ckb_std::entry!(program_entry);
 ckb_std::default_alloc!();
@@ -44,6 +46,10 @@ const ERR_CONSENT_SIGNATURE: i8 = 22;
 const ERR_CONSENT_MISMATCH: i8 = 23;
 /// `expiry_ms − clock_ms` is over 8 days (decision D24 A).
 const ERR_LIFETIME_CAP: i8 = 24;
+/// Stake rule 4: the consent's `expiry_ms` is not above the config clock.
+const ERR_CONSENT_EXPIRED: i8 = 25;
+/// Update signed neither by the owner (a signing lock) nor by the runner.
+const ERR_NOT_AUTHORISED: i8 = 26;
 
 /// Minimum capacity of the stake deposit: 10,000 CKB.
 const MIN_STAKE: u64 = 1_000_000_000_000;
@@ -53,13 +59,10 @@ const DAO_TYPE_CODE_HASH: [u8; 32] = hex32("82d76d1b75fe2fd9a27dfbaa65a039221a38
 const CELL_DEP_SIZE: usize = 37;
 const DEP_TYPE_CODE: u8 = 0;
 
-/// `secp256k1_blake160_sighash_all` as deployed in the genesis block of every CKB chain (hash type `type`).
-const SECP_TYPE_HASH: [u8; 32] = hex32("9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8");
-/// Data hash of the same binary (ckb-system-scripts 0.5.4), referenced with hash type data/data1/data2.
+/// Data hash of the `secp256k1_blake160_sighash_all` binary (ckb-system-scripts 0.5.4), referenced with hash type data/data1/data2.
 const SECP_DATA_HASH: [u8; 32] = hex32("709f3fda12f561cfacf92273c57a98fede188a3f1a59b1f888d113f9cce08649");
 
 const HASH_TYPE_DATA: u8 = 0;
-const HASH_TYPE_TYPE: u8 = 1;
 
 const fn hex32(s: &str) -> [u8; 32] {
     const fn nib(c: u8) -> u8 {
@@ -193,7 +196,7 @@ fn secp_lock_hash(code_hash: &[u8; 32], hash_type: u8, blake160: &[u8]) -> [u8; 
 /// Whether `lock_hash` is one of the four accepted `secp256k1_blake160_sighash_all` locks with `args = blake160`.
 fn is_sighash_lock_of(lock_hash: &[u8], blake160: &[u8]) -> bool {
     let candidates = [
-        (&SECP_TYPE_HASH, HASH_TYPE_TYPE),
+        (&SIGHASH_ALL, HASH_TYPE_TYPE),
         (&SECP_DATA_HASH, HASH_TYPE_DATA),
         (&SECP_DATA_HASH, HASH_TYPE_DATA1),
         (&SECP_DATA_HASH, HASH_TYPE_DATA2),
@@ -201,23 +204,29 @@ fn is_sighash_lock_of(lock_hash: &[u8], blake160: &[u8]) -> bool {
     candidates.iter().any(|(c, t)| secp_lock_hash(c, *t, blake160)[..] == *lock_hash)
 }
 
-/// Rule 5: the lock is `csr-dual-lock` (args 32 or 64 bytes) and its runner hash is the system lock of
-/// `service_pubkey`.
+/// Rule 5: the lock is `csr-dual-lock` (args 32 or 64 bytes) and its runner hash is the system lock (`type` form,
+/// a signing lock, so a runner-owned cell can always take the owner path) of `service_pubkey`.
 fn check_lock(lock: &[u8], service_pubkey: &[u8]) -> Result<(), i8> {
     let (code_hash, hash_type, _) = mol::script(lock).ok_or(ERR_LOCK)?;
     if *code_hash != DUAL_LOCK_CODE_HASH || !(hash_type == HASH_TYPE_DATA1 || hash_type == HASH_TYPE_DATA2) {
         return Err(ERR_LOCK);
     }
     let b160 = &blake2b_256(&[service_pubkey])[..20];
-    if is_sighash_lock_of(runner_hash(lock)?, b160) {
+    if secp_lock_hash(&SIGHASH_ALL, HASH_TYPE_TYPE, b160)[..] == *runner_hash(lock)? {
         Ok(())
     } else {
         Err(ERR_LOCK)
     }
 }
 
+/// What the stake rules need besides the registry output: its type hash and the config clock.
+struct Deployment {
+    registry_type_hash: [u8; 32],
+    clock_ms: u64,
+}
+
 /// Rules 1–5 for a registry output.
-fn check_output(config_id: &[u8; 32], r: &RegistryV3, lock: &[u8]) -> Result<(), i8> {
+fn check_output(config_id: &[u8; 32], r: &RegistryV3, lock: &[u8]) -> Result<Deployment, i8> {
     // 1. exactly one config cell dep: type `csr-config-type` (data2) with args `config_id`
     let config_type_hash = attest::config_type_hash(&CONFIG_TYPE_CODE_HASH, config_id);
     let mut config = None;
@@ -242,12 +251,13 @@ fn check_output(config_id: &[u8; 32], r: &RegistryV3, lock: &[u8]) -> Result<(),
         AttestError::LifetimeOverCap => ERR_LIFETIME_CAP,
     })?;
     // 5. lock
-    check_lock(lock, r.service_pubkey)
+    check_lock(lock, r.service_pubkey)?;
+    Ok(Deployment { registry_type_hash: own_hash, clock_ms })
 }
 
-/// Owner hash from a registry cell's dual-lock args, and whether an input with it is present.
-fn owner_present(lock: &[u8]) -> Result<bool, i8> {
-    input_with_lock_hash(owner_hash(lock)?)
+/// Whether the owner of a registry cell (dual-lock args) signs: an input with its lock hash and a signing lock.
+fn owner_signed(lock: &[u8]) -> Result<bool, i8> {
+    signing::signed_by(owner_hash(lock)?).map_err(sys)
 }
 
 /// `(owner, runner)` hashes of a registry cell's dual lock (args 32 bytes: owner = runner; or 64 bytes).
@@ -313,7 +323,7 @@ fn raw_cell_deps() -> Result<Vec<u8>, i8> {
 /// Stake rules 1–4 (`spec/registry.md` §4.1): the registry's `stake` is a code cell dep at a position where its
 /// raw index equals its `Source::CellDep` index, it is a Nervos DAO deposit of at least `MIN_STAKE`, and its
 /// owner (the deposit's lock hash, not necessarily the registry owner) consents.
-fn check_stake(r: &RegistryV3) -> Result<(), i8> {
+fn check_stake(r: &RegistryV3, owner: &[u8], d: &Deployment) -> Result<(), i8> {
     let stake = r.stake;
     // 1. position j: the stake entry is code and so is every entry before it
     let deps = raw_cell_deps()?;
@@ -348,7 +358,7 @@ fn check_stake(r: &RegistryV3) -> Result<(), i8> {
     // 4. the stake owner consents
     let mut stake_owner = [0u8; 32];
     syscalls::load_cell_by_field(&mut stake_owner, 0, j, Source::CellDep, CellField::LockHash).map_err(sys)?;
-    check_consent(r, &stake_owner)
+    check_consent(r, &stake_owner, owner, d)
 }
 
 /// `Some(content)` of a molecule `BytesOpt` (empty = `None`).
@@ -360,26 +370,38 @@ fn bytes_opt(b: &[u8]) -> Option<Option<&[u8]>> {
     }
 }
 
-/// Stake rule 4: an input with the stake owner's lock hash, or a signature of the stake owner over the consent
-/// text in `WitnessArgs.output_type` of the registry output's witness.
-fn check_consent(r: &RegistryV3, stake_owner: &[u8; 32]) -> Result<(), i8> {
-    if input_with_lock_hash(stake_owner)? {
+/// Stake rule 4: an input with the stake owner's lock hash and a signing lock, or the stake owner's signature over
+/// the consent text and its `expiry_ms` in `WitnessArgs.output_type` of the registry output's witness.
+fn check_consent(r: &RegistryV3, stake_owner: &[u8; 32], owner: &[u8], d: &Deployment) -> Result<(), i8> {
+    if signing::signed_by(stake_owner).map_err(sys)? {
         return Ok(());
     }
     let witness = load_all(|b, o| syscalls::load_witness(b, o, 0, Source::GroupOutput)).map_err(|_| ERR_STAKE_NO_CONSENT)?;
     let [_, _, output_type] = mol::table::<3>(&witness).ok_or(ERR_STAKE_NO_CONSENT)?;
-    let sig = bytes_opt(output_type).ok_or(ERR_STAKE_NO_CONSENT)?.ok_or(ERR_STAKE_NO_CONSENT)?;
+    let content = bytes_opt(output_type).ok_or(ERR_STAKE_NO_CONSENT)?.ok_or(ERR_STAKE_NO_CONSENT)?;
+    let (sig, expiry_ms) = consent::parse_witness(content).ok_or(ERR_CONSENT_SIGNATURE)?;
     let (rs, recid) = consent::parse_signature(sig).ok_or(ERR_CONSENT_SIGNATURE)?;
     Signature::from_slice(&rs).map_err(|_| ERR_CONSENT_SIGNATURE)?;
 
     let peer_id = mol::bytes(r.peer_id).ok_or(ERR_DATA)?;
-    let digest = consent::consent_digest(r.network, r.stake, r.service_pubkey, peer_id).ok_or(ERR_DATA)?;
+    let digest = consent::consent_digest(&consent::Consent {
+        network: r.network,
+        stake: r.stake,
+        service_pubkey: r.service_pubkey,
+        owner_lock_hash: owner.try_into().map_err(|_| ERR_LOCK)?,
+        registry_type_hash: &d.registry_type_hash,
+        expiry_ms,
+        peer_id,
+    })
+    .ok_or(ERR_DATA)?;
     let pubkey = attest::recover_parts(&digest, &rs, recid).ok_or(ERR_CONSENT_MISMATCH)?;
-    if is_sighash_lock_of(stake_owner, &blake2b_256(&[&pubkey])[..20]) {
-        Ok(())
-    } else {
-        Err(ERR_CONSENT_MISMATCH)
+    if !is_sighash_lock_of(stake_owner, &blake2b_256(&[&pubkey])[..20]) {
+        return Err(ERR_CONSENT_MISMATCH);
     }
+    if expiry_ms <= d.clock_ms {
+        return Err(ERR_CONSENT_EXPIRED);
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), i8> {
@@ -392,7 +414,7 @@ fn run() -> Result<(), i8> {
     if n_out == 0 {
         // destroy (n_in == 1; a group always has at least one cell)
         let lock = cell_lock(0, Source::GroupInput)?;
-        return if owner_present(&lock)? { Ok(()) } else { Err(ERR_DESTROY) };
+        return if owner_signed(&lock)? { Ok(()) } else { Err(ERR_DESTROY) };
     }
 
     let out_data = cell_data(0, Source::GroupOutput)?;
@@ -407,7 +429,7 @@ fn run() -> Result<(), i8> {
     if n_in == 1 {
         let in_lock = cell_lock(0, Source::GroupInput)?;
         let in_data = cell_data(0, Source::GroupInput)?;
-        if owner_present(&in_lock)? {
+        if owner_signed(&in_lock)? {
             let (new_key, new_identity, new_stake) = match attest::parse_v3(&in_data) {
                 Some(inp) => (
                     inp.service_pubkey != out.service_pubkey,
@@ -428,7 +450,10 @@ fn run() -> Result<(), i8> {
             need_stake = new_stake || new_owner || new_key || new_identity;
         } else {
             // runner path: only expiry_ms, attestation_sig, endpoint and prekeys may change (no stake check:
-            // `stake` stays fixed)
+            // `stake` stays fixed). The runner itself must be an input (its lock is a signing lock, rule 5).
+            if !input_with_lock_hash(runner_hash(&in_lock)?)? {
+                return Err(ERR_NOT_AUTHORISED);
+            }
             let inp = attest::parse_v3(&in_data).ok_or(ERR_DATA)?;
             if inp.peer_id != out.peer_id
                 || inp.service_pubkey != out.service_pubkey
@@ -446,12 +471,12 @@ fn run() -> Result<(), i8> {
             }
         }
     }
-    check_output(config_id, &out, &out_lock)?;
+    let deployment = check_output(config_id, &out, &out_lock)?;
     if need_runner_key {
         check_runner_key(&out_lock)?;
     }
     if need_stake {
-        check_stake(&out)?;
+        check_stake(&out, owner_hash(&out_lock)?, &deployment)?;
     }
     Ok(())
 }

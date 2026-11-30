@@ -3,6 +3,8 @@
 
 const M64 = (1n << 64n) - 1n;
 const SHANNONS_PER_CKB = 100000000n;
+/** Largest payload (bytes) that `csr-job-type` accepts. */
+export const JOB_PAYLOAD_MAX = 65536;
 const TRIGGERS = ['OnDemand', 'AtBlock', 'AtEpoch', 'AtTimestamp', 'Every'];
 const TRIGGER_FIELD = { AtBlock: 'block', AtEpoch: 'epoch', AtTimestamp: 'timestampMs', Every: 'blocks' };
 
@@ -104,6 +106,7 @@ function decodeTrigger(d) {
 /** Molecule `Job` as a 0x hex string. */
 export function encodeJob(job) {
   const payload = hexToBytes(job.payload ?? '0x', 'payload');
+  if (payload.length > JOB_PAYLOAD_MAX) throw new Error(`payload: ${payload.length} bytes, at most ${JOB_PAYLOAD_MAX}`);
   return bytesToHex(table([
     encodeTrigger(job.trigger),
     u64(job.tipShannons, 'tipShannons'),
@@ -211,7 +214,11 @@ export function crowdcellFinalizePayload({ typeScript, campaignCodeOutPoint, loc
   ]));
 }
 
-/** Pieces of a refund transaction after `expiry_block`: the cell deps (no registry) and the job input with `since` = expiryBlock. */
+/**
+ * Pieces of a refund transaction after `expiry_block`: the cell deps (no registry) and the job input with `since` = expiryBlock.
+ * The output at the job input's index must be a plain cell (no type, empty data) of the refund lock with at least the
+ * job's capacity minus `maxFeeShannons`; inputs of the refund lock must come back on top of that.
+ */
 export function reclaimJob({ deployment, jobOutPoint, expiryBlock }) {
   const cellDeps = jobCellDeps(deployment);
   if (!jobOutPoint) throw new Error('jobOutPoint: missing');

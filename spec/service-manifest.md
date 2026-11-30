@@ -48,10 +48,11 @@ Every output of the group (at most one) must hold valid data; then, by case:
 1. **Args** are exactly 32 bytes (error 5).
 2. **Type ID** (`ckb_std::type_id::check_type_id(0, 32)`, the same rule as `csr-config-type`): at most one input and
    one output carry this type script, and a new cell's `args` are `blake2b-256(first input ‖ output index u64 LE)`
-   (error 6).
+   (error 6). This check runs first, so a second cell of the group is also error 6.
 3. **Creation** (no input in the group): a **cell dep** whose out point equals `code_cell` and whose
    `blake2b(data) == code_hash` exists (error 15); that cell's **lock hash equals the manifest output's lock hash**
-   (publisher binding, error 16); every `data_cells[i]` is a cell dep with `blake2b(data) == data_hashes[i]`
+   (publisher binding, error 16); an **input** has the manifest output's lock hash, and its lock is a known signing
+   lock (`registry.md` §4.3), so the manifest publisher signs the creation (error 21); every `data_cells[i]` is a cell dep with `blake2b(data) == data_hashes[i]`
    (error 17). These deps must be plain code deps (dep type `code`) and no dep group may precede them in the
    transaction's cell dep list.
 4. **Update** (one input, one output, same Type ID): `code_hash`, `code_cell`, `data_hashes`, `data_cells` and `args`
@@ -59,8 +60,9 @@ Every output of the group (at most one) must hold valid data; then, by case:
    `version`, `description`, `url`, `source`, `language`, `min_csr` and `deprecated` may change.
 5. **Destruction** (input, no output): allowed; the lock authorises it.
 
-The lock of a manifest cell is the **manifest publisher**. It does not prove who wrote the code, and a public binary can
-have manifests of several publishers with the same service ID. CSR shows the address as not verified.
+The lock of a manifest cell is the **manifest publisher**: it signed the creation and owned the named code cell. It
+does not prove who wrote the code (call it the manifest publisher, not the author), and a public binary can have
+manifests of several publishers with the same service ID. CSR shows the address as not verified.
 
 ### 3.1 Error codes
 
@@ -68,8 +70,8 @@ have manifests of several publishers with the same service ID. CSR shows the add
 |-----:|---------|
 | 1–4 | syscall failure (index out of bound, item missing, length not enough, other) |
 | 5 | script args are not 32 bytes |
-| 6 | Type ID rule violated |
-| 7 | more than one input or output of the group |
+| 6 | Type ID rule violated, or more than one input or output of the group |
+| 7 | reserved: more than one input or output of the group (never returned, because the Type ID check comes first and returns 6) |
 | 8 | data is not a well-formed `ServiceManifestV1` |
 | 9 | `version_tag` is not 1 |
 | 10 | a length cap is violated (name 1..48, version 1..16, description ≤ 512, args ≤ 64, language ≤ 16, url/source ≤ 128, min_csr ≤ 16) |
@@ -83,6 +85,7 @@ have manifests of several publishers with the same service ID. CSR shows the add
 | 18 | update: `code_hash`, `code_cell`, `data_hashes`, `data_cells` or `args` changed |
 | 19 | update: the lock changed |
 | 20 | `min_csr` is not empty and not `X.Y.Z` (digits) |
+| 21 | creation: no input has the manifest's lock hash, or that lock is not a signing lock (`registry.md` §4.3) |
 
 ## 4. Service ID (D49)
 
@@ -105,7 +108,8 @@ A manifest cell occupies about `8 (capacity) + 53 (lock) + 65 (type) + data` byt
 1. Deploy the code cell (and the data cells) with your lock. The manifest must be created with the same lock.
 2. Build the `ServiceManifestV1` data and the Type ID (`blake2b-256(first input ‖ output index)`).
 3. Create a transaction with the code cell (and every data cell) as **cell deps**, one output with the manifest's
-   type script and your lock. Sign with your key.
+   type script and your lock. At least one input must be a cell of your lock: a sighash or multisig lock
+   (`registry.md` §4.3). Sign with your key. `csr service publish` does this.
 4. Post job cells whose `csr-job-type` args are the service ID.
 5. To release a new version of the text, update the manifest (same input and output lock). A new binary is a new
    manifest with a new Type ID.

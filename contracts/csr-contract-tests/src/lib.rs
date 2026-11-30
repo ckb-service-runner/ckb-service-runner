@@ -9,7 +9,7 @@ use ckb_testtool::bytes::Bytes;
 use ckb_testtool::ckb_crypto::secp::{Generator, Privkey};
 use ckb_testtool::ckb_error::Error as CkbError;
 use ckb_testtool::ckb_hash::{blake2b_256, new_blake2b};
-use ckb_testtool::ckb_types::core::{Capacity, DepType, ScriptHashType, TransactionBuilder, TransactionView};
+use ckb_testtool::ckb_types::core::{Capacity, DepType, HeaderBuilder, ScriptHashType, TransactionBuilder, TransactionView};
 use ckb_testtool::ckb_types::packed::{self, Byte32, CellInput, CellOutput, OutPoint, Script};
 use ckb_testtool::ckb_types::prelude::*;
 use ckb_testtool::context::Context;
@@ -117,7 +117,8 @@ impl Env {
         let registry = ctx.deploy_cell(load_contract("csr-registry"));
         let job_type = ctx.deploy_cell(load_contract("csr-job-type"));
         let job_lock = ctx.deploy_cell(load_contract("csr-job-lock"));
-        let secp = ctx.deploy_cell(load_secp256k1_lock());
+        // under the Type ID of the genesis deployment, so that its type hash is the one of every CKB chain
+        let secp = ctx.create_cell(output(u64::MAX, Script::default(), Some(secp_type_id())), load_secp256k1_lock());
         let secp_data = ctx.deploy_cell(
             std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/secp256k1_data")).expect("secp data").into(),
         );
@@ -135,14 +136,34 @@ impl Env {
         self.script(&op, Bytes::copy_from_slice(args))
     }
 
-    /// Fresh key with a system lock `secp256k1_blake160_sighash_all` (args = blake160(pubkey)).
+    /// Fresh key with a system lock `secp256k1_blake160_sighash_all` (hash type `type`, args = blake160(pubkey)).
     pub fn new_key(&mut self) -> Key {
         self.seed += 1;
         let (privkey, pubkey) = Generator::non_crypto_safe_prng(self.seed).gen_keypair();
         let compressed: [u8; 33] = pubkey.serialize().try_into().expect("compressed pubkey");
+        Key { privkey, pubkey: compressed, lock: sighash_lock(&compressed) }
+    }
+
+    /// `key` with its system lock referenced by data hash (`data1`): the same code, but no known signing lock.
+    pub fn data_hash_key(&mut self, key: &Key) -> Key {
         let secp = self.secp.clone();
-        let lock = self.script(&secp, Bytes::copy_from_slice(&blake160(&compressed)));
-        Key { privkey, pubkey: compressed, lock }
+        let lock = self.script(&secp, Bytes::copy_from_slice(&blake160(&key.pubkey)));
+        Key { privkey: key.privkey.clone(), pubkey: key.pubkey, lock }
+    }
+
+    /// The real anyone-can-pay lock (`devtools/vendor`), args = blake160 of `key`'s public key.
+    pub fn acp_lock(&mut self, key: &Key) -> Script {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../devtools/vendor/anyone_can_pay");
+        let op = self.ctx.deploy_cell(std::fs::read(p).expect("anyone_can_pay").into());
+        self.script(&op, Bytes::copy_from_slice(&blake160(&key.pubkey)))
+    }
+
+    /// Registers a block header with this timestamp (ms) in the context. Returns its hash, for a header dep.
+    pub fn header(&mut self, timestamp_ms: u64) -> Byte32 {
+        let header = HeaderBuilder::default().timestamp(packed::Uint64::from(timestamp_ms)).build();
+        let hash = header.hash();
+        self.ctx.insert_header(header);
+        hash
     }
 
     pub fn dual_lock_script(&mut self, owner: &[u8; 32], runner: &[u8; 32]) -> Script {
@@ -239,9 +260,7 @@ impl Env {
     pub fn key_from_secret(&mut self, secret: &[u8; 32]) -> Key {
         let privkey = Privkey::from_slice(secret);
         let compressed: [u8; 33] = privkey.pubkey().expect("pubkey").serialize().try_into().expect("compressed pubkey");
-        let secp = self.secp.clone();
-        let lock = self.script(&secp, Bytes::copy_from_slice(&blake160(&compressed)));
-        Key { privkey, pubkey: compressed, lock }
+        Key { privkey, pubkey: compressed, lock: sighash_lock(&compressed) }
     }
 
     /// Registry creation (`spec/registry.md` §6): inputs `[wallet cell of wallet, runner key cell of runner_key]`,
@@ -364,6 +383,30 @@ pub fn type_id(first_input: &CellInput, index: u64) -> [u8; 32] {
     let mut out = [0u8; 32];
     h.finalize(&mut out);
     out
+}
+
+/// Type script of the genesis cell of `secp256k1_blake160_sighash_all`; its hash is `signing::SIGHASH_ALL`.
+pub fn secp_type_id() -> Script {
+    let mut code_hash = [0u8; 32];
+    code_hash[25..].copy_from_slice(b"TYPE_ID");
+    let args: [u8; 32] = [
+        0x85, 0x36, 0xc9, 0xd5, 0xd9, 0x08, 0xbd, 0x89, 0xfc, 0x70, 0x09, 0x9e, 0x42, 0x84, 0x87, 0x07, 0x08, 0xb6, 0x63,
+        0x23, 0x56, 0xaa, 0xd9, 0x87, 0x34, 0xfc, 0xf4, 0x3f, 0x6f, 0x71, 0xc3, 0x04,
+    ];
+    Script::new_builder()
+        .code_hash(code_hash.pack())
+        .hash_type(ScriptHashType::Type)
+        .args(Bytes::copy_from_slice(&args).pack())
+        .build()
+}
+
+/// The system lock of a public key as used on chain (hash type `type`).
+pub fn sighash_lock(pubkey: &[u8; 33]) -> Script {
+    Script::new_builder()
+        .code_hash(secp_type_id().calc_script_hash())
+        .hash_type(ScriptHashType::Type)
+        .args(Bytes::copy_from_slice(&blake160(pubkey)).pack())
+        .build()
 }
 
 /// The Nervos DAO type script (hash type `type`, empty args).
@@ -646,25 +689,54 @@ impl RegistryFields {
         self.data(&self.attestation_fields(expiry_ms).sign(monitor))
     }
 
-    /// The consent text of this entry (`spec/registry.md` §4.2), built by the contract's `consent.rs`.
-    pub fn consent_text(&self) -> Vec<u8> {
+    /// Calls `f` with the contract's `Consent` of this entry for a registry cell owned by `owner`.
+    fn with_consent_fields<T>(&self, owner: &[u8; 32], expiry_ms: u64, f: impl FnOnce(&consent::Consent) -> T) -> T {
         let stake: [u8; 36] = self.stake.as_slice().try_into().unwrap();
+        f(&consent::Consent {
+            network: self.network,
+            stake: &stake,
+            service_pubkey: &self.service_pubkey,
+            owner_lock_hash: owner,
+            registry_type_hash: &self.registry_type_hash,
+            expiry_ms,
+            peer_id: &self.peer_id,
+        })
+    }
+
+    /// The consent text of this entry (`spec/registry.md` §4.2), built by the contract's `consent.rs`.
+    pub fn consent_text(&self, owner: &[u8; 32], expiry_ms: u64) -> Vec<u8> {
         let mut text = Vec::new();
-        consent::consent_text(self.network, &stake, &self.service_pubkey, &self.peer_id, &mut |p| text.extend_from_slice(p))
+        self.with_consent_fields(owner, expiry_ms, |c| consent::consent_text(c, &mut |p| text.extend_from_slice(p)))
             .expect("known network");
         text
     }
 
     /// The digest the stake owner signs: blake2b-256("Nervos Message:" ‖ text).
-    pub fn consent_digest(&self) -> [u8; 32] {
-        let stake: [u8; 36] = self.stake.as_slice().try_into().unwrap();
-        consent::consent_digest(self.network, &stake, &self.service_pubkey, &self.peer_id).expect("known network")
+    pub fn consent_digest(&self, owner: &[u8; 32], expiry_ms: u64) -> [u8; 32] {
+        self.with_consent_fields(owner, expiry_ms, consent::consent_digest).expect("known network")
     }
 
-    /// The stake owner's consent signature (as Neuron's "Sign message" makes it).
-    pub fn consent_signature(&self, stake_owner: &Key) -> [u8; 65] {
-        sign_digest(stake_owner, &self.consent_digest())
+    /// The stake owner's consent for the registry owner `owner` as it goes into the witness: signature (as
+    /// Neuron's "Sign message" makes it) ‖ `expiry_ms` (u64 LE).
+    pub fn consent_until(&self, stake_owner: &Key, owner: &[u8; 32], expiry_ms: u64) -> [u8; 73] {
+        consent_witness(&sign_digest(stake_owner, &self.consent_digest(owner, expiry_ms)), expiry_ms)
     }
+
+    /// `consent_until` with `CONSENT_EXPIRY_MS`.
+    pub fn consent_signature(&self, stake_owner: &Key, owner: &[u8; 32]) -> [u8; 73] {
+        self.consent_until(stake_owner, owner, CONSENT_EXPIRY_MS)
+    }
+}
+
+/// Expiry of the tests' consents.
+pub const CONSENT_EXPIRY_MS: u64 = 1_760_086_400_000;
+
+/// Signature ‖ `expiry_ms` (u64 LE), the content of `output_type`.
+pub fn consent_witness(sig: &[u8; 65], expiry_ms: u64) -> [u8; 73] {
+    let mut w = [0u8; 73];
+    w[..65].copy_from_slice(sig);
+    w[65..].copy_from_slice(&expiry_ms.to_le_bytes());
+    w
 }
 
 /// Cell dep on a live cell (e.g. the config cell), dep type code.

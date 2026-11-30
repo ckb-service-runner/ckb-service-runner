@@ -35,6 +35,12 @@ test('decode rejects malformed data', () => {
   assert.throws(() => sdk.encodeJob({ ...job, tipShannons: -1n }));
 });
 
+test('payload limit', () => {
+  assert.equal(sdk.JOB_PAYLOAD_MAX, 65536);
+  sdk.encodeJob({ ...job, payload: hex('00', 65536) });
+  assert.throws(() => sdk.encodeJob({ ...job, payload: hex('00', 65537) }), /payload/);
+});
+
 test('capacity and job cell', () => {
   const dataLen = BigInt((sdk.encodeJob(job).length - 2) / 2);
   const min = (8n + 65n + 65n + dataLen) * 100000000n + 200100000n;

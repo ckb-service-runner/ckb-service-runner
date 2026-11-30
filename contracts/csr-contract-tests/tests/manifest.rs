@@ -2,7 +2,7 @@
 use ckb_testtool::bytes::Bytes;
 use ckb_testtool::ckb_error::Error as CkbError;
 use ckb_testtool::ckb_hash::blake2b_256;
-use ckb_testtool::ckb_types::packed::OutPoint;
+use ckb_testtool::ckb_types::packed::{OutPoint, Script};
 use ckb_testtool::ckb_types::prelude::*;
 use csr_contract_tests::*;
 
@@ -21,6 +21,7 @@ const E_PUBLISHER: i8 = 16;
 const E_DATA_DEP: i8 = 17;
 const E_FIXED: i8 = 18;
 const E_LOCK: i8 = 19;
+const E_NOT_SIGNED: i8 = 21;
 
 fn assert_script_error(res: Result<u64, CkbError>, script: &str, code: i8) {
     let err = res.expect_err("transaction must be rejected");
@@ -388,8 +389,8 @@ fn manifest_two_outputs_rejected() {
     let old = s.base();
     let mut new = old.clone();
     new.version = b"1.0.1".to_vec();
-    let err = s.update(&old, &new, 2, false).expect_err("two outputs");
-    assert!(format!("{err:?}").contains("Type"), "{err:?}");
+    // the Type ID check comes first
+    assert_script_error(s.update(&old, &new, 2, false), "Inputs[0].Type", E_TYPE_ID);
     // two manifests created in one transaction
     let m = s.base();
     let op = OutPoint::from_slice(&m.code_cell).unwrap();
@@ -403,8 +404,7 @@ fn manifest_two_outputs_rejected() {
     ];
     let tx = tx_with(vec![input], outs).as_advanced_builder().cell_dep(cell_dep(&op)).build();
     let publisher = &s.publisher;
-    let err = s.env.verify_signed(tx, &[publisher]).expect_err("two outputs in one group");
-    assert!(format!("{err:?}").contains("Type"), "{err:?}");
+    assert_script_error(s.env.verify_signed(tx, &[publisher]), "Outputs[0].Type", E_TYPE_ID);
 }
 
 #[test]
@@ -415,4 +415,57 @@ fn manifest_destroy_ok() {
     let tx = tx_with(vec![s.env.input(&op, 0)], vec![(output(cap - FEE, s.publisher.lock.clone(), None), Bytes::new())]);
     let publisher = &s.publisher;
     s.env.verify_signed(tx, &[publisher]).expect("destroy");
+}
+
+// --- the manifest publisher signs the creation ---------------------------------------------------------
+
+impl S {
+    /// Creation of a manifest with the lock `lock` for a code cell of `lock` and a data cell of `payer`. The
+    /// first input is a wallet cell of `payer`; `extra` (a cell and its output, 1 shannon more) follows.
+    fn create_for(&mut self, lock: &Script, payer: &Key, extra: Option<&Script>) -> Result<u64, CkbError> {
+        let (vm, file) = (b"interpreter".as_slice(), b"script for the interpreter".as_slice());
+        let code = self.env.min_cell(0, lock.clone(), None, Bytes::copy_from_slice(vm));
+        let data_cell = self.env.min_cell(0, payer.lock.clone(), None, Bytes::copy_from_slice(file));
+        let mut m = M::new(blake2b_256(vm), &code);
+        m.data_hashes.push(blake2b_256(file));
+        m.data_cells.push(data_cell.as_slice().try_into().unwrap());
+        m.args = b"args of the payer".to_vec();
+        let wallet = self.env.cell(WALLET, payer.lock.clone(), None, Bytes::new());
+        let mut inputs = vec![self.env.input(&wallet, 0)];
+        let t = self.env.manifest_type_script(&type_id(&inputs[0], 0));
+        let cap = min_capacity(lock, Some(&t), m.data().len());
+        let mut outputs = vec![
+            (output(cap, lock.clone(), Some(t)), m.data()),
+            (output(WALLET - cap - FEE - 1, payer.lock.clone(), None), Bytes::new()),
+        ];
+        if let Some(l) = extra {
+            let c = self.env.cell(100 * CKB, l.clone(), None, Bytes::new());
+            inputs.push(self.env.input(&c, 0));
+            outputs.push((output(100 * CKB + 1, l.clone(), None), Bytes::new()));
+        }
+        let tx = tx_with(inputs, outputs).as_advanced_builder().cell_dep(cell_dep(&code)).cell_dep(cell_dep(&data_cell)).build();
+        let publisher = &self.publisher;
+        self.env.verify_signed(tx, &[payer, publisher])
+    }
+}
+
+#[test]
+fn manifest_create_signed_only_by_attacker_rejected() {
+    // Creation needs an input with the publisher's lock, and that lock must be a signing lock.
+    let mut s = setup();
+    let other = s.env.new_key();
+    let publisher = s.publisher.lock.clone();
+    assert_script_error(s.create_for(&publisher, &other, None), "Outputs[0].Type", E_NOT_SIGNED);
+    // an input of the publisher whose lock needs no signature
+    let open = s.env.always_success_script(b"publisher without a signature");
+    assert_script_error(s.create_for(&open, &other, Some(&open)), "Outputs[0].Type", E_NOT_SIGNED);
+}
+
+#[test]
+fn manifest_create_signed_by_publisher_ok() {
+    // The publisher's input may be at any index; somebody else may pay.
+    let mut s = setup();
+    let other = s.env.new_key();
+    let publisher = s.publisher.lock.clone();
+    s.create_for(&publisher, &other, Some(&publisher)).expect("the publisher signs its own input");
 }

@@ -201,7 +201,8 @@ impl S {
         self.run(&op, since, TIP, 0, vec![refund])
     }
 
-    /// Refund transaction: inputs `[job (since), key cell of `key`]`, everything goes to `key`; no registry dep.
+    /// Refund transaction: inputs `[job (since), key cell of `key`]`, everything goes to `key` in output 0; no
+    /// registry dep.
     fn refund(&mut self, since: u64, user_signs: bool) -> Result<u64, CkbError> {
         let j = self.job(Trigger::OnDemand, 1);
         let (op, cap) = self.live_job(&j);
@@ -744,9 +745,10 @@ fn job_refund_with_relative_since_rejected() {
 
 #[test]
 fn job_refund_without_refund_lock_input_rejected() {
-    // After expiry, but the runner (not the refund lock) tries to take the job capacity.
+    // After expiry, but the runner (not the refund lock) tries to take the job capacity. (A refund does not need
+    // an input of the refund lock, but its outputs must pay it: `job_lock_refund_path_full_refund_ok`.)
     let mut s = setup();
-    assert_lock_error(s.refund(since::abs_block(EXPIRY_BLOCK), false), 14);
+    assert_lock_error(s.refund(since::abs_block(EXPIRY_BLOCK), false), 13);
 }
 
 #[test]
@@ -1059,4 +1061,264 @@ fn job_type_two_new_jobs_one_group_rejected() {
         ],
     );
     assert_script_error(s.env.verify_signed(tx, &[&s.user]), "Outputs[0].Type", 9);
+}
+
+// --- plain refund and tip outputs -----------------------------------------------------------------------
+
+impl S {
+    /// A type script that needs an input of the runner on every spend (`csr-dual-lock` used as a type script).
+    fn runner_type(&mut self) -> Script {
+        let runner = self.service.lock_hash();
+        self.env.dual_lock_script_short(&runner)
+    }
+}
+
+#[test]
+fn job_lock_refund_with_type_rejected() {
+    let mut s = setup();
+    let j = s.job(Trigger::OnDemand, 1);
+    let (op, cap) = s.live_job(&j);
+    let rest = cap - TIP - MAX_FEE;
+    let t = s.runner_type();
+    let typed = (output(rest, s.user.lock.clone(), Some(t.clone())), Bytes::new());
+    assert_lock_error(s.run(&op, 0, TIP, 0, vec![typed]), 20);
+    // a typed cell at the job's index, and a plain one that alone covers the refund sum
+    let (op, _) = s.live_job(&j);
+    let user = s.user.lock.clone();
+    let w = s.env.cell(WALLET, s.service.lock.clone(), None, Bytes::new());
+    let tx = s.run_tx(&op, 0, TIP, 0, vec![(output(rest, user.clone(), Some(t)), Bytes::new())]);
+    let tx = tx
+        .as_advanced_builder()
+        .input(s.env.input(&w, 0))
+        .output(output(rest, user, None))
+        .output_data(Bytes::new().pack())
+        .build();
+    assert_lock_error(s.env.verify_signed(tx, &[&s.service]), 20);
+}
+
+#[test]
+fn job_lock_refund_with_data_rejected() {
+    let mut s = setup();
+    let j = s.job(Trigger::OnDemand, 1);
+    for len in [1usize, 100] {
+        let (op, cap) = s.live_job(&j);
+        let with_data = (output(cap - TIP - MAX_FEE, s.user.lock.clone(), None), Bytes::from(vec![1u8; len]));
+        assert_lock_error(s.run(&op, 0, TIP, 0, vec![with_data]), 20);
+    }
+}
+
+#[test]
+fn job_lock_tip_with_type_rejected() {
+    // Only plain cells count as a tip.
+    let mut s = setup();
+    let t = s.runner_type();
+    let j = s.job(Trigger::OnDemand, 1);
+    for (type_, data) in [(Some(t), Bytes::new()), (None, Bytes::from_static(b"x"))] {
+        let (op, cap) = s.live_job(&j);
+        let refund = s.refund_output(cap - TIP - MAX_FEE);
+        let tx = s.run_tx(&op, 0, TIP, 0, vec![refund]);
+        let mut outs: Vec<_> = tx.outputs().into_iter().collect();
+        let mut datas: Vec<_> = tx.outputs_data().into_iter().collect();
+        outs[1] = output(PAYOUT + TIP, s.payout.clone(), type_);
+        datas[1] = data.pack();
+        let tx = tx.as_advanced_builder().set_outputs(outs).set_outputs_data(datas).build();
+        assert_lock_error(s.env.verify_signed(tx, &[&s.service]), 21);
+    }
+}
+
+#[test]
+fn job_lock_tip_by_unwrapping_typed_cell_rejected() {
+    // The payout's total must grow, not only its plain cells.
+    let mut s = setup();
+    let j = s.job(Trigger::OnDemand, 1);
+    let (op, cap) = s.live_job(&j);
+    let t = s.env.always_success_script(b"any type");
+    let typed = s.env.cell(PAYOUT, s.payout.clone(), Some(t.clone()), Bytes::new());
+    let refund = s.refund_output(cap - TIP - MAX_FEE);
+    let tx = s.run_tx(&op, 0, 0, TIP, vec![refund]);
+    let unwrap = tx.as_advanced_builder().input(s.env.input(&typed, 0));
+    let tx = unwrap.output(output(PAYOUT, s.payout.clone(), None)).output_data(Bytes::new().pack()).build();
+    assert_lock_error(s.env.verify_signed(tx, &[&s.service]), 11);
+    // control: a typed cell that stays typed does not disturb a plain tip
+    let (op, cap) = s.live_job(&j);
+    let refund = s.refund_output(cap - TIP - MAX_FEE);
+    let tx = s.run_tx(&op, 0, TIP, 0, vec![refund]);
+    let keep = tx.as_advanced_builder().input(s.env.input(&typed, 0));
+    let tx = keep.output(output(PAYOUT, s.payout.clone(), Some(t))).output_data(Bytes::new().pack()).build();
+    s.env.verify_signed(tx, &[&s.service]).expect("typed cell kept, plain tip");
+}
+
+// --- refund path: the outputs protect the refund, no signature needed -----------------------------------------
+
+#[test]
+fn job_lock_refund_path_short_refund_rejected() {
+    // The outputs must pay the whole refund, also when a cell of the refund lock (here anyone-can-pay) is an input.
+    let mut s = setup();
+    let other = s.env.new_key();
+    let acp = s.env.acp_lock(&s.user);
+    let mut j = s.job(Trigger::OnDemand, 1);
+    j.refund_lock_hash = acp.calc_script_hash().unpack();
+    let payable = 100 * CKB;
+    for (since, code) in [(EXPIRY_BLOCK - 1, 14), (EXPIRY_BLOCK, 13)] {
+        let (op, cap) = s.live_job(&j);
+        let c = s.env.cell(payable, acp.clone(), None, Bytes::new());
+        let tx = tx_with(
+            vec![s.env.input(&op, since::abs_block(since)), s.env.input(&c, 0)],
+            vec![
+                (output(payable + 1, acp.clone(), None), Bytes::new()),
+                (output(cap - 1 - FEE, other.lock.clone(), None), Bytes::new()),
+            ],
+        );
+        assert_lock_error(s.env.verify(tx), code);
+    }
+    // 1 shannon short, typed, with data, at another index
+    let user = s.user.lock.clone();
+    let t = s.env.always_success_script(b"any type");
+    let j = s.job(Trigger::OnDemand, 1);
+    let cap = s.required(&j);
+    let full = cap - MAX_FEE;
+    let other_out = (output(61 * CKB, other.lock.clone(), None), Bytes::new());
+    for (outs, code) in [
+        (vec![(output(full - 1, user.clone(), None), Bytes::new())], 13),
+        (vec![(output(full, user.clone(), Some(t)), Bytes::new())], 20),
+        (vec![(output(full, user.clone(), None), Bytes::from_static(b"x"))], 20),
+        (vec![other_out, (output(full, user.clone(), None), Bytes::new())], 19),
+    ] {
+        let (op, _) = s.live_job(&j);
+        let payer = s.env.cell(WALLET, other.lock.clone(), None, Bytes::new());
+        let inputs = vec![s.env.input(&op, since::abs_block(EXPIRY_BLOCK)), s.env.input(&payer, 0)];
+        assert_lock_error(s.env.verify_signed(tx_with(inputs, outs), &[&other]), code);
+    }
+}
+
+#[test]
+fn job_lock_refund_path_full_refund_ok() {
+    // No input of the refund lock and no signature at all: exactly the capacity minus the fee limit comes back.
+    let mut s = setup();
+    for trigger in [Trigger::OnDemand, Trigger::Every(10)] {
+        let j = s.job(trigger, 1);
+        let (op, cap) = s.live_job(&j);
+        let tx = tx_with(vec![s.env.input(&op, since::abs_block(EXPIRY_BLOCK))], vec![s.refund_output(cap - MAX_FEE)]);
+        s.env.verify(tx).expect("refund without a signature");
+    }
+    // several runs left: everything is refunded
+    let j = s.job(Trigger::Every(10), 3);
+    let (op, cap) = s.live_job(&j);
+    let tx = tx_with(vec![s.env.input(&op, since::abs_block(EXPIRY_BLOCK))], vec![s.refund_output(cap - FEE)]);
+    s.env.verify(tx).expect("refund of the remaining runs");
+}
+
+// --- job type: updates and payload size --------------------------------------------------------------------
+
+#[test]
+fn job_type_update_lock_change_rejected() {
+    // The output of an update has the lock of the input.
+    let mut s = setup();
+    let j = s.job(Trigger::Every(0), 2);
+    let cap = s.required(&j) + 10 * CKB;
+    let op = s.env.cell(cap, s.user.lock.clone(), Some(s.job_type.clone()), j.data());
+    let tx = tx_with(vec![s.env.input(&op, 0)], vec![s.job_output(cap - FEE, &j.next_run())]);
+    assert_script_error(s.env.verify_signed(tx, &[&s.user]), "Inputs[0].Type", 12);
+}
+
+#[test]
+fn job_type_update_unfunded_rejected() {
+    // The output of an update holds the full funding of its remaining runs.
+    let mut s = setup();
+    let mut j = s.job(Trigger::Every(0), 2);
+    j.tip_shannons = 10_000 * CKB;
+    let user = s.user.lock.clone();
+    let next = j.next_run();
+    let need = next.required_capacity(&user, &s.job_type);
+    let bare = min_capacity(&user, Some(&s.job_type), next.data().len());
+    for (cap_out, ok) in [(bare, false), (need - 1, false), (need, true)] {
+        let cap = j.required_capacity(&user, &s.job_type);
+        let op = s.env.cell(cap, user.clone(), Some(s.job_type.clone()), j.data());
+        let tx = tx_with(
+            vec![s.env.input(&op, 0)],
+            vec![
+                (output(cap_out, user.clone(), Some(s.job_type.clone())), next.data()),
+                (output(cap - cap_out - FEE, user.clone(), None), Bytes::new()),
+            ],
+        );
+        let res = s.env.verify_signed(tx, &[&s.user]);
+        if ok {
+            res.expect("exactly funded");
+        } else {
+            assert_script_error(res, "Inputs[0].Type", 8);
+        }
+    }
+}
+
+#[test]
+fn job_type_update_funded_run_ok() {
+    // Every run of a job with exactly the required capacity takes the whole tip and fee and still passes.
+    let mut s = setup();
+    let mut j = s.job(Trigger::Every(10), 3);
+    let mut cap = s.required(&j);
+    while j.remaining_runs > 1 {
+        let op = s.env.cell(cap, s.job_lock.clone(), Some(s.job_type.clone()), j.data());
+        cap -= TIP + MAX_FEE;
+        j = j.next_run();
+        assert_eq!(cap, s.required(&j));
+        let next = s.job_output(cap, &j);
+        s.run(&op, since::rel_block(10), TIP, 0, vec![next]).expect("funded run");
+    }
+}
+
+/// `csr-job-type`'s payload limit, from its own source.
+#[path = "../../csr-job-type/src/job.rs"]
+#[allow(dead_code)]
+mod job_source;
+use csr_contract_tests::mol;
+
+/// A job of `user` with a payload of `len` bytes that differ from each other.
+fn large_job(s: &S, trigger: Trigger, runs: u32, len: usize) -> JobFields {
+    JobFields { payload: (0..len).map(|i| (i % 251) as u8).collect(), ..s.job(trigger, runs) }
+}
+
+#[test]
+fn job_type_payload_over_limit_rejected() {
+    let mut s = setup();
+    for (extra, ok) in [(0, true), (1, false), (134_464, false)] {
+        let j = large_job(&s, Trigger::Every(1), 2, job_source::JOB_PAYLOAD_MAX + extra);
+        let cap = s.required(&j);
+        let w = s.env.cell(cap + WALLET, s.user.lock.clone(), None, Bytes::new());
+        let change = (output(WALLET - FEE, s.user.lock.clone(), None), Bytes::new());
+        let tx = tx_with(vec![s.env.input(&w, 0)], vec![s.job_output(cap, &j), change]);
+        let res = s.env.verify_signed(tx, &[&s.user]);
+        if ok {
+            res.expect("payload at the limit");
+        } else {
+            assert_script_error(res, "Outputs[0].Type", 11);
+        }
+    }
+}
+
+#[test]
+fn job_lock_settle_at_payload_limit_ok() {
+    let mut s = setup();
+    // twice the limit still works, so the limit leaves a margin
+    for len in [job_source::JOB_PAYLOAD_MAX, 2 * job_source::JOB_PAYLOAD_MAX] {
+        let j = large_job(&s, Trigger::Every(1), 2, len);
+        let (op, cap) = s.live_job(&j);
+        let rest = cap - TIP - MAX_FEE;
+        let next = s.job_output(rest, &j.next_run());
+        let cycles = s.run(&op, since::rel_block(1), TIP, 0, vec![next]).expect("run with recreation");
+        println!("Every run with recreation, payload {len} bytes: {cycles} cycles");
+        let j = j.next_run();
+        let (op, cap) = s.live_job(&j);
+        let refund = s.refund_output(cap - TIP - MAX_FEE);
+        s.run(&op, since::rel_block(1), TIP, 0, vec![refund]).expect("last run");
+    }
+    // every byte is compared, also the last one before `remaining_runs` and those at chunk borders
+    let j = large_job(&s, Trigger::Every(1), 2, job_source::JOB_PAYLOAD_MAX);
+    let data = j.next_run().data().to_vec();
+    for at in [0, 1023, 1024, 1025, data.len() / 2, data.len() - 5] {
+        let (op, cap) = s.live_job(&j);
+        let mut changed = data.clone();
+        changed[at] ^= 1;
+        let out = (output(cap - TIP - MAX_FEE, s.job_lock.clone(), Some(s.job_type.clone())), Bytes::from(changed));
+        assert_lock_error(s.run(&op, since::rel_block(1), TIP, 0, vec![out]), 12);
+    }
 }

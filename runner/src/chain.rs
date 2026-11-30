@@ -1574,18 +1574,51 @@ impl Chain {
         Ok((out_point_from(&h, i)?, owner))
     }
 
-    /// The text the stake owner signs for registering this runner with `stake` on the local node.
+    /// The registry of this deployment must check the consent text of this runner (v2).
+    fn check_consent_version(&self) -> Result<(), String> {
+        if self.registry.code_hash == V1_CONSENT_REGISTRY {
+            return Err(
+                "this network's CSR registry still expects the older stake consent \
+                 (CSR-STAKE-CONSENT-v1); this runner supports only CSR-STAKE-CONSENT-v2. Wait \
+                 for the redeployment of the contracts and update the runner"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The consent text of a registration owned by this runner.
+    fn consent_text(
+        &self,
+        stake: &OutPoint,
+        peer_id: &str,
+        expiry_ms: u64,
+    ) -> Result<String, String> {
+        crate::consent::message(&crate::consent::Terms {
+            network: &self.network,
+            stake: stake.as_slice().try_into().expect("36-byte out point"),
+            service_pubkey: &self.service_pubkey,
+            owner_lock_hash: &self.runner_lock_hash().0,
+            registry_type_hash: &self.registry_type_hash,
+            expiry_ms,
+            peer_id,
+        })
+    }
+
+    /// The text the stake owner signs for registering this runner with `stake` on the local node, and its
+    /// expiry, which `register_create` needs again.
     pub async fn consent_message(&self, stake: &str) -> Result<Value, String> {
+        self.check_consent_version()?;
         let (stake, owner) = self.checked_stake(stake).await?;
         let info = self.call("local_node_info", json!([])).await?;
         let peer_id = info["node_id"]
             .as_str()
             .ok_or("the node reported no node_id")?;
-        let stake_bytes: [u8; 36] = stake.as_slice().try_into().expect("36-byte out point");
-        let message =
-            crate::consent::message(&self.network, &stake_bytes, &self.service_pubkey, peer_id)?;
+        let (_, clock) = self.config_cell().await?;
+        let expiry_ms = crate::consent::expiry(clock)?;
         Ok(json!({
-            "message": message,
+            "message": self.consent_text(&stake, peer_id, expiry_ms)?,
+            "expiry_ms": expiry_ms,
             "stake_owner_lock_args": hx(owner),
             "stake_owner_address": crate::address::sighash_address(&self.network, &owner),
         }))
@@ -1642,7 +1675,8 @@ impl Chain {
         Ok(())
     }
 
-    /// Registers this node with `stake` and the stake owner's `consent` signature (`spec/registry.md` §9):
+    /// Registers this node with `stake` and the stake owner's `consent` signature, which is valid until
+    /// `consent_expiry_ms` (both as in the signed text; `spec/registry.md` §9):
     /// creates the runner-owned registry cell, or updates the existing one (new stake and attestation).
     /// Paid from and signed by the runner wallet.
     pub async fn register_create(
@@ -1650,6 +1684,7 @@ impl Chain {
         attestation: &Value,
         stake: &str,
         consent: &str,
+        consent_expiry_ms: u64,
     ) -> Result<Value, String> {
         let polled = crate::node::poll(&self.rpc, &self.network).await;
         if polled.report.state != crate::node::r2::R2State::Synced {
@@ -1666,6 +1701,7 @@ impl Chain {
                     .into(),
             );
         }
+        self.check_consent_version()?;
         let att = Attestation::parse(attestation)?;
         let (config, clock) = self.config_cell().await?;
         self.check_attestation(&att, &config, clock)?;
@@ -1682,19 +1718,24 @@ impl Chain {
             .map_err(|e| format!("bad consent: {e}"))?;
         let peer_id = std::str::from_utf8(&att.peer_id)
             .map_err(|_| "attestation: peer_id is not UTF-8".to_string())?;
-        let stake_bytes: [u8; 36] = stake_point.as_slice().try_into().expect("36 bytes");
-        let text =
-            crate::consent::message(&self.network, &stake_bytes, &self.service_pubkey, peer_id)?;
+        let text = self.consent_text(&stake_point, peer_id, consent_expiry_ms)?;
         let signer =
             crate::consent::recover_signer(&text, &sig).map_err(|e| format!("bad consent: {e}"))?;
         if signer != owner {
             return Err(format!(
                 "the consent is not the stake owner's: the signature recovers to lock args {}, the \
                  stake belongs to {}; the owner must sign exactly the text of `csr register \
-                 consent-message`",
+                 consent-message`, and the expiry must be the one in that text",
                 hx(signer),
                 hx(owner)
             ));
+        }
+        if consent_expiry_ms <= clock {
+            return Err(
+                "the consent has expired; the stake owner must sign a new text (`csr register \
+                 consent-message`)"
+                    .into(),
+            );
         }
 
         let lock = self.runner_owned_lock();
@@ -1735,7 +1776,7 @@ impl Chain {
                 vec![registry],
                 deps,
                 Some(code_dep(stake_point)),
-                Some(sig),
+                Some(crate::consent::witness(&sig, consent_expiry_ms)),
             )
             .await?;
         Ok(json!({
@@ -2808,6 +2849,9 @@ const KNOWN_REGISTRIES: [H256; 4] = [
     h256!("0x411aceb357a61684226169902cab2ccf64f470f0aaf93687d7cd2904f3c741d8"),
     h256!("0xc047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067"),
 ];
+/// The registry (contracts v3) that checks `CSR-STAKE-CONSENT-v1`; later ones check v2.
+const V1_CONSENT_REGISTRY: H256 =
+    h256!("0xc047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067");
 const KNOWN_JOB_LOCKS: [H256; 3] = [
     h256!("0x7dc04432bf57078a8865e119aae43644adee88f3098467375939eb4c9364a66b"),
     h256!("0x93122d3717533f248c22b7a4cf208f1bcf5226799b890fc758dc494e9d3d0657"),
@@ -3421,18 +3465,46 @@ mod tests {
         presign::check(b.build(), inputs, &[(out, Bytes::new())], None).unwrap()
     }
 
+    /// The registry of the embedded testnet file checks another consent text: refused before anyone signs. With
+    /// another registry the text is built, with the runner as owner and an expiry after the chain clock.
+    #[tokio::test]
+    async fn consent_needs_a_v2_registry() {
+        use crate::testnode::output;
+        let r = crate::testnode::rig().await;
+        let mut c = r.chain().await;
+        c.registry.code_hash = V1_CONSENT_REGISTRY;
+        let stake = format!("0x{}:0", "11".repeat(32));
+        assert!(c.consent_message(&stake).await.unwrap_err().contains("CSR-STAKE-CONSENT-v2"));
+
+        c.registry.code_hash = H256([9; 32]);
+        let (_, owner) = crate::testnode::key(5);
+        let dao = Script::new_builder()
+            .code_hash(DAO_TYPE_CODE_HASH.pack())
+            .hash_type(packed::Byte::new(ScriptHashType::Type as u8))
+            .build();
+        let stake = r.w.lock().unwrap().add(output(10_000 * CKB, &owner, Some(&dao)), &[0; 8]);
+        let m = c.consent_message(&stake).await.unwrap();
+        let (_, clock) = c.config_cell().await.unwrap();
+        let terms = crate::consent::terms_of(m["message"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(terms["expiry_ms"], m["expiry_ms"]);
+        assert!(m["expiry_ms"].as_u64().unwrap() > clock);
+        assert_eq!(terms["owner_lock_hash"], hx(c.runner_lock_hash()));
+        assert_eq!(terms["registry_type_hash"], hx(&c.registry_type_hash));
+        assert_eq!(terms["stake"], stake);
+    }
+
     #[test]
     fn wallet_signature_covers_the_consent() {
         let (key, own) = crate::testnode::key(3);
         let lock_of = |consent: u8| {
             let w = WitnessArgs::new_builder()
-                .output_type(Some(Bytes::from(vec![consent; 65])).pack())
+                .output_type(Some(Bytes::from(crate::consent::witness(&[consent; 65], 1))).pack())
                 .build();
             let checked = checked_spend([&own, &own], &own, Some(w.as_bytes()));
             let signed = sign_wallet_inputs(&checked, 2, &key).unwrap();
             let w0 =
                 WitnessArgs::from_slice(&signed.witnesses().get(0).unwrap().raw_data()).unwrap();
-            assert_eq!(w0.output_type().to_opt().unwrap().raw_data().len(), 65);
+            assert_eq!(w0.output_type().to_opt().unwrap().raw_data().len(), 73);
             assert_eq!(w0.lock().to_opt().unwrap().raw_data().len(), 65);
             w0.lock()
         };
