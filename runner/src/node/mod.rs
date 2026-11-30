@@ -7,9 +7,11 @@ pub mod r2;
 pub mod rpc;
 
 use crate::config::Config;
-use r2::{evaluate, expected_chain, fetch_snapshot, R2Report, Snapshot};
+use r2::{evaluate, evaluate_at, expected_chain, expected_genesis, fetch_snapshot, fetch_snapshot_with, R2Report, R2State, Snapshot};
 use rpc::RpcClient;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// `node_type` to report for a snapshot (`None` while unreachable).
 pub fn node_type(cfg: &Config, s: &Snapshot) -> Option<&'static str> {
@@ -137,6 +139,25 @@ pub struct Polled {
     pub report: R2Report,
     /// `(pending, proposed)` from `tx_pool_info`.
     pub tx_pool: Option<(u64, u64)>,
+    /// The `NodeClient` that made this result (0 = none).
+    pub client_id: u64,
+    /// When the poll ended.
+    pub polled_at: Instant,
+}
+
+/// The whole poll must end within this time, otherwise the node counts as unreachable.
+pub const POLL_LIMIT: Duration = Duration::from_secs(8);
+/// A `Synced` result older than this counts as unknown.
+pub const SYNCED_FRESH_FOR: Duration = Duration::from_secs(20);
+
+/// The one place that decides how old a state may be: `Synced` expires, the other states do not
+/// (they only hold things back).
+pub fn state_at(state: R2State, age: Duration) -> R2State {
+    if state == R2State::Synced && age > SYNCED_FRESH_FOR {
+        R2State::Unknown
+    } else {
+        state
+    }
 }
 
 impl Polled {
@@ -145,14 +166,104 @@ impl Polled {
             snap: Snapshot::default(),
             report: R2Report::unknown(),
             tx_pool: None,
+            client_id: 0,
+            polled_at: Instant::now(),
         }
+    }
+
+    /// The R2 state as far as it is current.
+    pub fn state(&self) -> R2State {
+        state_at(self.report.state, self.polled_at.elapsed())
     }
 }
 
-/// One guard tick: snapshot, `tx_pool_info` and the R2 evaluation (7 JSON-RPC calls).
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The one client of the running node: one URL and network for the whole run (a change needs a restart).
+/// Its id is on every result it makes.
+pub struct NodeClient {
+    id: u64,
+    rpc: RpcClient,
+    network: String,
+    /// The genesis hash was confirmed at this connection (asked again after an outage or a mismatch).
+    genesis_ok: AtomicBool,
+    /// Polls in a row with an old tip.
+    old_polls: AtomicU32,
+}
+
+impl NodeClient {
+    pub fn new(url: &str, network: &str) -> NodeClient {
+        NodeClient {
+            id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            rpc: RpcClient::new(url),
+            network: network.to_string(),
+            genesis_ok: AtomicBool::new(false),
+            old_polls: AtomicU32::new(0),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    pub async fn poll(&self) -> Polled {
+        self.poll_within(POLL_LIMIT).await
+    }
+
+    /// One poll; at most `limit` for all of it.
+    pub async fn poll_within(&self, limit: Duration) -> Polled {
+        let ask_genesis = !self.genesis_ok.load(Ordering::Acquire);
+        let before = self.old_polls.load(Ordering::Acquire);
+        let run = poll_inner(&self.rpc, &self.network, ask_genesis, before);
+        let mut p = match tokio::time::timeout(limit, run).await {
+            Ok(p) => p,
+            Err(_) => {
+                let snap = Snapshot {
+                    transport_error: true,
+                    ..Snapshot::default()
+                };
+                let report = evaluate_at(&snap, expected_chain(&self.network), r2::now_ms(), before);
+                Polled {
+                    snap,
+                    report,
+                    tx_pool: None,
+                    client_id: 0,
+                    polled_at: Instant::now(),
+                }
+            }
+        };
+        p.client_id = self.id;
+        let outage = p.snap.transport_error || p.snap.tip.is_none();
+        let genesis_fine = expected_genesis(expected_chain(&self.network))
+            .is_none_or(|g| p.snap.genesis_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(g)));
+        if outage {
+            self.genesis_ok.store(false, Ordering::Release);
+        } else if p.snap.genesis_asked {
+            self.genesis_ok.store(genesis_fine, Ordering::Release);
+        }
+        self.old_polls
+            .store(if p.report.tip_old { before.saturating_add(1) } else { 0 }, Ordering::Release);
+        p
+    }
+}
+
+/// One stateless poll: asks for the genesis hash and does not wait for earlier polls with an old tip.
 pub async fn poll(client: &RpcClient, network: &str) -> Polled {
-    let snap = fetch_snapshot(client).await;
-    let report = evaluate(&snap, expected_chain(network));
+    poll_inner(client, network, true, r2::OLD_POLLS - 1).await
+}
+
+/// One guard tick: snapshot, `tx_pool_info` and the R2 evaluation (up to 8 JSON-RPC calls).
+async fn poll_inner(client: &RpcClient, network: &str, genesis: bool, old_before: u32) -> Polled {
+    let snap = fetch_snapshot_with(client, genesis).await;
+    let report = evaluate_at(&snap, expected_chain(network), r2::now_ms(), old_before);
     let tx_pool = if snap.transport_error || snap.tip.is_none() {
         None
     } else {
@@ -171,6 +282,8 @@ pub async fn poll(client: &RpcClient, network: &str) -> Polled {
         snap,
         report,
         tx_pool,
+        client_id: 0,
+        polled_at: Instant::now(),
     }
 }
 
@@ -194,4 +307,100 @@ pub fn first_contact(snap: &Snapshot, network: &str) -> Result<bool, String> {
         ));
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod audit_node_tests {
+    use super::*;
+
+    /// A loopback mock node. `chain`/`genesis` are what it reports; every answer waits `delay`.
+    async fn mock(chain: &'static str, genesis: &'static str, delay: Duration) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(q): axum::Json<Value>| async move {
+                tokio::time::sleep(delay).await;
+                let ts = format!("0x{:x}", r2::now_ms());
+                let r = match q["method"].as_str().unwrap_or("") {
+                    "get_blockchain_info" => json!({"chain": chain, "is_initial_block_download": false}),
+                    "sync_state" => json!({"ibd": false, "best_known_block_number": "0x3e8"}),
+                    "get_tip_header" => json!({"number": "0x3e8", "hash": "0xab", "epoch": "0x1", "timestamp": ts}),
+                    "get_block_hash" => json!(genesis),
+                    "local_node_info" => json!({"version": "0.210.0", "node_id": "QmNode"}),
+                    "get_peers" => json!([{"is_outbound": true}]),
+                    "get_indexer_tip" => json!({"block_number": "0x3e8"}),
+                    "tx_pool_info" => json!({"pending": "0x0", "proposed": "0x0"}),
+                    _ => Value::Null,
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": r}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn audit_p8_7_whole_poll_timeout() {
+        // Seven calls of 150 ms each stay far below the single-call limit but not below a 400 ms poll limit.
+        let url = mock("ckb_testnet", r2::GENESIS_TESTNET, Duration::from_millis(150)).await;
+        let c = NodeClient::new(&url, "testnet");
+        let t = Instant::now();
+        let p = c.poll_within(Duration::from_millis(400)).await;
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(p.report.state, R2State::Unreachable);
+        assert_eq!(p.client_id, c.id());
+        // With enough time the same node is Synced.
+        let p = c.poll_within(Duration::from_secs(8)).await;
+        assert_eq!(p.report.state, R2State::Synced, "{:?}", p.report.reasons);
+    }
+
+    #[test]
+    fn audit_p8_7_synced_state_expires() {
+        assert_eq!(state_at(R2State::Synced, Duration::from_secs(1)), R2State::Synced);
+        assert_eq!(state_at(R2State::Synced, SYNCED_FRESH_FOR + Duration::from_secs(1)), R2State::Unknown);
+        assert_eq!(state_at(R2State::Syncing, Duration::from_secs(3600)), R2State::Syncing);
+        // The shared function is what the state of the runner uses.
+        let tmp = crate::test_tmp();
+        let st = crate::testnode::make_state(tmp.path(), crate::config::Config::default());
+        let mut p = Polled::unknown();
+        p.report.state = R2State::Synced;
+        p.client_id = st.node_client.id();
+        assert!(st.set_polled(p.clone()));
+        assert_eq!(st.r2_state(), R2State::Synced);
+        p.polled_at = Instant::now().checked_sub(SYNCED_FRESH_FOR + Duration::from_secs(5)).unwrap();
+        assert!(st.set_polled(p));
+        assert_eq!(st.r2_state(), R2State::Unknown);
+        assert_eq!(st.status_json()["r2"]["state"], "Unknown");
+    }
+
+    #[tokio::test]
+    async fn audit_p8_6_rpc_url_change_waits_for_restart() {
+        let a = mock("ckb_testnet", r2::GENESIS_TESTNET, Duration::ZERO).await;
+        let b = mock("ckb", "0xhash-from-node-B", Duration::ZERO).await;
+        let tmp = crate::test_tmp();
+        let mut cfg = crate::config::Config::default();
+        cfg.node.rpc_url = a.clone();
+        let st = crate::testnode::make_state(tmp.path(), cfg.clone());
+        let p = st.node_client.poll().await;
+        assert!(st.set_polled(p));
+        assert_eq!(st.r2_state(), R2State::Synced);
+        // The saved settings change the URL; the running config does not.
+        let mut new = cfg.clone();
+        new.node.rpc_url = b.clone();
+        new.validate().unwrap();
+        new.save(&st.config_path).unwrap();
+        assert!(cfg.needs_restart(&new));
+        st.adopt_config(new);
+        assert_eq!(st.config.read().unwrap().node.rpc_url, a);
+        assert_eq!(st.node_client.rpc().url(), format!("{a}"));
+        let saved = crate::web::settings::saved_view(&st);
+        assert_eq!(saved.node.rpc_url, b);
+        // A result from a client of the other node is refused and does not replace the state.
+        let other = NodeClient::new(&b, "testnet");
+        let p = other.poll().await;
+        assert_ne!(p.report.state, R2State::Synced);
+        assert!(!st.set_polled(p));
+        assert_eq!(st.r2_state(), R2State::Synced);
+    }
 }

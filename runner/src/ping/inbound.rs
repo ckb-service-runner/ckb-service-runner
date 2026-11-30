@@ -235,7 +235,7 @@ pub async fn answer_challenge(
         let n = state.node.read().unwrap();
         (
             n.snap.tip.as_ref().map(|t| (t.number, t.hash.clone())),
-            n.report.state.as_str(),
+            n.state().as_str(),
             n.snap.node_version.clone(),
         )
     };

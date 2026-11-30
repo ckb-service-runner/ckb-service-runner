@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::db::{Db, Sample};
 use crate::identity::{ConfiguredP2pKey, Identity};
-use crate::node::{self, rpc::RpcClient, Polled};
+use crate::node::{self, Polled};
 use crate::resources::Monitor;
 use crate::{logs, ping, web};
 use std::path::{Path, PathBuf};
@@ -111,6 +111,14 @@ fn holds_jobs(db: &Db, tip: Option<u64>) -> bool {
     })
 }
 
+/// Why new runs must not start now: the R2 state and the resources; no resource data is a hold.
+pub fn run_hold(state: &AppState, cfg: &Config, r2: crate::node::r2::R2State) -> Option<String> {
+    match state.resources.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(r) => crate::resources::hold_reason(&cfg.limits, r, r2),
+        None => Some("no resource data yet".to_string()),
+    }
+}
+
 /// Follows the transactions in the wallet journal at every new block, on every network and also while the
 /// runtime is off.
 #[derive(Default)]
@@ -129,7 +137,7 @@ impl Follower {
             if self.tip == Some(tip) {
                 return Ok(());
             }
-            let r2 = state.node.read().unwrap().report.state;
+            let r2 = state.r2_state();
             let follow = crate::journal::Follow {
                 tip,
                 confirmations: cfg.runtime.confirmations,
@@ -217,7 +225,7 @@ impl Renewer {
         }
         // Auto renew is its own setting (on by default), independent of the service runtime; the
         // node must be synced for the refresh transaction.
-        let r2 = state.node.read().unwrap().report.state;
+        let r2 = state.r2_state();
         if !cfg.registry.auto_renew
             || r2 != crate::node::r2::R2State::Synced
             || crate::wallet::busy_reason(&state.db).is_some()
@@ -281,8 +289,9 @@ pub async fn run(
     }
 
     // First contact with the node happens before anything is written to disk.
-    let client = RpcClient::new(&cfg.node.rpc_url);
-    let first = node::poll(&client, &cfg.network).await;
+    // The one node client of this run: its URL and network stay as they are until a restart.
+    let client = Arc::new(node::NodeClient::new(&cfg.node.rpc_url, &cfg.network));
+    let first = client.poll().await;
     let mut contacted = node::first_contact(&first.snap, &cfg.network)?;
 
     std::fs::create_dir_all(&net_dir)
@@ -314,6 +323,7 @@ pub async fn run(
         set_log_level,
         peer_id: RwLock::new(first.snap.node_id.clone()),
         node: RwLock::new(first),
+        node_client: client.clone(),
         resources: RwLock::new(Some(monitor.sample())),
         last_check_ok_at: AtomicI64::new(0),
         clock_skew_at: AtomicI64::new(0),
@@ -386,7 +396,8 @@ pub async fn run(
     {
         let state = state.clone();
         let mut stop = stop_rx.clone();
-        let network = state.config.read().unwrap().network.clone();
+        let client = state.node_client.clone();
+        let network = client.network().to_string();
         let h = tasks.spawn(async move {
             let p = period(R2_INTERVAL);
             let mut tick = interval_at(TokioInstant::now() + p, p);
@@ -396,7 +407,7 @@ pub async fn run(
                     _ = tick.tick() => {},
                     _ = stop.changed() => return,
                 }
-                let polled: Polled = node::poll(&client, &network).await;
+                let polled: Polled = client.poll().await;
                 if !contacted {
                     match node::first_contact(&polled.snap, &network) {
                         Ok(c) => contacted = c,
@@ -418,7 +429,9 @@ pub async fn run(
                         polled.report.reasons
                     );
                 }
-                *state.node.write().unwrap() = polled;
+                if !state.set_polled(polled) {
+                    tracing::warn!("a node result of another client was refused");
+                }
             }
         });
         names.insert(h.id(), "R2 guard");
@@ -520,8 +533,8 @@ pub async fn run(
                     }
                     continue;
                 }
-                let r2 = state.node.read().unwrap().report.state;
-                let (rt, reason) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
+                let r2 = state.r2_state();
+                let (rt, _) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
                 let submitting = state
                     .db
                     .runs_in(&[crate::keeper::SUBMITTING, crate::keeper::COMMITTED])
@@ -558,15 +571,20 @@ pub async fn run(
                 if last_tip == Some(chain_tip) {
                     continue;
                 }
-                let hold = if rt == "on" {
-                    let res = state.resources.read().unwrap().clone();
-                    res.and_then(|r| crate::resources::hold_reason(&cfg.limits, &r, r2))
-                } else {
-                    reason
-                };
                 // Errors are retried at the next block.
                 last_tip = Some(chain_tip);
                 let _wallet = state.wallet_tx.lock().await;
+                // Read again after the wallet lock: the lock can be held for a long time.
+                let (r2, rt, reason) = {
+                    let r2 = state.r2_state();
+                    let (rt, reason) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
+                    (r2, rt, reason)
+                };
+                let hold = if rt == "on" {
+                    run_hold(&state, &cfg, r2)
+                } else {
+                    reason
+                };
                 match k
                     .tick(&state, &cfg, rt != "off" && rt != "inactive", hold)
                     .await
@@ -651,7 +669,7 @@ pub async fn run(
                     _ = stop.changed() => return,
                 }
                 let cfg = state.config.read().unwrap().clone();
-                let client = RpcClient::new(&cfg.node.rpc_url);
+                let client = state.node_client.rpc().clone();
                 let tip = match client.call("get_tip_block_number", serde_json::json!([])).await {
                     Ok(v) => match node::rpc::hex_u64(&v) {
                         Some(t) => t,

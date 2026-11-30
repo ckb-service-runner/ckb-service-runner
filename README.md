@@ -65,8 +65,8 @@ step). It talks to the node over local RPC only.
 
 What the runner does:
 
-- **Full-node check (R2).** Is the node synced, connected and indexed? The RPC must be loopback. The check is read once per block;
-  no new run starts while it fails.
+- **Full-node check (R2).** Is the node synced, connected and indexed? The RPC must be loopback. The node is polled every 10 seconds (the whole poll has a limit of 8 seconds), and the keeper reads the
+  result again right before a batch runs; a `Synced` result older than 20 seconds counts as unknown. It also checks the genesis hash and the age of the tip. No new run starts while the check fails. R2 protects an honest operator; it is not a remote proof of a full node.
 - **Ranking.** With `ranking.join = true` the CSR Network Monitor pings the node (inbound or outbound), checks it daily over P2P and ranks it.
 - **Node identity.** The service key and the node's P2P key sign a binding, so the monitor can prove that the service key belongs to the node's peer ID.
 - **Services in a RISC-V sandbox (CKB-VM).** Approved services run with a small host interface (`spec/host-interface.md`), encrypted storage, a CSPRNG call and limits.

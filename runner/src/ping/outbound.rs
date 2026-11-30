@@ -380,6 +380,7 @@ mod audit_limit_tests {
             ping_nonces: Mutex::new(Default::default()),
             db: crate::db::Db::open_memory(),
             set_log_level: Box::new(|_| {}),
+            node_client: Arc::new(crate::node::NodeClient::new("http://127.0.0.1:1", "testnet")),
             node: RwLock::new(crate::node::Polled::unknown()),
             peer_id: RwLock::new(Some("QmTest".into())),
             resources: RwLock::new(None),

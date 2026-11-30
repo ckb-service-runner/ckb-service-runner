@@ -559,6 +559,17 @@ impl Keeper {
             pause(st, batch.iter().map(|(r, _)| r), &why)?;
             return Ok(format!("{summary}; held: {why}"));
         }
+        // The node state and the resources are read again right before the programs run.
+        let late = if !synced(st) {
+            Some("node not synced".to_string())
+        } else {
+            let res = st.resources.read().unwrap_or_else(|e| e.into_inner()).clone();
+            res.and_then(|r| crate::resources::hold_reason(&cfg.limits, &r, crate::node::r2::R2State::Synced))
+        };
+        if let Some(why) = late {
+            pause(st, batch.iter().map(|(r, _)| r), &why)?;
+            return Ok(format!("{summary}; held: {why}"));
+        }
         self.last_service = batch[0].1.code_hash.clone();
         let sent = match self.execute(st, cfg, batch, &tip).await {
             Ok(executed) => {

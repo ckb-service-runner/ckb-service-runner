@@ -441,7 +441,7 @@ pub async fn scan_guarded(st: &crate::app::AppState, cfg: &Config) -> Result<Sca
         }
     }
     let _reset = Reset(&st.catalog_busy);
-    let r2 = st.node.read().unwrap().report.state;
+    let r2 = st.r2_state();
     let res = if r2 != crate::node::r2::R2State::Synced {
         Err(format!("node not synced (R2: {})", r2.as_str()))
     } else {

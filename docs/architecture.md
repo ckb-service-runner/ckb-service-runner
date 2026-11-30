@@ -58,12 +58,16 @@ and shows it on the Network page. The runner does **not** read the stat cell. On
 Local check, in code, not configurable:
 
 - the node RPC must be loopback; remote URLs are refused;
-- the check (not in initial block download, tip within a few blocks of the best known tip, outbound peers, indexer
-  available) is read **once per block**, not once per job;
+- the check (genesis hash equal to the built-in hash of the network, not in initial block download, tip within a few
+  blocks of the best known tip and not older than 15 minutes in 3 polls in a row, not more than 5 minutes ahead of the
+  local clock, outbound peers, indexer available) is polled **every 10 seconds** by one shared node client (the whole
+  poll is limited to 8 seconds); it is not asked once per job. A `Synced` result older than 20 seconds counts as
+  unknown, and the keeper reads it again after getting the wallet lock and right before the programs run. The node URL
+  and network of the start stay in use until a restart;
 - if the check fails, the runner starts no new run. A run that has started is not interrupted; pauses happen only
   **before a run starts** (decision D4 A).
 
-Remote proof is the monitor's daily full-node check over P2P (above). Residual gap: nobody can prove from outside
+R2 protects an honest operator. R2 is not a remote proof of a full node. Remote proof is the monitor's daily full-node check over P2P (above). Residual gap: nobody can prove from outside
 that a node verified scripts.
 
 Proof of the node identity:

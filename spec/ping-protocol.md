@@ -49,7 +49,7 @@ Answer (`answer` carries the 13 signed fields; `tip_number` and `uptime_s` are J
  "sig":"0x<128 hex>"}
 ```
 - `peer_id` and `node_version` come from the node's `local_node_info` (`node_id`, `version`).
-- `r2_state` is the real current R2 state (`Unknown, Unreachable, Degraded, Syncing, Synced`); answers are sent even when not Synced.
+- `r2_state` is the real current R2 state (`Unknown, Unreachable, Degraded, Syncing, Synced`); answers are sent even when not Synced. The monitor treats `r2_state` as the runner's own claim, not as proof.
 - `block_hash_at_height` is `get_block_hash(height)` of the node; `tip_hash` is the hash of the tip header.
   When `height` is above the node's tip the answer is still signed and sent, with `block_hash_at_height` empty (`""`):
   the monitor records "reachable, not in sync" instead of a failure.

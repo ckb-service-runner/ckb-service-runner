@@ -83,6 +83,12 @@ Two independent checks:
 
 Use both: the signature ties a file to the release key, the attestation ties it to the public source.
 
+## R2 (node check)
+
+R2 protects an honest operator from running jobs on a node that is behind or on the wrong chain: genesis hash, tip age
+and clock, best known block, peers and indexer. R2 is not a remote proof of a full node: the runner reports its own
+result, and a changed runner can report anything. Only the monitor's checks over P2P can show something from outside.
+
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.

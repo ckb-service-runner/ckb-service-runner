@@ -291,8 +291,7 @@ impl SpendWatch {
 
 /// The R2 guard's last result is Synced.
 pub fn guard_synced(st: &AppState) -> bool {
-    let node = st.node.read().unwrap_or_else(|e| e.into_inner());
-    node.report.state == R2State::Synced
+    st.r2_state() == R2State::Synced
 }
 
 /// The tip, if the R2 guard says Synced and this very client also finds its node Synced on the right chain

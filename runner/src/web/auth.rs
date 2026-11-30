@@ -535,8 +535,14 @@ impl AppState {
     }
 
     /// Takes a saved config as the running one. When the password hash is not the one in use, all sessions end.
-    pub fn adopt_config(&self, new: crate::config::Config) {
+    ///
+    /// The node URL, the network and the dashboard address stay as they were at the start: the running
+    /// node client and the open listener do not change until a restart.
+    pub fn adopt_config(&self, mut new: crate::config::Config) {
         let mut cur = self.config.write().unwrap();
+        new.node.rpc_url = cur.node.rpc_url.clone();
+        new.network = cur.network.clone();
+        new.dashboard.bind = cur.dashboard.bind.clone();
         let changed = cur.dashboard.password_hash != new.dashboard.password_hash;
         *cur = new;
         drop(cur);

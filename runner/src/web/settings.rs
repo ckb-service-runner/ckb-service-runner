@@ -48,8 +48,20 @@ fn merge(base: &mut Value, patch: Value) {
     }
 }
 
+/// The saved settings: the live config, but with the values that only change at a restart (node URL,
+/// network, dashboard address) as saved in the file. Those fields are marked "restart required" by the page.
+pub fn saved_view(s: &AppState) -> Config {
+    let mut c = s.config.read().unwrap().clone();
+    if let Ok(file) = Config::load_unvalidated(&s.config_path) {
+        c.node.rpc_url = file.node.rpc_url;
+        c.network = file.network;
+        c.dashboard.bind = file.dashboard.bind;
+    }
+    c
+}
+
 pub async fn get(State(s): St) -> Json<Value> {
-    Json(public_json(&s.config.read().unwrap()))
+    Json(public_json(&saved_view(&s)))
 }
 
 pub async fn put(

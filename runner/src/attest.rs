@@ -223,20 +223,30 @@ pub async fn request(
     service_pubkey: &str,
     stake: &str,
 ) -> Result<Value, String> {
+    // The node must be synced (R2) before an attestation is asked for.
+    let polled = crate::node::poll(&RpcClient::new(&cfg.node.rpc_url), &cfg.network).await;
+    if polled.report.state != crate::node::r2::R2State::Synced {
+        let why = polled
+            .report
+            .reasons
+            .first()
+            .map(|r| format!(": {}", crate::logs::clean(r, 200)))
+            .unwrap_or_default();
+        return Err(format!(
+            "the node is not synced (R2: {}){why}",
+            polled.report.state.as_str()
+        ));
+    }
+    let peer_id = polled
+        .snap
+        .node_id
+        .clone()
+        .ok_or("the node reported no node_id")?;
+
     let first = cfg.monitors().into_iter().next().ok_or("no monitor configured")?;
     let base = first.url.trim_end_matches('/');
     let monitor = parse_pubkey(&first.pubkey).map_err(|e| format!("monitor key: {e}"))?;
     let registry_type_hash = crate::chain::registry_type_hash(cfg)?;
-
-    let info = RpcClient::new(&cfg.node.rpc_url)
-        .call("local_node_info", json!([]))
-        .await
-        .map_err(|e| format!("cannot reach the node: {e}"))?;
-    let peer_id = info
-        .get("node_id")
-        .and_then(Value::as_str)
-        .ok_or("the node reported no node_id")?
-        .to_string();
 
     let binding_sig = proto::sign(
         service_key,
@@ -429,5 +439,45 @@ mod tests {
         short["signature"] = json!("0x00");
         assert!(run_check(&short, &pk).unwrap_err().contains("monitor key"));
         assert!(run_check(&Value::Null, &pk).is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_attest_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_p8_9_attest_request_needs_synced() {
+        // A node in initial block download that answers everything else normally.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(q): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let r = match q["method"].as_str().unwrap_or("") {
+                        "get_blockchain_info" => json!({"chain": "ckb_testnet", "is_initial_block_download": true}),
+                        "sync_state" => json!({"ibd": true, "best_known_block_number": "0x3e8"}),
+                        "get_tip_header" => json!({"number": "0x3e8", "hash": "0xab", "epoch": "0x1",
+                            "timestamp": format!("0x{:x}", crate::node::r2::now_ms())}),
+                        "get_block_hash" => json!(crate::node::r2::GENESIS_TESTNET),
+                        "local_node_info" => json!({"version": "0.210.0", "node_id": "QmNode"}),
+                        _ => Value::Null,
+                    };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": r}))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let mut cfg = Config::default();
+        cfg.node.rpc_url = url;
+        let sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let err = request(&cfg, &sk, "0x02", &format!("0x{}:3", "5a".repeat(32))).await.unwrap_err();
+        assert!(err.contains("not synced"), "{err}");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 }

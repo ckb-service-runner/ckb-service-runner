@@ -3,7 +3,7 @@
 mod auth;
 mod operator;
 mod routes;
-mod settings;
+pub(crate) mod settings;
 #[cfg(test)]
 mod test_support;
 

@@ -401,9 +401,12 @@ impl World {
         Ok(match m {
             "get_blockchain_info" => json!({"chain": self.chain, "is_initial_block_download": self.ibd}),
             "get_tip_header" => json!({"number": hex(self.tip), "hash": hx([0xab; 32]),
-                                       "epoch": "0x7080018000001", "timestamp": hex(CLOCK)}),
+                                       "epoch": "0x7080018000001", "timestamp": hex(crate::node::r2::now_ms())}),
             "get_tip_block_number" => hex(self.tip),
             "get_block_hash" => match crate::node::rpc::hex_u64(&p[0]).unwrap() {
+                0 if crate::node::r2::expected_genesis(&self.chain).is_some() => {
+                    json!(crate::node::r2::expected_genesis(&self.chain))
+                }
                 n if n <= self.tip => json!(self.main_block(n)),
                 _ => Value::Null,
             },
@@ -508,6 +511,7 @@ pub fn make_state(dir: &std::path::Path, cfg: Config) -> Arc<AppState> {
     let id = crate::identity::Identity::load_or_create(dir).unwrap();
     let p2p_key = crate::identity::ConfiguredP2pKey::load("");
     let identity_status = RwLock::new(p2p_key.status(None));
+    let node_client = Arc::new(crate::node::NodeClient::new(&cfg.node.rpc_url, &cfg.network));
     Arc::new(AppState {
         config: RwLock::new(cfg),
         config_path: dir.join("csr.toml"),
@@ -519,6 +523,7 @@ pub fn make_state(dir: &std::path::Path, cfg: Config) -> Arc<AppState> {
         ping_nonces: Mutex::new(Default::default()),
         db: crate::db::Db::open_memory(),
         set_log_level: Box::new(|_| {}),
+        node_client,
         node: RwLock::new(synced()),
         peer_id: RwLock::new(None),
         resources: RwLock::new(None),
