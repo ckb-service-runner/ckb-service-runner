@@ -81,7 +81,7 @@ async fn live(rpc: &RpcClient, outpoint: &str) -> Result<VerifiedCell, String> {
     if r["status"] != "live" {
         return Err(format!("{outpoint} is not a live cell"));
     }
-    presign::verify(rpc, &point(outpoint)?).await
+    Ok(presign::verify(rpc, &point(outpoint)?).await?)
 }
 
 /// Plain cells (no type script, no data) of exactly the publisher's lock; other cells are dropped.

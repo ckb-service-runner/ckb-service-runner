@@ -144,12 +144,25 @@ fn elf(code: &[u32], data: &[u8]) -> Vec<u8> {
 
 /// Job data with the trigger `OnDemand` and an empty payload.
 pub fn job_data(tip: u64, max_fee: u64, max_cycles: u64, expiry: u64, refund: &Script, runs: u32) -> Vec<u8> {
+    job_data_with(tip, max_fee, max_cycles, expiry, refund, runs, &[])
+}
+
+/// As `job_data`, with a payload.
+pub fn job_data_with(
+    tip: u64,
+    max_fee: u64,
+    max_cycles: u64,
+    expiry: u64,
+    refund: &Script,
+    runs: u32,
+    payload: &[u8],
+) -> Vec<u8> {
     let fields: [Vec<u8>; 8] = [
         vec![0, 0, 0, 0, 4, 0, 0, 0],
         tip.to_le_bytes().to_vec(),
         max_fee.to_le_bytes().to_vec(),
         max_cycles.to_le_bytes().to_vec(),
-        0u32.to_le_bytes().to_vec(),
+        [&(payload.len() as u32).to_le_bytes(), payload].concat(),
         expiry.to_le_bytes().to_vec(),
         refund.calc_script_hash().as_slice().to_vec(),
         runs.to_le_bytes().to_vec(),
@@ -184,6 +197,10 @@ pub struct World {
     pub indexer_tip: Option<u64>,
     /// How long the node waits before it answers these methods.
     pub delay: HashMap<String, std::time::Duration>,
+    /// These methods fail with HTTP 500, as if the node could not be reached.
+    pub down: std::collections::HashSet<String>,
+    /// The node's error message for `send_transaction`.
+    pub refuse: Option<String>,
 }
 
 impl World {
@@ -201,6 +218,8 @@ impl World {
             data_calls: 0,
             indexer_tip: None,
             delay: HashMap::new(),
+            down: Default::default(),
+            refuse: None,
         }
     }
 
@@ -210,7 +229,13 @@ impl World {
         let parent = OutPoint::new_builder()
             .tx_hash(ckb_types::packed::Byte32::from_slice(&rand::random::<[u8; 32]>()).unwrap())
             .build();
-        let mut b = TransactionBuilder::default().input(CellInput::new(parent, 0));
+        self.create_from(&[parent], outputs)
+    }
+
+    /// As `create`, spending these cells.
+    pub fn create_from(&mut self, spent: &[OutPoint], outputs: &[(CellOutput, Vec<u8>)]) -> String {
+        let inputs = spent.iter().map(|p| CellInput::new(p.clone(), 0));
+        let mut b = TransactionBuilder::default().inputs(inputs);
         for (o, d) in outputs {
             b = b.output(o.clone()).output_data(Bytes::from(d.clone()).pack());
         }
@@ -279,7 +304,14 @@ impl World {
             "local_node_info" => json!({"version": "0.210.0", "node_id": "QmPeer"}),
             "get_peers" => json!([{"is_outbound": true}]),
             "tx_pool_info" => json!({"pending": "0x0", "proposed": "0x0"}),
-            "get_cells" => json!({"objects": self.search(&p[0]), "last_cursor": "0x"}),
+            "get_cells" => {
+                // The cursor is the number of cells already returned.
+                let number = crate::node::rpc::hex_u64;
+                let (limit, from) = (number(&p[2]).unwrap(), number(&p[3]).unwrap_or(0));
+                let all = self.search(&p[0]).into_iter();
+                let page: Vec<Value> = all.skip(from as usize).take(limit as usize).collect();
+                json!({"last_cursor": hex(from + page.len() as u64), "objects": page})
+            }
             "get_live_cell" => {
                 self.data_calls += usize::from(p[1] == true);
                 let i = crate::node::rpc::hex_u64(&p[0]["index"]).unwrap();
@@ -296,6 +328,7 @@ impl World {
                 .get(p[0].as_str().unwrap())
                 .cloned()
                 .unwrap_or(json!({"transaction": null, "tx_status": {"status": "unknown"}})),
+            "send_transaction" if self.refuse.is_some() => return Err(self.refuse.clone().unwrap()),
             "send_transaction" => {
                 self.sent.push(p[0].clone());
                 let t: ckb_jsonrpc_types::Transaction = serde_json::from_value(p[0].clone()).unwrap();
@@ -315,15 +348,18 @@ async fn serve(w: Arc<Mutex<World>>) -> String {
             let w = w.clone();
             async move {
                 let method = q["method"].as_str().unwrap();
+                if w.lock().unwrap().down.contains(method) {
+                    return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                }
                 let r = w.lock().unwrap().answer(method, &q["params"]);
                 let delay = w.lock().unwrap().delay.get(method).copied();
                 if let Some(d) = delay {
                     tokio::time::sleep(d).await;
                 }
-                axum::Json(match r {
+                Ok(axum::Json(match r {
                     Ok(r) => json!({"jsonrpc": "2.0", "id": 1, "result": r}),
                     Err(e) => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": e}}),
-                })
+                }))
             }
         }),
     );

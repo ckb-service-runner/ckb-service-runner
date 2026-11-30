@@ -10,6 +10,14 @@ const KEEP_SECONDS: i64 = 24 * 3600;
 /// A job cell whose runs were interrupted this often (the runner ended while they were active) is not tried again.
 pub const MAX_INTERRUPTED_STARTS: u32 = 3;
 
+/// A service with this many failed runs within `FAILED_RUNS_WINDOW` blocks is skipped for as many blocks.
+pub const MAX_FAILED_RUNS: usize = 6;
+pub const FAILED_RUNS_WINDOW: u64 = 100;
+
+/// Bounds of the stored refund locks: their number, and their age in seconds.
+const MAX_REFUND_LOCKS: i64 = 1024;
+const REFUND_LOCK_SECONDS: i64 = 30 * 86400;
+
 /// States in which a run is still active or waiting; every other state ends its open start.
 const UNFINISHED: [&str; 6] = ["Discovered", "Queued", "Scheduled", "Paused", "Running", "Completed"];
 
@@ -155,6 +163,18 @@ pub struct JobCellRow {
     pub reason: Option<String>,
 }
 
+fn job_cell_row(r: &rusqlite::Row) -> rusqlite::Result<JobCellRow> {
+    Ok(JobCellRow {
+        outpoint: r.get(0)?,
+        code_hash: r.get(1)?,
+        tip_shannons: r.get::<_, i64>(2)? as u64,
+        max_cycles: r.get::<_, i64>(3)? as u64,
+        trigger: r.get(4)?,
+        state: r.get(5)?,
+        reason: r.get(6)?,
+    })
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db, String> {
         let conn = Connection::open(path).map_err(|e| format!("cannot open database: {e}"))?;
@@ -257,6 +277,27 @@ impl Db {
                 .map_err(|e| format!("cannot migrate database: {e}"))?;
             }
         }
+        // `ended` = the job cell is not tried again. `failed_block` = the block at which the run failed, if
+        // it counts for `failing_services`.
+        for (col, kind) in [("ended", "INTEGER NOT NULL DEFAULT 0"), ("failed_block", "INTEGER")] {
+            if conn
+                .prepare(&format!("SELECT {col} FROM job_runs LIMIT 0"))
+                .is_err()
+            {
+                conn.execute_batch(&format!("ALTER TABLE job_runs ADD COLUMN {col} {kind}"))
+                    .map_err(|e| format!("cannot migrate database: {e}"))?;
+            }
+        }
+        // The refund locks were in `settings` before, without a limit.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS refund_locks (
+                 lock_hash TEXT PRIMARY KEY,
+                 script TEXT NOT NULL,
+                 t INTEGER NOT NULL
+             );
+             DELETE FROM settings WHERE key LIKE 'refund!_lock:%' ESCAPE '!';",
+        )
+        .map_err(|e| format!("cannot initialise database: {e}"))?;
         // Added with the service catalog.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS catalog (
@@ -603,17 +644,23 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map([], |r| {
-                Ok(JobCellRow {
-                    outpoint: r.get(0)?,
-                    code_hash: r.get(1)?,
-                    tip_shannons: r.get::<_, i64>(2)? as u64,
-                    max_cycles: r.get::<_, i64>(3)? as u64,
-                    trigger: r.get(4)?,
-                    state: r.get(5)?,
-                    reason: r.get(6)?,
-                })
-            })
+            .query_map([], job_cell_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// The excluded job cells of the approved services (best tips first, at most `limit`).
+    pub fn job_cells_not_run(&self, limit: u32) -> Result<Vec<JobCellRow>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT outpoint, code_hash, tip_shannons, max_cycles, trigger, state, reason FROM job_cells
+                 WHERE reason IS NOT NULL AND reason != 'not_allowlisted'
+                 ORDER BY tip_shannons DESC, outpoint LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([limit], job_cell_row)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
@@ -801,6 +848,95 @@ impl Db {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Records that a run failed at `block`; with `ended` its job cell is not tried again.
+    pub fn record_failure(&self, id: i64, block: u64, ended: bool) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE job_runs SET failed_block = ?2, ended = ?3 WHERE id = ?1",
+            params![id, block as i64, ended],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// Ends the job cell of a run that was not started: it is not tried again, but no failed run is counted.
+    pub fn end_job(&self, id: i64) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE job_runs SET ended = 1 WHERE id = ?1", params![id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The job cells that are not tried again after a permanent error.
+    pub fn ended_jobs(&self) -> Result<std::collections::HashSet<String>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT DISTINCT outpoint FROM job_runs WHERE ended = 1")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// The services (lowercase IDs) that are skipped at block `tip`: `MAX_FAILED_RUNS` of their runs failed
+    /// within `FAILED_RUNS_WINDOW` blocks, and the last of these fewer than that many blocks ago.
+    pub fn failing_services(&self, tip: u64) -> Result<std::collections::HashSet<String>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT code_hash, failed_block FROM job_runs WHERE failed_block > ?1
+                 ORDER BY failed_block",
+            )
+            .map_err(|e| e.to_string())?;
+        let from = tip.saturating_sub(2 * FAILED_RUNS_WINDOW) as i64;
+        let rows = st
+            .query_map([from], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+            .map_err(|e| e.to_string())?;
+        let mut blocks = std::collections::HashMap::<String, Vec<u64>>::new();
+        for row in rows {
+            let (service, block) = row.map_err(|e| e.to_string())?;
+            blocks.entry(service.to_ascii_lowercase()).or_default().push(block);
+        }
+        blocks.retain(|_, b| {
+            b.windows(MAX_FAILED_RUNS).any(|w| {
+                let last = w[MAX_FAILED_RUNS - 1];
+                last - w[0] < FAILED_RUNS_WINDOW && tip < last.saturating_add(FAILED_RUNS_WINDOW)
+            })
+        });
+        Ok(blocks.into_keys().collect())
+    }
+
+    /// The stored script (hex) of a refund lock hash, unless it is too old.
+    pub fn refund_lock(&self, lock_hash: &str, now: i64) -> Result<Option<String>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT script FROM refund_locks WHERE lock_hash = ?1 AND t > ?2")
+            .map_err(|e| e.to_string())?;
+        let mut rows = st
+            .query_map(params![lock_hash, now - REFUND_LOCK_SECONDS], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.next().transpose().map_err(|e| e.to_string())
+    }
+
+    /// Stores a refund lock and removes the oldest ones above the limit.
+    pub fn put_refund_lock(&self, lock_hash: &str, script: &str, now: i64) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO refund_locks (lock_hash, script, t) VALUES (?1, ?2, ?3)",
+            params![lock_hash, script, now],
+        )
+        .and_then(|_| {
+            c.execute(
+                "DELETE FROM refund_locks WHERE t <= ?1 OR lock_hash NOT IN
+                 (SELECT lock_hash FROM refund_locks ORDER BY t DESC, rowid DESC LIMIT ?2)",
+                params![now - REFUND_LOCK_SECONDS, MAX_REFUND_LOCKS],
+            )
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
 
     /// Counts a start of a run. Stored before the work begins, so it stays if the runner ends during it.

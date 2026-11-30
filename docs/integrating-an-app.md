@@ -79,6 +79,12 @@ deadline before pledges can be released or refunded; today a keeper bot does it.
 
 ## Failure modes
 
+- **The job cannot be settled:** runners check this before they run a job (`spec/job-cell-standard.md`, "Before a
+  run"). Fund the job cell with at least `minJobCapacity`, keep the payload at or below 65,536 bytes, set
+  `maxFeeShannons` high enough for the whole transaction, and set `expiryBlock` well more than 30 blocks ahead.
+  Create the job in a transaction that has the refund lock on an output or a spent cell, such as the change cell.
+  A repeating job needs this too. A runner that has not seen the job before reads at most 16 transactions to find
+  the refund lock, so after about 14 runs it may no longer find it.
 - **No runner approved the service:** the job is never run. After `expiry_block` the owner of `refund_lock_hash`
   can reclaim; without that the capacity stays parked.
 - **Refund after `expiry_block`:** only a transaction with an input whose lock hash is `refund_lock_hash`, and

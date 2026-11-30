@@ -266,12 +266,44 @@ on-chain rules above.
 | `Submitting` | transaction sent, waits for commit | `Settled`, `Rejected`, `Lost` |
 | `Settled` | transaction committed | final |
 | `Lost` | the job cell was spent by someone else | final |
-| `Expired` | the job reached its expiry before it ran | final |
-| `Failed` | execution or transaction building failed | final for this run |
+| `Expired` | the job reached its expiry, or the margin before it, before it ran | final |
+| `Failed` | execution or transaction building failed, or a waiting job cannot be settled | final for this run |
 | `Rejected` | the node refused or dropped the transaction while the job cell is live | final for this run |
 
-**Attempts.** A job cell gets at most three runs. `Failed` and `Rejected` runs count; after the third the
-job cell is not tried again.
+**Before a run.** A job is run only if it can be settled. The runner checks, in this order:
+
+1. The service is approved. `tip + expiry_margin < expiry_block` (`runtime.expiry_margin`, default 30 blocks,
+   minimum 10). Creators should set `expiry_block` well beyond this margin.
+2. The trigger has a valid `since`: 56-bit values, and for `AtEpoch` an index below the length (or length 0).
+3. The payload has at most **65,536 bytes** (`JOB_PAYLOAD_MAX`).
+4. The capacity is at least the occupied capacity + `remaining_runs × (tip + max_fee_shannons)`, as for the
+   creation (§3). `minJobCapacity` of the SDK is enough.
+5. The trigger is due, and `max_cycles`, the tip rate and the service's recent failures are acceptable (below).
+6. A **trial settlement** without a skeleton can be built from verified cells. The job lock has exactly the 32-byte
+   args of this deployment. The refund lock is found: a script of at most 4,096 bytes in the outputs or spent cells
+   of the creating transaction, or of the transactions of earlier runs, with at most 16 transactions read. This
+   holds for every run, not only the last one. After tip and `max_fee_shannons` the capacity still covers the
+   output the run leaves (the recreated job or the refund cell). The fee is at most `max_fee_shannons`.
+7. The watched cell, if any, is consumed. Only jobs that pass all the other checks are watched, with at most 32
+   requests for watched cells per block, taking turns.
+
+The expiry margin is checked again directly before each run starts; a job that is too late becomes `Expired`. Found
+refund locks are stored for up to 30 days (at most 1,024). The result of a trial settlement is kept in memory: 10
+minutes when the job is refused, 2 minutes when the node gives no answer. The jobs page shows the reason for each
+job of an approved service that is not run. The margin makes a refund before the settlement much less likely, but
+cannot rule it out. Work done before the settlement is unpaid if the settlement fails.
+
+**Order.** Jobs are ordered by `tip / max(max_cycles, min_job_cycles)` (`runtime.min_job_cycles`, default
+1,000,000). If all jobs of a batch are of one service and a job of another service waits, that job gets the last
+place. With one place the services take turns. A service with 6 failed runs within 100 blocks is skipped until 100
+blocks after the sixth.
+
+**Attempts.** Only a temporary failure is tried again, with at most three runs per job cell. Temporary means: the
+node cannot be reached, does not answer in time or its indexer is behind; the service was revoked or disabled; a
+transaction that was sent is not committed; or the whole batch was aborted. After any other failure the job cell is
+not tried again by this runner: for example a service error, all cycles or the wall time used, an invalid skeleton,
+or a transaction the node refuses. Those runs and sent transactions that are not committed count as failed runs
+of the service; the other temporary failures do not.
 
 **Give-up timers.** A submitted transaction that the node no longer knows is given up after 30 blocks; a
 transaction still pending is given up after 500 blocks. A runner wallet sweep that is still pending is
@@ -296,7 +328,8 @@ The service's stored data is kept.
 `Running`, `Completed` or `Scheduled` become `Failed` (one attempt each), so the next batch can start.
 
 **Attestation.** No run starts while the runner's registry attestation is expired (its `expiry_ms` is not
-after the chain clock of the config cell). The runs stay waiting and the jobs page shows the reason.
+after the chain clock of the config cell). The same holds without a registration or a runner wallet cell. The jobs
+stay waiting and the jobs page shows "This runner cannot settle jobs now"; the log has the details.
 
 **Pause rule.** The R2 and resource holds pause only runs that have not started yet. A run that has
 started finishes, within `max_job_wall_seconds`. This does not apply to a service that is revoked or disabled

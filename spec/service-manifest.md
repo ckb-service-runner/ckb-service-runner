@@ -59,6 +59,9 @@ Every output of the group (at most one) must hold valid data; then, by case:
    `version`, `description`, `url`, `source`, `language`, `min_csr` and `deprecated` may change.
 5. **Destruction** (input, no output): allowed; the lock authorises it.
 
+The lock of a manifest cell is the **manifest publisher**. It does not prove who wrote the code, and a public binary can
+have manifests of several publishers with the same service ID. CSR shows the address as not verified.
+
 ### 3.1 Error codes
 
 | code | meaning |

@@ -12,8 +12,9 @@
 use crate::app::AppState;
 use crate::chain::{Chain, RunJob};
 use crate::config::Config;
+use crate::failure::Failure;
 use crate::db::{JobRun, Settlement, MAX_INTERRUPTED_STARTS};
-use crate::jobs::{self, Job, Plan, Trigger};
+use crate::jobs::{self, Exclusion, Job, Plan, Trigger};
 use crate::runtime::host::{ChainAccess, ChainError, HostState, MAX_QUERY_RESULTS};
 use crate::runtime::vtx::{ckb_hash, VirtualTx};
 use crate::runtime::{self, Limits, Status};
@@ -45,7 +46,8 @@ const PENDING: [&str; 4] = [DISCOVERED, QUEUED, SCHEDULED, PAUSED];
 const BLOCKING: [&str; 10] = [
     DISCOVERED, QUEUED, SCHEDULED, PAUSED, RUNNING, COMPLETED, SUBMITTING, SETTLED, LOST, EXPIRED,
 ];
-/// A job cell whose runs failed or were rejected this often is not tried again.
+/// A job cell whose runs failed or were rejected this often is not tried again. After an error that will not
+/// change it is not tried again at all.
 const MAX_ATTEMPTS: usize = 3;
 /// A submitted transaction the node no longer knows is given up after this many blocks.
 const UNKNOWN_AFTER_BLOCKS: u64 = 30;
@@ -56,6 +58,23 @@ const PENDING_AFTER_BLOCKS: u64 = 500;
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the approval of the services with active runs is checked.
 const APPROVAL_POLL: Duration = Duration::from_millis(250);
+
+/// Trial settlements per block that need node requests: for the jobs in order of their tip rate, for jobs of
+/// another service (its place in the batch), and for jobs that wait for a watched cell.
+const CHECKS_BY_RATE: usize = 24;
+const CHECKS_OTHER_SERVICE: usize = 8;
+const CHECKS_WATCHED: usize = 8;
+/// Time limit for one trial settlement, and after which no new one starts in this block.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const CHECKS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the outcome of a trial settlement is kept: accepted, refused, or the node gave no answer.
+const ACCEPTED_FOR: Duration = Duration::from_secs(3600);
+const REFUSED_FOR: Duration = Duration::from_secs(600);
+const NO_ANSWER_FOR: Duration = Duration::from_secs(120);
+/// The most outcomes that are kept.
+const MAX_VERDICTS: usize = 4096;
+/// Checks of watched cells per block.
+const WATCH_CHECKS: usize = 32;
 
 /// The `since` of the job input that proves the trigger (`job-cell-standard.md` §2).
 pub fn since_for(trigger: &Trigger) -> u64 {
@@ -87,19 +106,21 @@ impl NodeAccess {
     fn wait<T>(
         &self,
         deadline: Option<Instant>,
-        work: impl Future<Output = Result<T, String>>,
+        work: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, ChainError> {
         self.handle
             .block_on(async {
                 match deadline {
                     Some(d) => tokio::time::timeout_at(d.into(), work)
                         .await
-                        .map_err(|_| ChainError::Deadline)
-                        .map(|r| r.map_err(ChainError::Failed)),
-                    None => Ok(work.await.map_err(ChainError::Failed)),
+                        .map_err(|_| ChainError::Deadline),
+                    None => Ok(work.await),
                 }
+            })?
+            .map_err(|f| match f.temporary {
+                true => ChainError::Unavailable(f.text),
+                false => ChainError::Failed(f.text),
             })
-            .and_then(|r| r)
     }
 }
 
@@ -184,7 +205,64 @@ type Hook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 struct Executed {
     run_id: i64,
     job: Job,
-    outcome: Result<(runtime::Outcome, Option<Vec<u8>>), String>,
+    outcome: Result<Ran, NotRun>,
+}
+
+struct Ran {
+    outcome: runtime::Outcome,
+    skeleton: Option<Vec<u8>>,
+    /// A node call of the service failed because the node cannot be reached or is behind.
+    node_unavailable: bool,
+}
+
+/// Why a run has no outcome.
+enum NotRun {
+    Failed(Failure),
+    /// The job has come too close to its expiry.
+    ExpiresTooSoon(String),
+}
+
+impl<T: Into<Failure>> From<T> for NotRun {
+    fn from(f: T) -> NotRun {
+        NotRun::Failed(f.into())
+    }
+}
+
+/// The outcome of a job's trial settlement: its refund lock, or why the job is not run.
+struct Verdict {
+    result: Result<packed::Script, Exclusion>,
+    until: Instant,
+}
+
+/// The trial settlements of one block that may still make node requests.
+struct Checks {
+    left: usize,
+    end: Instant,
+}
+
+/// A job that may still be run, with its waiting run if it has one.
+type Open = (Option<JobRun>, Job);
+
+/// The parts of a run transaction that come from the job.
+fn run_job(
+    job: &Job,
+    data: Option<&Vec<u8>>,
+    refund_lock: Option<packed::Script>,
+    skeleton: Option<packed::Transaction>,
+) -> Result<RunJob, String> {
+    Ok(RunJob {
+        outpoint: job.outpoint.clone(),
+        service_code_hash: hex::decode(job.code_hash.trim_start_matches("0x"))
+            .map_err(|_| "bad code hash")?,
+        capacity: job.capacity,
+        data: data.cloned().ok_or("the job cell is gone")?,
+        since: since_for(&job.trigger),
+        tip_shannons: job.tip_shannons,
+        max_fee_shannons: job.max_fee_shannons,
+        remaining_runs: job.remaining_runs,
+        refund_lock,
+        skeleton,
+    })
 }
 
 /// What a run of a service needs: the program, the data cells (cell deps) and the script args.
@@ -240,6 +318,14 @@ pub struct Keeper {
     chain: Arc<Chain>,
     /// Service programs by service ID (verified against it).
     code: HashMap<String, Vec<u8>>,
+    /// Outcomes of the trial settlements by job cell.
+    verdicts: HashMap<String, Verdict>,
+    /// The block of the last checks of watched cells, their number, and the last cell checked.
+    watch_block: u64,
+    watch_count: usize,
+    watch_last: String,
+    /// The service of the first run of the last batch.
+    last_service: String,
     #[cfg(test)]
     hook: Option<Hook>,
 }
@@ -248,7 +334,7 @@ fn hex_of(b: &[u8]) -> String {
     format!("0x{}", hex::encode(b))
 }
 
-fn new_run(j: &Job) -> JobRun {
+fn new_run(j: &Job, min_cycles: u64) -> JobRun {
     JobRun {
         id: 0,
         outpoint: j.outpoint.clone(),
@@ -256,7 +342,7 @@ fn new_run(j: &Job) -> JobRun {
         trigger: j.trigger_label(),
         tip_shannons: j.tip_shannons,
         max_cycles: j.max_cycles,
-        tip_rate: j.tip_rate(),
+        tip_rate: j.tip_rate(min_cycles),
         state: DISCOVERED.into(),
         cycles: None,
         result_tx: None,
@@ -272,6 +358,11 @@ impl Keeper {
         Keeper {
             chain: Arc::new(chain),
             code: HashMap::new(),
+            verdicts: HashMap::new(),
+            watch_block: 0,
+            watch_count: 0,
+            watch_last: String::new(),
+            last_service: String::new(),
             #[cfg(test)]
             hook: None,
         }
@@ -302,35 +393,72 @@ impl Keeper {
             .map(|r| (r.outpoint.clone(), r.data.clone()))
             .collect();
         let decoded: Vec<Job> = raws.iter().filter_map(jobs::decode).collect();
-        let dead = self.watch(st, &decoded, tip.number).await?;
-        let plan = jobs::select(cfg, &jobs::allowlist(&st.db, cfg)?, &tip, &dead, decoded);
+        let dead = known_dead(st, &decoded, tip.number)?;
+        let failing = st.db.failing_services(tip.number)?;
+        let allow = jobs::allowlist(&st.db, cfg)?;
+        let mut plan = jobs::select(cfg, &allow, &tip, &dead, &failing, decoded);
+        let now = Instant::now();
+        self.verdicts
+            .retain(|op, v| v.until > now && data.contains_key(op));
+        let refused = self
+            .verdicts
+            .iter()
+            .filter_map(|(op, v)| Some((op.clone(), v.result.as_ref().err().copied()?)))
+            .collect();
+        plan.exclude(&refused);
         jobs::store(&st.db, &plan)?;
         self.reconcile(st, &plan, &data, complete)?;
-        let summary = format!(
-            "block {}: {} eligible job(s), {} excluded",
-            tip.number,
-            plan.selected.len(),
-            plan.excluded.len()
-        );
         // One batch at a time: its transactions chain on each other's runner wallet output.
         if !st.db.runs_in(&[RUNNING, COMPLETED, SUBMITTING])?.is_empty() {
-            return Ok(summary);
+            return Ok(summary(&plan));
         }
-        let batch = self.queue(st, &plan)?;
+        // Checks that need the node, only for jobs that pass all the other rules.
+        let waiting = plan.excluded.iter().filter(|(_, r)| *r == Exclusion::WaitingForCell);
+        let waiting: Vec<Job> = waiting.map(|(j, _)| j.clone()).collect();
+        let waiting: Vec<Job> = open_jobs(st, &waiting)?.into_iter().map(|(_, j)| j).collect();
+        let mut open = open_jobs(st, &plan.selected)?;
+        if open.is_empty() && waiting.is_empty() {
+            return Ok(summary(&plan));
+        }
+        // Without a registration paying into the runner wallet, or a wallet cell, nothing can be
+        // settled: do not run.
+        let ctx = match (self.chain.run_context().await, &hold) {
+            (Ok(c), _) => c,
+            (Err(_), Some(why)) => {
+                pause(st, open.iter().filter_map(|(r, _)| r.as_ref()), why)?;
+                return Ok(format!("{}; held: {why}", summary(&plan)));
+            }
+            (Err(e), None) => {
+                let all = open.iter().map(|(_, j)| j).chain(&waiting);
+                plan.exclude(&all.map(|j| (j.outpoint.clone(), Exclusion::RunnerNotReady)).collect());
+                jobs::store(&st.db, &plan)?;
+                return Err(e);
+            }
+        };
+        let mut reasons = HashMap::new();
+        let end = now + CHECKS_TIMEOUT;
+        let consumed = self
+            .watch(st, &ctx, &waiting, &data, tip.number, end, &mut reasons)
+            .await?;
+        if !consumed.is_empty() {
+            plan.cells_consumed(&consumed);
+            open = open_jobs(st, &plan.selected)?;
+        }
+        let cap = plan.capacity as usize;
+        let picked = self.pick(st, &ctx, open, cap, &data, end, &mut reasons).await?;
+        plan.exclude(&reasons);
+        jobs::store(&st.db, &plan)?;
+        self.reconcile(st, &plan, &data, complete)?;
+        let summary = summary(&plan);
+        let batch = self.queue(st, picked, plan.min_cycles)?;
         if batch.is_empty() {
             return Ok(summary);
         }
         if let Some(why) = hold {
-            for (r, _) in &batch {
-                if r.state != PAUSED {
-                    st.db.set_run_state(r.id, PAUSED, Some(&why))?;
-                }
-            }
+            pause(st, batch.iter().map(|(r, _)| r), &why)?;
             return Ok(format!("{summary}; held: {why}"));
         }
-        // Without a registration paying into the runner wallet, or a wallet cell, nothing can be
-        // settled: do not run.
-        let ctx = self.chain.run_context().await?;
+        self.last_service = batch[0].1.code_hash.clone();
         let sent = match self.execute(st, cfg, batch, &tip).await {
             Ok(executed) => {
                 self.submit(st, ctx, executed, &data, tip.number).await
@@ -353,60 +481,228 @@ impl Keeper {
         self.track(st, tip.number).await
     }
 
-    /// Checks the cells watched by the job cells seen (`chain::cell_consumed` per out point); the
-    /// consumed ones are remembered. Live cells and RPC errors mean "not yet". Returns the
-    /// known consumed out points.
-    async fn watch(&self, st: &AppState, seen: &[Job], tip: u64) -> Result<HashSet<[u8; 36]>, String> {
-        let watched: HashSet<[u8; 36]> = seen
-            .iter()
-            .filter(|j| j.trigger == Trigger::OnDemand)
-            .filter_map(|j| jobs::watch_outpoint(&j.payload))
-            .collect();
-        let mut dead = st.db.watched_dead_blocks()?;
-        for op in &watched {
-            let key = jobs::outpoint_str(op);
-            if !dead.contains_key(&key) && self.chain.is_dead(&key).await.unwrap_or(false) {
-                st.db.mark_watched_dead(&key, tip)?;
-                dead.insert(key, tip);
-            }
+    /// The refund lock of a job: stored by its hash, or searched around the job cell.
+    async fn refund_lock(&self, st: &AppState, job: &Job) -> Result<Option<packed::Script>, Failure> {
+        let key = hex::encode(&job.refund_lock_hash);
+        let now = crate::run::now();
+        let stored = st.db.refund_lock(&key, now)?;
+        let found = match stored
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| packed::Script::from_slice(&b).ok())
+            .filter(|s| s.calc_script_hash().as_slice() == job.refund_lock_hash)
+        {
+            Some(s) => Some(s),
+            None => self.chain.find_lock(&job.outpoint, &job.refund_lock_hash).await?,
+        };
+        if let Some(s) = &found {
+            // Also when it was stored: a lock in use stays.
+            st.db.put_refund_lock(&key, &hex::encode(s.as_slice()), now)?;
         }
-        let keep: HashSet<String> = watched.iter().map(jobs::outpoint_str).collect();
-        st.db.forget_watched(&keep, tip.saturating_sub(1000))?;
-        Ok(dead.keys().filter_map(|k| jobs::outpoint_bytes(k)).collect())
+        Ok(found)
     }
 
-    /// Creates runs for newly selected jobs and returns the next batch (best tip rate first).
-    fn queue(&self, st: &AppState, plan: &Plan) -> Result<Vec<(JobRun, Job)>, String> {
-        let cfg_cap = plan.capacity as usize;
-        let runs = st.db.runs()?;
-        let mut batch = Vec::new();
-        for j in &plan.selected {
-            let mine: Vec<&JobRun> = runs.iter().filter(|r| r.outpoint == j.outpoint).collect();
-            let pending = mine.iter().find(|r| PENDING.contains(&r.state.as_str()));
-            let run = match pending {
-                Some(r) => (*r).clone(),
-                None => {
-                    if mine.iter().any(|r| BLOCKING.contains(&r.state.as_str()))
-                        || mine.len() >= MAX_ATTEMPTS
-                        || st.db.interrupted_starts(&j.outpoint)? >= MAX_INTERRUPTED_STARTS
-                    {
-                        continue;
+    async fn trial(
+        &self,
+        st: &AppState,
+        ctx: &crate::chain::RunContext,
+        job: &Job,
+        data: Option<&Vec<u8>>,
+    ) -> Result<packed::Script, Exclusion> {
+        let lock = match self.refund_lock(st, job).await {
+            Ok(Some(l)) => l,
+            Ok(None) => return Err(Exclusion::RefundLockUnknown),
+            Err(f) => {
+                let text = crate::presign::printable(&f);
+                tracing::warn!("job {}: looking for the refund lock failed: {text}", job.outpoint);
+                return Err(Exclusion::CheckFailed);
+            }
+        };
+        let run = run_job(job, data, Some(lock.clone()), None).map_err(|_| Exclusion::NotVerified)?;
+        self.chain.trial_settlement(ctx, &run).await?;
+        Ok(lock)
+    }
+
+    /// Whether a trial settlement of the job can be built, from the stored outcome or from a new check.
+    /// `None` = not known: no check is left in this block.
+    async fn settleable(
+        &mut self,
+        st: &AppState,
+        ctx: &crate::chain::RunContext,
+        job: &Job,
+        data: &HashMap<String, Vec<u8>>,
+        checks: &mut Checks,
+    ) -> Option<Result<(), Exclusion>> {
+        if let Some(v) = self.verdicts.get(&job.outpoint) {
+            return Some(v.result.as_ref().map(|_| ()).map_err(|e| *e));
+        }
+        if checks.left == 0 || Instant::now() >= checks.end {
+            return None;
+        }
+        checks.left -= 1;
+        let trial = self.trial(st, ctx, job, data.get(&job.outpoint));
+        let result = tokio::time::timeout(CHECK_TIMEOUT, trial)
+            .await
+            .unwrap_or(Err(Exclusion::CheckFailed));
+        let keep = match &result {
+            Ok(_) => ACCEPTED_FOR,
+            Err(Exclusion::CheckFailed) => NO_ANSWER_FOR,
+            Err(_) => REFUSED_FOR,
+        };
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| *e);
+        if self.verdicts.len() >= MAX_VERDICTS {
+            self.verdicts.clear();
+        }
+        let until = Instant::now() + keep;
+        self.verdicts.insert(job.outpoint.clone(), Verdict { result, until });
+        Some(outcome)
+    }
+
+    /// Checks the cells watched by `waiting` (`chain::cell_consumed`), but only for jobs that can be settled:
+    /// each cell once, at most `WATCH_CHECKS` per block, taking turns. Consumed cells are remembered. Live
+    /// cells and RPC errors mean "not yet". Returns the cells found consumed; `reasons` gets the jobs that
+    /// cannot be settled.
+    #[allow(clippy::too_many_arguments)]
+    async fn watch(
+        &mut self,
+        st: &AppState,
+        ctx: &crate::chain::RunContext,
+        waiting: &[Job],
+        data: &HashMap<String, Vec<u8>>,
+        tip: u64,
+        end: Instant,
+        reasons: &mut HashMap<String, Exclusion>,
+    ) -> Result<HashSet<[u8; 36]>, String> {
+        let mut checks = Checks { left: CHECKS_WATCHED, end };
+        let mut cells = std::collections::BTreeSet::new();
+        for j in waiting {
+            match self.settleable(st, ctx, j, data, &mut checks).await {
+                Some(Ok(())) => cells.extend(j.watched().map(|op| jobs::outpoint_str(&op))),
+                Some(Err(e)) => {
+                    reasons.insert(j.outpoint.clone(), e);
+                }
+                None => {}
+            }
+        }
+        if self.watch_block != tip {
+            (self.watch_block, self.watch_count) = (tip, 0);
+        }
+        let mut consumed = HashSet::new();
+        let (before, after): (Vec<String>, Vec<String>) =
+            cells.into_iter().partition(|c| *c <= self.watch_last);
+        for cell in after.into_iter().chain(before) {
+            if self.watch_count >= WATCH_CHECKS || Instant::now() >= end {
+                break;
+            }
+            self.watch_count += 1;
+            if self.chain.is_dead(&cell).await.unwrap_or(false) {
+                st.db.mark_watched_dead(&cell, tip)?;
+                consumed.extend(jobs::outpoint_bytes(&cell));
+            }
+            self.watch_last = cell;
+        }
+        Ok(consumed)
+    }
+
+    /// The next batch: the best jobs that can be settled. When all of them are of one service and a job of
+    /// another service waits, that job gets the last place (with one place, the services take turns).
+    /// `reasons` gets the jobs that cannot be settled.
+    #[allow(clippy::too_many_arguments)]
+    async fn pick(
+        &mut self,
+        st: &AppState,
+        ctx: &crate::chain::RunContext,
+        open: Vec<Open>,
+        cap: usize,
+        data: &HashMap<String, Vec<u8>>,
+        end: Instant,
+        reasons: &mut HashMap<String, Exclusion>,
+    ) -> Result<Vec<Open>, String> {
+        let mut checks = Checks { left: CHECKS_BY_RATE, end };
+        let mut picked: Vec<Open> = Vec::new();
+        let mut rest: std::collections::VecDeque<Open> = open.into();
+        // The service that must leave a place free.
+        let mut first = match (cap, rest.front()) {
+            (_, None) => return Ok(picked),
+            (1, _) => self.last_service.clone(),
+            (_, Some((_, j))) => j.code_hash.clone(),
+        };
+        let mut later = Vec::new();
+        while picked.len() + 1 < cap {
+            let Some(x) = rest.pop_front() else { break };
+            match self.settleable(st, ctx, &x.1, data, &mut checks).await {
+                Some(Ok(())) => picked.push(x),
+                Some(Err(e)) => {
+                    reasons.insert(x.1.outpoint, e);
+                }
+                None => later.push(x),
+            }
+        }
+        later.extend(rest);
+        if let Some((_, j)) = picked.first() {
+            first = j.code_hash.clone();
+        }
+        if picked.iter().all(|(_, j)| j.code_hash == first) {
+            let mut other = Checks { left: CHECKS_OTHER_SERVICE, end };
+            let mut i = 0;
+            while i < later.len() {
+                let result = if later[i].1.code_hash == first {
+                    None
+                } else {
+                    self.settleable(st, ctx, &later[i].1, data, &mut other).await
+                };
+                match result {
+                    Some(Ok(())) => {
+                        picked.push(later.remove(i));
+                        break;
                     }
-                    let mut r = new_run(j);
+                    Some(Err(e)) => {
+                        reasons.insert(later.remove(i).1.outpoint, e);
+                    }
+                    None => i += 1,
+                }
+            }
+        }
+        for x in later {
+            if picked.len() >= cap {
+                break;
+            }
+            match self.settleable(st, ctx, &x.1, data, &mut checks).await {
+                Some(Ok(())) => picked.push(x),
+                Some(Err(e)) => {
+                    reasons.insert(x.1.outpoint, e);
+                }
+                None => {}
+            }
+        }
+        Ok(picked)
+    }
+
+    /// Creates the missing runs of a batch.
+    fn queue(
+        &self,
+        st: &AppState,
+        picked: Vec<Open>,
+        min_cycles: u64,
+    ) -> Result<Vec<(JobRun, Job)>, String> {
+        let mut batch = Vec::new();
+        for (run, j) in picked {
+            let run = match run {
+                Some(r) => r,
+                None => {
+                    let mut r = new_run(&j, min_cycles);
                     r.id = st.db.add_run(&r)?;
                     st.db.set_run_state(r.id, QUEUED, None)?;
                     r.state = QUEUED.into();
                     r
                 }
             };
-            if batch.len() < cfg_cap {
-                batch.push((run, j.clone()));
-            }
+            batch.push((run, j));
         }
         Ok(batch)
     }
 
-    /// Waiting runs whose job cell is gone become `Lost`; expired ones `Expired`.
+    /// Waiting runs whose job cell is gone become `Lost`, those (almost) expired `Expired`, and those whose
+    /// terms can never be settled `Failed`.
     fn reconcile(
         &self,
         st: &AppState,
@@ -414,11 +710,10 @@ impl Keeper {
         live: &HashMap<String, Vec<u8>>,
         complete: bool,
     ) -> Result<(), String> {
-        let expired: HashSet<&str> = plan
+        let why: HashMap<&str, Exclusion> = plan
             .excluded
             .iter()
-            .filter(|(_, r)| *r == jobs::Exclusion::Expired)
-            .map(|(j, _)| j.outpoint.as_str())
+            .map(|(j, r)| (j.outpoint.as_str(), *r))
             .collect();
         let pending = st.db.runs_in(&PENDING)?;
         let keys: HashSet<String> = live.keys().cloned().collect();
@@ -427,9 +722,27 @@ impl Keeper {
             if lost.contains(&r.id) {
                 st.db
                     .set_run_state(r.id, LOST, Some("the job cell was spent by someone else"))?;
-            } else if live.contains_key(&r.outpoint) && expired.contains(r.outpoint.as_str()) {
-                st.db
-                    .set_run_state(r.id, EXPIRED, Some("the job reached its expiry block"))?;
+                continue;
+            }
+            match why.get(r.outpoint.as_str()) {
+                Some(Exclusion::Expired) => {
+                    st.db
+                        .set_run_state(r.id, EXPIRED, Some("the job reached its expiry block"))?;
+                }
+                Some(Exclusion::ExpiresTooSoon) => {
+                    st.db.set_run_state(r.id, EXPIRED, Some("the job expires too soon"))?;
+                }
+                Some(
+                    e @ (Exclusion::BadTrigger
+                    | Exclusion::PayloadTooLarge
+                    | Exclusion::Underfunded
+                    | Exclusion::FeeAboveLimit),
+                ) => {
+                    let note = format!("the job cannot be settled ({})", e.as_str());
+                    st.db.set_run_state(r.id, FAILED, Some(&note))?;
+                    st.db.end_job(r.id)?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -438,7 +751,7 @@ impl Keeper {
     /// The service's program, data cells and args from the chain. The program is cached by service ID;
     /// the data cells are read at every batch (a dead one fails the run). Everything is checked against
     /// the service ID.
-    async fn load(&mut self, st: &AppState, id: &str) -> Result<Loaded, String> {
+    async fn load(&mut self, st: &AppState, id: &str) -> Result<Loaded, Failure> {
         let row = st.db.service(id)?.ok_or(
             "the service's code cell is unknown (add it with `csr service add-onchain`)",
         )?;
@@ -503,7 +816,7 @@ impl Keeper {
                 Err(e) => out.extend(runs.into_iter().map(|(run_id, job)| Executed {
                     run_id,
                     job,
-                    outcome: Err(e.clone()),
+                    outcome: Err(e.clone().into()),
                 })),
             }
         }
@@ -538,7 +851,7 @@ impl Keeper {
         runs: &[(i64, Job)],
         tip: &crate::chain::TipInfo,
         stop: Arc<AtomicBool>,
-    ) -> Result<tokio::task::JoinHandle<Vec<Executed>>, String> {
+    ) -> Result<tokio::task::JoinHandle<Vec<Executed>>, Failure> {
         let loaded = self.load(st, code_hash).await?;
         let hash: [u8; 32] = hex::decode(code_hash.trim_start_matches("0x"))
             .ok()
@@ -550,18 +863,28 @@ impl Keeper {
         let chain = self.chain.clone();
         let handle = tokio::runtime::Handle::current();
         let limits = cfg.limits.clone();
+        let margin = cfg.runtime.expiry_margin;
         let (st, service, runs) = (st.clone(), code_hash.to_string(), runs.to_vec());
         #[cfg(test)]
         let hook = self.hook.clone();
         Ok(tokio::task::spawn_blocking(move || {
-            let run = |id: i64, job: &Job| -> Result<(runtime::Outcome, Option<Vec<u8>>), String> {
+            let run = |id: i64, job: &Job| -> Result<Ran, NotRun> {
                 #[cfg(test)]
                 if let Some(h) = &hook {
                     h("start", &service);
                 }
-                check_approved(&st, &service)?;
+                // Not an error of the job: it may run when the service is approved again.
+                check_approved(&st, &service).map_err(Failure::temporary)?;
+                // Earlier runs of this batch took time.
+                let tip = handle.block_on(chain.tip_number())?;
+                if !jobs::expiry_ok(tip, margin, job.expiry_block) {
+                    return Err(NotRun::ExpiresTooSoon(format!(
+                        "the job expires too soon (block {}, the tip is {tip})",
+                        job.expiry_block
+                    )));
+                }
                 if stop.load(Ordering::SeqCst) {
-                    return Err("stopped before the run started".into());
+                    return Err(Failure::temporary("stopped before the run started").into());
                 }
                 let mut vtx = loaded.vtx(job.payload.clone());
                 vtx.input.capacity = job.capacity;
@@ -602,7 +925,12 @@ impl Keeper {
                 if let Err(e) = st.db.end_run_start(id) {
                     tracing::warn!("run {id}: {e}");
                 }
-                outcome.map(|(o, s)| (o, s.skeleton))
+                let (outcome, state) = outcome?;
+                Ok(Ran {
+                    outcome,
+                    skeleton: state.skeleton,
+                    node_unavailable: state.node_unavailable,
+                })
             };
             runs.into_iter()
                 .map(|(run_id, job)| Executed {
@@ -631,6 +959,10 @@ impl Keeper {
                 st: st.clone(),
                 ctx: ctx.clone(),
                 data: data.get(&outpoint).cloned(),
+                refund_lock: self
+                    .verdicts
+                    .get(&outpoint)
+                    .and_then(|v| v.result.as_ref().ok().cloned()),
                 tip,
                 #[cfg(test)]
                 hook: self.hook.clone(),
@@ -646,6 +978,7 @@ impl Keeper {
                     tracing::error!("job {outpoint}: submitting failed: {err}");
                     st.db
                         .set_run_state(run_id, FAILED, Some("submitting this run failed unexpectedly"))?;
+                    st.db.record_failure(run_id, tip, true)?;
                 }
                 None => return Err("the submit task did not start".into()),
             }
@@ -689,6 +1022,8 @@ impl Keeper {
                         REJECTED,
                         Some(&format!("transaction {tx} was not committed ({status})")),
                     )?;
+                    // The job itself may be fine, so it may be tried again.
+                    st.db.record_failure(r.id, tip, false)?;
                 } else {
                     st.db.set_run_state(
                         r.id,
@@ -702,6 +1037,65 @@ impl Keeper {
     }
 }
 
+fn summary(plan: &Plan) -> String {
+    format!(
+        "block {}: {} eligible job(s), {} excluded",
+        plan.tip,
+        plan.selected.len(),
+        plan.excluded.len()
+    )
+}
+
+/// Holds runs that have not started.
+fn pause<'a>(
+    st: &AppState,
+    runs: impl Iterator<Item = &'a JobRun>,
+    why: &str,
+) -> Result<(), String> {
+    for r in runs.filter(|r| r.state != PAUSED) {
+        st.db.set_run_state(r.id, PAUSED, Some(why))?;
+    }
+    Ok(())
+}
+
+/// The watched cells known to be consumed. Forgets old ones that no job cell in `seen` watches any more.
+fn known_dead(st: &AppState, seen: &[Job], tip: u64) -> Result<HashSet<[u8; 36]>, String> {
+    let keep = seen
+        .iter()
+        .filter(|j| j.trigger == Trigger::OnDemand)
+        .filter_map(|j| jobs::watch_outpoint(&j.payload))
+        .map(|op| jobs::outpoint_str(&op))
+        .collect();
+    st.db.forget_watched(&keep, tip.saturating_sub(1000))?;
+    st.db.watched_dead()
+}
+
+/// The jobs that may still be run: with a waiting run, or with attempts left.
+fn open_jobs(st: &AppState, list: &[Job]) -> Result<Vec<Open>, String> {
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut runs: HashMap<String, Vec<JobRun>> = HashMap::new();
+    for r in st.db.runs()? {
+        runs.entry(r.outpoint.clone()).or_default().push(r);
+    }
+    let ended = st.db.ended_jobs()?;
+    let mut open = Vec::new();
+    for j in list {
+        let mine = runs.remove(&j.outpoint).unwrap_or_default();
+        let waiting = mine.iter().find(|r| PENDING.contains(&r.state.as_str()));
+        if waiting.is_some()
+            || !(mine.iter().any(|r| BLOCKING.contains(&r.state.as_str()))
+                || mine.len() >= MAX_ATTEMPTS
+                || ended.contains(&j.outpoint)
+                || st.db.interrupted_starts(&j.outpoint)? >= MAX_INTERRUPTED_STARTS)
+        {
+            open.push((waiting.cloned(), j.clone()));
+        }
+    }
+    Ok(open)
+}
+
 /// Builds, signs and sends the transaction of one run.
 struct Submission {
     chain: Arc<Chain>,
@@ -709,6 +1103,8 @@ struct Submission {
     ctx: crate::chain::RunContext,
     /// Data of the job cell.
     data: Option<Vec<u8>>,
+    /// Found by the trial settlement before the run.
+    refund_lock: Option<packed::Script>,
     tip: u64,
     #[cfg(test)]
     hook: Option<Hook>,
@@ -723,60 +1119,21 @@ impl Submission {
         }
     }
 
-    /// The refund lock script of a job (cached in the settings table by its hash).
-    async fn refund_lock(&self, job: &Job) -> Result<Option<packed::Script>, String> {
-        let db = &self.st.db;
-        let key = format!("refund_lock:{}", hex::encode(&job.refund_lock_hash));
-        if let Some(h) = db.get_setting(&key)? {
-            if let Some(s) = hex::decode(h)
-                .ok()
-                .and_then(|b| packed::Script::from_slice(&b).ok())
-            {
-                return Ok(Some(s));
-            }
-        }
-        let found = self
-            .chain
-            .find_lock(&job.outpoint, &job.refund_lock_hash)
-            .await?;
-        if let Some(s) = &found {
-            db.put_setting(&key, &hex::encode(s.as_slice()))?;
-        }
-        Ok(found)
-    }
-
     /// The signed run transaction. The skeleton is checked before the first node request.
     async fn build(
         &self,
         job: &Job,
         skeleton: Option<Vec<u8>>,
-    ) -> Result<crate::chain::BuiltRun, String> {
+    ) -> Result<crate::chain::BuiltRun, Failure> {
         let skeleton = skeleton
             .filter(|s| !s.is_empty())
             .map(|b| crate::chain::parse_skeleton(&b, &job.outpoint, job.max_fee_shannons))
             .transpose()?;
-        let refund_lock = match self.refund_lock(job).await {
-            Ok(l) => l,
-            Err(err) if job.remaining_runs <= 1 => return Err(err),
-            Err(_) => None,
-        };
-        let run = RunJob {
-            outpoint: job.outpoint.clone(),
-            service_code_hash: hex::decode(job.code_hash.trim_start_matches("0x"))
-                .map_err(|_| "bad code hash")?,
-            capacity: job.capacity,
-            data: self.data.clone().ok_or("the job cell is gone")?,
-            since: since_for(&job.trigger),
-            tip_shannons: job.tip_shannons,
-            max_fee_shannons: job.max_fee_shannons,
-            remaining_runs: job.remaining_runs,
-            refund_lock,
-            skeleton,
-        };
+        let run = run_job(job, self.data.as_ref(), self.refund_lock.clone(), skeleton)?;
         let may_sign = || {
             #[cfg(test)]
             self.at("sign", &job.outpoint);
-            check_approved(&self.st, &job.code_hash)
+            check_approved(&self.st, &job.code_hash).map_err(Failure::temporary)
         };
         self.chain.build_run(&self.ctx, &run, &may_sign).await
     }
@@ -784,22 +1141,33 @@ impl Submission {
     /// Returns the context for the next run if the transaction was sent. An error means that the database failed.
     async fn run(self, e: Executed) -> Result<Option<crate::chain::RunContext>, String> {
         let db = &self.st.db;
-        let fail = |why: &str| db.set_run_state(e.run_id, FAILED, Some(why)).map(|()| None);
-        let (o, skeleton) = match e.outcome {
-            Err(err) => return fail(&err),
+        // Only a temporary failure is tried again, and only the others count for the service.
+        let fail = |why: Failure| {
+            db.set_run_state(e.run_id, FAILED, Some(&why))?;
+            if !why.temporary {
+                db.record_failure(e.run_id, self.tip, true)?;
+            }
+            Ok(None)
+        };
+        let Ran { outcome: o, skeleton, node_unavailable } = match e.outcome {
+            Err(NotRun::Failed(err)) => return fail(err),
+            Err(NotRun::ExpiresTooSoon(why)) => {
+                return db.set_run_state(e.run_id, EXPIRED, Some(&why)).map(|()| None);
+            }
             Ok(x) => x,
         };
         let result_hex = hex_of(&o.result);
         db.set_run_result(e.run_id, o.cycles, &result_hex, &o.debug)?;
         // First, so that a run that was stopped for this reason says so.
         if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
-            return fail(&err);
+            return fail(Failure::temporary(err));
         }
         if o.status != Status::Ok {
-            return fail(&match &o.error {
+            let text = match &o.error {
                 Some(m) => format!("{} (exit {}): {m}", o.status.as_str(), o.exit_code),
                 None => format!("{} (exit {})", o.status.as_str(), o.exit_code),
-            });
+            };
+            return fail(Failure { temporary: node_unavailable, text });
         }
         db.set_run_state(
             e.run_id,
@@ -812,12 +1180,12 @@ impl Submission {
         self.at("build", &e.job.outpoint);
         let built = match tokio::time::timeout(BUILD_TIMEOUT, self.build(&e.job, skeleton)).await {
             Ok(Ok(b)) => b,
-            Ok(Err(err)) => return fail(&err),
+            Ok(Err(err)) => return fail(err),
             Err(_) => {
-                return fail(&format!(
+                return fail(Failure::temporary(format!(
                     "building the transaction took longer than {} s",
                     BUILD_TIMEOUT.as_secs()
-                ))
+                )))
             }
         };
         db.set_run_tx(e.run_id, &built.tx_hash, self.tip)?;
@@ -830,7 +1198,7 @@ impl Submission {
         self.at("send", &e.job.outpoint);
         // A revocation after this check comes too late: a sent transaction cannot be recalled.
         if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
-            return fail(&format!("{err}; the transaction was not sent"));
+            return fail(Failure::temporary(format!("{err}; the transaction was not sent")));
         }
         match self.chain.send(&built.tx).await {
             Ok(_) => {
@@ -845,6 +1213,7 @@ impl Submission {
             Err(msg) => {
                 // The winner's transaction may only be in the pool: the cell is still live
                 // on chain, but the node reports its input as spent.
+                let temporary = msg.temporary;
                 let live = !is_conflict(&msg)
                     && self.chain.is_live(&e.job.outpoint).await.unwrap_or(true);
                 let (state, note) = if live {
@@ -855,6 +1224,9 @@ impl Submission {
                 };
                 tracing::warn!("job {}: {note}", e.job.outpoint);
                 db.set_run_state(e.run_id, state, Some(&note))?;
+                if state == REJECTED && !temporary {
+                    db.record_failure(e.run_id, self.tip, true)?;
+                }
                 Ok(None)
             }
         }
@@ -1076,19 +1448,19 @@ mod audit_presign_tests {
         json!(format!("0x{n:x}"))
     }
 
-    /// The tick ran the service, but no settlement was signed or sent.
+    /// The service was not run, and no settlement was signed or sent.
     async fn assert_run_not_settled(r: &Rig) {
         r.tick().await.unwrap();
         assert!(r.sent().is_empty());
-        let runs = r.runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, super::FAILED, "{}", runs[0].1);
-        assert!(runs[0].1.contains("nothing is signed"), "{}", runs[0].1);
+        assert!(r.runs().is_empty(), "{:?}", r.runs());
+        let cells = r.st.db.job_cells().unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].reason.as_deref(), Some("not_verified"));
     }
 
     #[tokio::test]
     async fn audit_p5_1_fake_job_cell_not_settled() {
-        let (real_wallet, real_job) = (100_000 * CKB, 200 * CKB);
+        let (real_wallet, real_job) = (100_000 * CKB, 300 * CKB);
         let (claimed_wallet, hidden) = (61 * CKB, 99_939 * CKB);
         let (_, other) = key(0x42);
         let data = job_data(TIP, MAX_FEE, 70_000_000, 5000, &other, 1);
@@ -1695,5 +2067,534 @@ mod audit_isolation_tests {
             }
             drop(release);
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_selection_tests {
+    use super::*;
+    use crate::chain::{out_point_from, CKB};
+    use crate::testnode::{call_elf, job_data, job_data_with, key, output, rig, Arg, Rig, VM_BUF};
+    use ckb_types::packed::{OutPoint, Script};
+    use std::sync::Mutex;
+
+    const TIP: u64 = CKB;
+    const MAX_FEE: u64 = 10_000_000;
+    const CYCLES: u64 = 70_000_000;
+
+    fn refund() -> Script {
+        key(0x42).1
+    }
+
+    async fn ready() -> Rig {
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(100_000 * CKB);
+        r
+    }
+
+    /// A keeper that lives as long as in the daemon, and the services it really executed.
+    struct Runner {
+        keeper: Keeper,
+        executed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runner {
+        async fn new(r: &Rig) -> Runner {
+            Runner::with(r, |_, _| {}).await
+        }
+
+        async fn with(r: &Rig, hook: impl Fn(&str, &str) + Send + Sync + 'static) -> Runner {
+            let mut keeper = Keeper::new(r.chain().await);
+            let executed = Arc::new(Mutex::new(vec![]));
+            let list = executed.clone();
+            keeper.hook = Some(Arc::new(move |point, id| {
+                if point == "running" {
+                    list.lock().unwrap().push(id.to_string());
+                }
+                hook(point, id);
+            }));
+            Runner { keeper, executed }
+        }
+
+        fn executed(&self) -> usize {
+            self.executed.lock().unwrap().len()
+        }
+
+        async fn tick(&mut self, r: &Rig) {
+            self.keeper.tick(&r.st, &r.cfg, true, None).await.unwrap();
+        }
+
+        /// Ticks at `n` new blocks.
+        async fn blocks(&mut self, r: &Rig, n: u64) {
+            for _ in 0..n {
+                self.tick(r).await;
+                r.w.lock().unwrap().tip += 1;
+            }
+        }
+    }
+
+    fn reason(r: &Rig, job: &str) -> Option<String> {
+        let cells = r.st.db.job_cells().unwrap();
+        cells.into_iter().find(|c| c.outpoint == job).unwrap().reason
+    }
+
+    /// Over five blocks the job is never executed, has no run, and shows `why`.
+    async fn assert_not_run(r: &Rig, job: &str, why: &str) {
+        let mut k = Runner::new(r).await;
+        k.blocks(r, 5).await;
+        assert_eq!(k.executed(), 0, "{why}");
+        assert!(r.sent().is_empty() && r.runs().is_empty(), "{why}: {:?}", r.runs());
+        assert_eq!(reason(r, job).as_deref(), Some(why));
+        let shown = r.st.db.job_cells_not_run(10).unwrap();
+        assert!(shown.iter().any(|c| c.outpoint == job), "{why}");
+    }
+
+    /// The job is executed and settled once.
+    async fn assert_run_once(r: &Rig, job: &str) {
+        let mut k = Runner::new(r).await;
+        k.blocks(r, 5).await;
+        assert_eq!(r.run_of(job).0, SUBMITTING, "{}", r.run_of(job).1);
+        assert_eq!((k.executed(), r.sent().len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn audit_p5_3_zero_fee_limit_not_run() {
+        for runs in [1, 2] {
+            for max_fee in [0, 500] {
+                let r = ready().await;
+                let data = job_data(0, max_fee, CYCLES, 5000, &refund(), runs);
+                let job = r.add_job(400 * CKB, &data, &refund());
+                assert_not_run(&r, &job, "fee_above_limit").await;
+            }
+            let r = ready().await;
+            let data = job_data(0, MAX_FEE, CYCLES, 5000, &refund(), runs);
+            let job = r.add_job(400 * CKB, &data, &refund());
+            assert_run_once(&r, &job).await;
+        }
+
+        // A run that an earlier version queued ends without being executed.
+        let r = ready().await;
+        let data = job_data(0, 0, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(400 * CKB, &data, &refund());
+        let cells = r.chain().await.job_cells().await.unwrap();
+        let mut run = new_run(&jobs::decode(&cells.jobs[0]).unwrap(), 1);
+        run.state = QUEUED.into();
+        r.st.db.add_run(&run).unwrap();
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), 0);
+        assert_eq!(r.run_of(&job), (FAILED.into(), "the job cannot be settled (fee_above_limit)".into()));
+    }
+
+    #[tokio::test]
+    async fn audit_p5_3_unknown_refund_lock_not_run() {
+        // Also when the next run would not need the refund lock.
+        for runs in [1, 2] {
+            let r = ready().await;
+            let data = job_data(0, MAX_FEE, CYCLES, 5000, &refund(), runs);
+            // The creating transaction only shows another lock.
+            let job = r.add_job(400 * CKB, &data, &key(0x43).1);
+            assert_not_run(&r, &job, "refund_lock_unknown").await;
+        }
+        let r = ready().await;
+        let data = job_data(0, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(400 * CKB, &data, &refund());
+        assert_run_once(&r, &job).await;
+    }
+
+    #[tokio::test]
+    async fn audit_p5_3_permanent_error_not_retried() {
+        // The service uses all of its cycles.
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &job_data(TIP, MAX_FEE, 1, 5000, &refund(), 1), &refund());
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), 1);
+        assert_eq!(r.run_of(&job).0, FAILED);
+        // Also after a restart.
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 2).await;
+        assert_eq!(k.executed(), 0);
+
+        // The service stores an invalid skeleton.
+        let mut r = ready().await;
+        let service = r.add_service(&call_elf(&[(7030, &[Arg::Data, Arg::N(3)])], &[1, 2, 3]));
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job_for(&service, 400 * CKB, &data, &refund());
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), 1);
+        assert!(r.run_of(&job).1.contains("not a molecule Transaction"));
+
+        // The node refuses the transaction.
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &data, &refund());
+        r.w.lock().unwrap().refuse = Some("TransactionFailedToVerify".into());
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), 1);
+        assert_eq!(r.run_of(&job).0, REJECTED);
+
+        // Control: after a temporary error the job is tried again, up to the limit, and these runs do not
+        // count for the service.
+        for comes_back in [true, false] {
+            let r = ready().await;
+            r.add_job(400 * CKB, &data, &refund());
+            r.w.lock().unwrap().down.insert("send_transaction".into());
+            let mut k = Runner::new(&r).await;
+            k.blocks(&r, 1).await;
+            assert_eq!((k.executed(), r.runs()[0].0.as_str()), (1, REJECTED));
+            if comes_back {
+                r.w.lock().unwrap().down.clear();
+            }
+            k.blocks(&r, 5).await;
+            assert_eq!(k.executed(), if comes_back { 2 } else { MAX_ATTEMPTS });
+            assert_eq!(r.sent().len(), usize::from(comes_back));
+            assert!(r.st.db.ended_jobs().unwrap().is_empty());
+        }
+        // The same when the node is down during a host call.
+        let mut r = ready().await;
+        let args = [Arg::N(2), Arg::Data, Arg::N(VM_BUF), Arg::N(VM_BUF + 64), Arg::N(0)];
+        let service = r.add_service(&call_elf(&[(7003, &args)], &[1; 32]));
+        r.add_job_for(&service, 400 * CKB, &data, &refund());
+        r.w.lock().unwrap().down.insert("get_header".into());
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), MAX_ATTEMPTS);
+        assert!(r.st.db.ended_jobs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_p5_3_low_max_cycles_does_not_jump_queue() {
+        let r = ready().await;
+        // A tip of 0.00001 CKB for one cycle, and 100 CKB for 70 million cycles.
+        let cheap = job_data(1000, MAX_FEE, 1, 5000, &refund(), 1);
+        let low = [0; 2].map(|_| r.add_job(400 * CKB, &cheap, &refund()));
+        let honest = job_data(100 * CKB, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let honest = r.add_job(600 * CKB, &honest, &refund());
+        let mut k = Runner::new(&r).await;
+        k.tick(&r).await;
+        assert_eq!(r.run_of(&honest).0, SUBMITTING, "{}", r.run_of(&honest).1);
+        assert_eq!(k.executed(), 2);
+        let runs = r.st.db.runs().unwrap();
+        assert_eq!(runs.iter().filter(|x| low.contains(&x.outpoint)).count(), 1);
+        // Each of the cheap jobs is executed at most once.
+        r.st.db.set_run_state(runs.iter().find(|x| x.outpoint == honest).unwrap().id, SETTLED, None).unwrap();
+        k.blocks(&r, 5).await;
+        assert_eq!(k.executed(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_place_is_kept_for_another_service() {
+        let good = job_data(50 * CKB, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let small = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        // Many jobs of the best service, of which some cannot be settled.
+        let unsettleable = job_data(90 * CKB, 0, CYCLES, 5000, &refund(), 1);
+        for bad in [0, CHECKS_BY_RATE + 3] {
+            let mut r = ready().await;
+            r.cfg.limits.max_concurrent_jobs = 3;
+            for _ in 0..bad {
+                r.add_job(600 * CKB, &unsettleable, &refund());
+            }
+            let best = [0; 4].map(|_| r.add_job(600 * CKB, &good, &refund()));
+            let other = r.add_service(&call_elf(&[], b"other"));
+            let waiting = r.add_job_for(&other, 400 * CKB, &small, &refund());
+            let mut k = Runner::new(&r).await;
+            k.tick(&r).await;
+            assert_eq!(r.run_of(&waiting).0, SUBMITTING, "{bad}: {}", r.run_of(&waiting).1);
+            let runs = r.st.db.runs().unwrap();
+            let of_best = runs.iter().filter(|x| best.contains(&x.outpoint)).count();
+            assert_eq!(of_best, if bad == 0 { 2 } else { 0 });
+        }
+
+        // With one place the services take turns.
+        let mut r = ready().await;
+        r.cfg.limits.max_concurrent_jobs = 1;
+        for _ in 0..3 {
+            r.add_job(600 * CKB, &good, &refund());
+        }
+        let other = r.add_service(&call_elf(&[], b"other"));
+        r.add_job_for(&other, 400 * CKB, &small, &refund());
+        let mut k = Runner::new(&r).await;
+        for _ in 0..3 {
+            k.blocks(&r, 1).await;
+            for run in r.st.db.runs_in(&[SUBMITTING]).unwrap() {
+                r.st.db.set_run_state(run.id, SETTLED, None).unwrap();
+            }
+        }
+        let order = k.executed.lock().unwrap().clone();
+        assert_eq!(order, [r.service.clone(), other, r.service.clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_service_with_six_failed_runs_is_skipped_for_100_blocks() {
+        let mut r = ready().await;
+        r.cfg.limits.max_concurrent_jobs = 1;
+        let fails = job_data(TIP, MAX_FEE, 1, 5000, &refund(), 1);
+        for _ in 0..8 {
+            r.add_job(400 * CKB, &fails, &refund());
+        }
+        let mut k = Runner::new(&r).await;
+        // Blocks 1000 to 1005, then it is skipped until 1104.
+        k.blocks(&r, 20).await;
+        assert_eq!(k.executed(), 6);
+        let reasons: Vec<_> = r.st.db.job_cells().unwrap().into_iter().map(|c| c.reason).collect();
+        assert!(reasons.iter().all(|x| x.as_deref() == Some("service_failing")), "{reasons:?}");
+        // Another service goes on.
+        let other = r.add_service(&call_elf(&[], b"other"));
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job_for(&other, 400 * CKB, &data, &refund());
+        k.blocks(&r, 1).await;
+        let id = r.st.db.runs().unwrap()[0].id;
+        assert_eq!(r.run_of(&job).0, SUBMITTING);
+        r.st.db.set_run_state(id, SETTLED, None).unwrap();
+        for (tip, executed) in [(1104, 7), (1105, 8)] {
+            r.w.lock().unwrap().tip = tip;
+            k.tick(&r).await;
+            assert_eq!(k.executed(), executed, "{tip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p5_6_job_near_expiry_not_run() {
+        let data = |expiry| job_data(TIP, MAX_FEE, CYCLES, expiry, &refund(), 1);
+        for expiry in [1001, 1030] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(expiry), &refund());
+            let mut k = Runner::new(&r).await;
+            k.tick(&r).await;
+            assert_eq!(k.executed(), 0);
+            assert!(r.sent().is_empty() && r.runs().is_empty());
+            assert_eq!(reason(&r, &job).as_deref(), Some("expires_too_soon"));
+        }
+        // Control: one block more.
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &data(1031), &refund());
+        assert_run_once(&r, &job).await;
+
+        // Checked again before each run of a batch: a block arrives before the first run starts, or
+        // while it is active.
+        for (point, executed) in [("start", 0), ("running", 1)] {
+            let r = ready().await;
+            let jobs = [0; 2].map(|_| r.add_job(400 * CKB, &data(1031), &refund()));
+            let w = r.w.clone();
+            let mut k = Runner::with(&r, move |p, _| {
+                if p == point {
+                    w.lock().unwrap().tip = 1001;
+                }
+            })
+            .await;
+            k.tick(&r).await;
+            assert_eq!((k.executed(), r.sent().len()), (executed, executed), "{point}");
+            let late: Vec<_> = jobs.iter().map(|j| r.run_of(j)).filter(|x| x.0 == EXPIRED).collect();
+            assert_eq!(late.len(), 2 - executed);
+            assert!(late.iter().all(|x| x.1.contains("expires too soon")), "{late:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p6_4_underfunded_job_not_run() {
+        // A small cell that promises a tip of 10,000 CKB, next to an honest job.
+        let r = ready().await;
+        let promise = job_data(10_000 * CKB, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(269 * CKB, &promise, &refund());
+        assert_not_run(&r, &job, "underfunded").await;
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 2);
+        let honest = r.add_job(400 * CKB, &data, &refund());
+        assert_run_once(&r, &honest).await;
+
+        // Exactly what `csr-job-type` requires (the SDK's `minJobCapacity`) is enough for every run.
+        let need = (8 + 65 + 65 + data.len() as u64) * CKB + 2 * (TIP + MAX_FEE);
+        let r = ready().await;
+        let job = r.add_job(need - 1, &data, &refund());
+        assert_not_run(&r, &job, "underfunded").await;
+        let r = ready().await;
+        let job = r.add_job(need, &data, &refund());
+        assert_run_once(&r, &job).await;
+
+        // The verified capacity counts, not the listed one.
+        let r = ready().await;
+        let job = r.add_job(269 * CKB, &promise, &refund());
+        let listed = serde_json::json!(format!("0x{:x}", 20_000 * CKB));
+        r.w.lock().unwrap().listed(&job)["output"]["capacity"] = listed;
+        assert_not_run(&r, &job, "not_verified").await;
+
+        // The rest must also pay for the refund cell, here with a large lock.
+        let large = refund()
+            .as_builder()
+            .args(ckb_types::bytes::Bytes::from(vec![7; 400]).pack())
+            .build();
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &large, 1);
+        let refund_cell = (8 + 33 + 400) * CKB;
+        for (cap, ok) in [(refund_cell, false), (refund_cell + TIP + MAX_FEE, true)] {
+            let r = ready().await;
+            let hash = {
+                let o = r.job_output(cap);
+                let mut w = r.w.lock().unwrap();
+                let h = w.create(&[(o.clone(), data.clone()), (output(refund_cell, &large, None), vec![])]);
+                w.list(&h, 0, &o, &data)
+            };
+            if ok {
+                assert_run_once(&r, &hash).await;
+            } else {
+                assert_not_run(&r, &hash, "underfunded").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p6_8_oversized_job_not_run() {
+        for (len, ok) in [(200_000, false), (jobs::JOB_PAYLOAD_MAX + 1, false), (jobs::JOB_PAYLOAD_MAX, true)] {
+            let r = ready().await;
+            let payload = vec![7; len];
+            let data = job_data_with(TIP, MAX_FEE, CYCLES, 5000, &refund(), 2, &payload);
+            let job = r.add_job(300_000 * CKB, &data, &refund());
+            if ok {
+                assert_run_once(&r, &job).await;
+            } else {
+                assert_not_run(&r, &job, "payload_too_large").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p5_9_refund_lock_lookup_bounded() {
+        use crate::chain::REFUND_LOCK_REQUESTS;
+        let other = key(0x43).1;
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let cell = || (output(61 * CKB, &other, None), vec![]);
+        let calls = |r: &Rig| r.w.lock().unwrap().calls.get("get_transaction").copied().unwrap_or(0);
+        // 1,000 inputs: all from one transaction, or each from its own.
+        for (parents, requests) in [(1, 2), (1000, REFUND_LOCK_REQUESTS)] {
+            let r = ready().await;
+            let job = {
+                let o = r.job_output(400 * CKB);
+                let mut w = r.w.lock().unwrap();
+                let spent: Vec<OutPoint> = if parents == 1 {
+                    let h = w.create(&vec![cell(); 1000]);
+                    (0..1000).map(|i| out_point_from(&h, i).unwrap()).collect()
+                } else {
+                    (0..parents).map(|_| out_point_from(&w.create(&[cell()]), 0).unwrap()).collect()
+                };
+                let h = w.create_from(&spent, &[(o.clone(), data.clone())]);
+                w.list(&h, 0, &o, &data)
+            };
+            let chain = r.chain().await;
+            let want = refund().calc_script_hash();
+            assert_eq!(chain.find_lock(&job, want.as_slice()).await.unwrap(), None);
+            assert_eq!(calls(&r), requests);
+
+            // In the keeper: one search (and the wallet cell is verified once), then the answer is kept.
+            let before = calls(&r);
+            let mut k = Runner::new(&r).await;
+            k.blocks(&r, 5).await;
+            assert_eq!(k.executed(), 0);
+            assert!(calls(&r) <= before + requests + 1, "{}", calls(&r));
+            assert_eq!(reason(&r, &job).as_deref(), Some("refund_lock_unknown"));
+        }
+
+        // Control: the lock is found behind earlier runs of the job, and then stored by its hash.
+        let r = ready().await;
+        let o = r.job_output(400 * CKB);
+        let job = {
+            let mut w = r.w.lock().unwrap();
+            let mut h = w.create(&[(output(1000 * CKB, &refund(), None), vec![])]);
+            h = w.create_from(&[out_point_from(&h, 0).unwrap()], &[(o.clone(), data.clone())]);
+            let mut job = out_point_from(&h, 0).unwrap();
+            for _ in 0..10 {
+                let wallet = out_point_from(&w.create(&[cell()]), 0).unwrap();
+                h = w.create_from(&[wallet, job], &[cell(), (o.clone(), data.clone())]);
+                job = out_point_from(&h, 1).unwrap();
+            }
+            w.list(&h, 1, &o, &data)
+        };
+        let chain = r.chain().await;
+        let want = refund().calc_script_hash();
+        assert_eq!(chain.find_lock(&job, want.as_slice()).await.unwrap(), Some(refund()));
+        assert!(calls(&r) <= REFUND_LOCK_REQUESTS);
+        assert_run_once(&r, &job).await;
+        let stored = r.st.db.refund_lock(&hex::encode(want.as_slice()), crate::run::now()).unwrap();
+        assert_eq!(stored, Some(hex::encode(refund().as_slice())));
+    }
+
+    #[tokio::test]
+    async fn audit_p5_9_watch_only_for_runnable_jobs() {
+        let watched = |n: u8| format!("0x{}:0", hex::encode([n; 32]));
+        let data = |n: u8, max_fee: u64| {
+            let payload = jobs::watch_payload(&jobs::outpoint_bytes(&watched(n)).unwrap(), b"");
+            job_data_with(TIP, max_fee, CYCLES, 5000, &refund(), 1, &payload)
+        };
+        let asked = |r: &Rig| r.w.lock().unwrap().calls.get("get_live_cell").copied().unwrap_or(0);
+        // 50 watched jobs each: of a service that is not approved, underfunded, and with too low a fee limit.
+        let r = ready().await;
+        let unapproved = format!("0x{}", "99".repeat(32));
+        for n in 0..50 {
+            r.add_job_for(&unapproved, 400 * CKB, &data(n, MAX_FEE), &refund());
+            r.add_job(200 * CKB, &data(n, MAX_FEE), &refund());
+            r.add_job(400 * CKB, &data(n, 0), &refund());
+        }
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 10).await;
+        assert_eq!((asked(&r), k.executed()), (0, 0));
+
+        // 50 cells watched by jobs that can be run, one of them twice: at most 32 checks per block, in turns.
+        let r = ready().await;
+        {
+            let mut w = r.w.lock().unwrap();
+            for n in 0..50 {
+                w.live.insert(watched(n), serde_json::json!({"status": "live", "cell": null}));
+            }
+        }
+        let mut last = String::new();
+        for n in 0..50 {
+            last = r.add_job(400 * CKB, &data(n, MAX_FEE), &refund());
+        }
+        r.add_job(400 * CKB, &data(0, MAX_FEE), &refund());
+        let mut k = Runner::new(&r).await;
+        let mut before = 0;
+        for _ in 0..10 {
+            k.blocks(&r, 1).await;
+            assert!(asked(&r) - before <= WATCH_CHECKS);
+            before = asked(&r);
+        }
+        // All are accepted now. A second tick at the same block makes no more checks.
+        k.tick(&r).await;
+        assert_eq!(asked(&r) - before, WATCH_CHECKS);
+        k.tick(&r).await;
+        assert_eq!(asked(&r) - before, WATCH_CHECKS);
+        assert_eq!(k.executed(), 0);
+
+        // A cell is consumed: within two blocks its job is run, and only that one.
+        let spent = serde_json::json!({"status": "dead", "cell": null});
+        r.w.lock().unwrap().live.insert(watched(49), spent);
+        r.w.lock().unwrap().tip += 1;
+        k.blocks(&r, 2).await;
+        assert_eq!(k.executed(), 1);
+        assert_eq!(r.run_of(&last).0, SUBMITTING, "{}", r.run_of(&last).1);
+    }
+
+    #[tokio::test]
+    async fn jobs_wait_with_a_reason_while_the_runner_cannot_settle() {
+        let r = rig().await;
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(400 * CKB, &data, &refund());
+        assert!(r.tick().await.unwrap_err().contains("not registered"));
+        assert_eq!(reason(&r, &job).as_deref(), Some("runner_not_ready"));
+        r.add_registration(&r.registration());
+        r.add_wallet(1000 * CKB);
+        assert_run_once(&r, &job).await;
+    }
+
+    #[test]
+    fn stored_refund_locks_are_limited() {
+        let db = crate::db::Db::open_memory();
+        for n in 0..1030 {
+            db.put_refund_lock(&format!("{n:04}"), "aa", 1_000_000 + n).unwrap();
+        }
+        assert_eq!(db.refund_lock("0005", 1_001_030).unwrap(), None);
+        assert_eq!(db.refund_lock("0006", 1_001_030).unwrap(), Some("aa".into()));
+        // They expire.
+        assert_eq!(db.refund_lock("0006", 1_000_006 + 30 * 86400).unwrap(), None);
     }
 }

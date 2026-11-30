@@ -100,6 +100,10 @@ pub struct RuntimeCfg {
     pub enabled: bool,
     pub allowed_services: Vec<String>,
     pub min_ckb_per_mcycle: f64,
+    /// A run starts only while `tip + expiry_margin < expiry_block` (blocks).
+    pub expiry_margin: u64,
+    /// The tip rate of a job counts at least this many cycles.
+    pub min_job_cycles: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -240,6 +244,8 @@ impl Default for RuntimeCfg {
             enabled: false,
             allowed_services: Vec::new(),
             min_ckb_per_mcycle: 0.0,
+            expiry_margin: 30,
+            min_job_cycles: 1_000_000,
         }
     }
 }
@@ -505,6 +511,8 @@ impl Config {
         if !self.runtime.min_ckb_per_mcycle.is_finite() || self.runtime.min_ckb_per_mcycle < 0.0 {
             return Err("runtime.min_ckb_per_mcycle must be >= 0".into());
         }
+        range("runtime.expiry_margin", self.runtime.expiry_margin, 10, 100_000)?;
+        range("runtime.min_job_cycles", self.runtime.min_job_cycles, 1, 1_000_000_000_000)?;
 
         let l = &self.limits;
         range(
@@ -718,6 +726,9 @@ mod tests {
         assert!(Config::parse("[limits]\npause_above_cpu_percent = 101").is_err());
         assert!(Config::parse("[limits]\nmax_cycles_per_job = 0").is_err());
         assert!(Config::parse("[runtime]\nmin_ckb_per_mcycle = -0.5").is_err());
+        assert!(Config::parse("[runtime]\nexpiry_margin = 9").is_err());
+        assert!(Config::parse("[runtime]\nexpiry_margin = 10\nmin_job_cycles = 1").is_ok());
+        assert!(Config::parse("[runtime]\nmin_job_cycles = 0").is_err());
         assert!(Config::parse("[storage]\nper_service_quota_mb = 999").is_err());
     }
 

@@ -64,6 +64,11 @@
           throw new Error(j.detail || 'a dashboard password is required');
         }
         if (!r.ok && j.error === 'mainnet_locked') throw new Error(j.detail || 'Not available on mainnet yet.');
+        if (!r.ok && (j.error === 'changed' || j.error === 'deprecated' || j.error === 'needs_newer_csr')) {
+          var e = new Error(j.detail || j.error);
+          e.body = j;
+          throw e;
+        }
         if (!r.ok) throw new Error(j.error === 'busy' && j.detail ? 'The runner wallet is busy: ' + j.detail + '. Try again after the next block.' : j.error || 'HTTP ' + r.status);
         return j;
       });
@@ -798,6 +803,8 @@
     ['registry.auto_renew', 'Auto renew the attestation', 'bool'],
     ['runtime.enabled', 'Runtime enabled', 'bool'],
     ['runtime.min_ckb_per_mcycle', 'Min CKB per Mcycle', 'number'],
+    ['runtime.expiry_margin', 'Skip jobs that expire within (blocks)', 'int'],
+    ['runtime.min_job_cycles', 'Cycles counted at least in the tip rate', 'int'],
     ['limits.max_concurrent_jobs', 'Max concurrent jobs', 'int'],
     ['limits.max_cycles_per_job', 'Max cycles per job', 'int'],
     ['limits.max_job_wall_seconds', 'Max job wall seconds', 'int'],
@@ -994,10 +1001,11 @@
           if (i.url) box.appendChild(linkNode('Link', i.url));
           if (i.source) box.appendChild(linkNode('Source', i.source));
           var pub = el('div', 'catalog-link');
-          pub.appendChild(el('span', 'k', 'Publisher '));
+          pub.appendChild(el('span', 'k', 'Manifest publisher (not verified) '));
           pub.appendChild(el('span', 'mono', short(i.publisher_address)));
           if (i.publisher_address) pub.appendChild(copyBtn(i.publisher_address));
           box.appendChild(pub);
+          if (i.publishers > 1) box.appendChild(el('p', 'msg err', CSRSvc.publishersNote(i)));
           box.appendChild(el('p', 'note', 'First seen ' + fmtDate(i.first_seen_ms) + ' · open jobs ' + (i.open_jobs || 0) + ' · tips waiting ' + ckbShort(i.tips_waiting_shannons || 0) + ' CKB'));
           var row = el('div', 'row');
           var dtl = el('div', 'svc-detail'); dtl.hidden = true;
@@ -1011,17 +1019,23 @@
             var b = el('button', 'btn', label); b.type = 'button'; b.disabled = off;
             b.addEventListener('click', function () {
               b.disabled = true;
-              api('/api/catalog/' + i.type_id + '/add', { method: 'POST', body: approve ? { approve: true } : {} })
+              api('/api/catalog/' + i.type_id + '/add', { method: 'POST', body: { approve: approve, service_id: i.service_id, outpoint: i.outpoint } })
                 .then(function () { msg.className = 'msg'; msg.textContent = ''; load(); })
-                .catch(function (x) { fail(x); b.disabled = off; });
+                .catch(function (x) {
+                  b.disabled = off;
+                  if (!x.body || x.body.error !== 'changed') { fail(x); return; }
+                  fail({ message: 'Nothing was added: this manifest has changed. Service ID now ' + x.body.service_id +
+                    ', manifest cell ' + x.body.outpoint + '. The list is being updated; check it again.' });
+                  api('/api/catalog/refresh', { method: 'POST', body: {} }).then(function () { setTimeout(loadCatalog, 2000); }).catch(function () {});
+                });
             });
             row.appendChild(b);
           }
           add('Add', false, !i.runnable);
-          add('Add & approve', true, !i.runnable || locked);
+          add('Add & approve', true, !i.runnable || i.deprecated || locked);
           box.appendChild(row);
           box.appendChild(dtl);
-          box.appendChild(el('p', 'note', 'Published by the address shown. Not reviewed by CSR. Approve only code you trust.'));
+          box.appendChild(el('p', 'note', 'The address is that of the manifest cell. It does not prove who published the manifest or wrote the code. Not reviewed by CSR. Approve only code you trust.'));
           cat.appendChild(box);
         });
         var un = j.unknown || [];
@@ -1301,8 +1315,20 @@
   function ckb(sh) { return typeof sh === 'number' ? (sh / 1e8).toFixed(8).replace(/\.?0+$/, '') + ' CKB' : '–'; }
   function short(h) { return h && h.length > 20 ? h.slice(0, 10) + '…' + h.slice(-6) : (h || '–'); }
 
+  var NOT_RUN = {
+    expired: 'Expired', expires_too_soon: 'Expires too soon', bad_trigger: 'Invalid trigger',
+    payload_too_large: 'Payload too large', underfunded: 'Underfunded', trigger_not_due: 'Trigger not due yet',
+    above_max_cycles: 'Above the cycle limit', below_min_rate: 'Below the minimum tip rate',
+    service_failing: 'Skipped: too many failed runs of this service', waiting_for_cell: 'Waits for a cell to be spent',
+    not_verified: 'The job cell could not be verified', refund_lock_unknown: 'Refund lock not found',
+    fee_above_limit: 'Its fee limit is too low', check_failed: 'The node gave no answer, checked again later',
+    runner_not_ready: 'This runner cannot settle jobs now (registration, attestation or wallet)'
+  };
+
   pages.jobs = function (root) {
     var c = card('Jobs');
+    var nc = card('Jobs not run now');
+    var notRun = el('div');
     var tabs = el('div', 'row');
     var table = el('div');
     var detail = el('div');
@@ -1317,6 +1343,22 @@
     root.appendChild(c);
     lockedTop(root);
     root.appendChild(detail);
+    nc.appendChild(notRun);
+    root.appendChild(nc);
+    function showNotRun(cells) {
+      notRun.textContent = '';
+      if (!cells.length) { notRun.appendChild(el('p', 'msg', 'None.')); return; }
+      var t = el('table'), h = el('tr');
+      ['Job cell', 'Service', 'Trigger', 'Tip', 'Reason'].forEach(function (x) { h.appendChild(el('th', '', x)); });
+      t.appendChild(h);
+      cells.forEach(function (x) {
+        var r = el('tr');
+        [short(x.outpoint), short(x.code_hash), x.trigger, ckb(x.tip_shannons), NOT_RUN[x.reason] || x.reason]
+          .forEach(function (v) { r.appendChild(el('td', '', v)); });
+        t.appendChild(r);
+      });
+      notRun.appendChild(t);
+    }
     function showDetail(id) {
       open = id;
       api('/api/jobs/' + id).then(function (j) {
@@ -1344,6 +1386,7 @@
     function load() {
       Array.prototype.forEach.call(tabs.children, function (b, i) { b.className = 'btn' + (i === cur ? ' primary' : ''); });
       api('/api/jobs').then(function (j) {
+        showNotRun(j.not_run || []);
         table.textContent = '';
         var states = JOB_TABS[cur][1];
         var list = j.jobs.filter(function (x) { return states.indexOf(x.state) >= 0; });

@@ -256,6 +256,39 @@ sudo systemctl start csr
 
 Data in `/var/lib/csr` is kept. Read `CHANGELOG.md` for config changes.
 
+## Registrations of old testnet deployments
+
+The CSR contracts on testnet were redeployed several times. A registration under an earlier registry still holds its
+capacity (about 540 CKB), and `csr register status` and `csr register remove` only look at the current registry.
+Check this before you approve services:
+
+```sh
+sudo -u csr csr --data-root /var/lib/csr register list-old
+```
+
+With one instance per network also pass its `--config` (for example `--config /var/lib/csr/csr-testnet.toml`). The
+command only reads. It lists each cell under an old registry whose lock names this runner: out point, capacity, the
+registry's code hash, and `owned`. An empty list means that there is nothing to do.
+
+- **`owned: true` and registry `0x411aceb3…`:** release **0.2.1** can remove it. The capacity goes to the runner wallet
+  (same key). Use your own synced node, and a copy of the data, because the old release cannot read the current
+  config or data:
+  1. Download release 0.2.1 and check its signature and checksum (see `docs/release.md`). Unpack it into a folder of
+     its own. Do not install it.
+  2. Stop CSR (`sudo systemctl stop csr@testnet`, or `csr`), so that nothing else uses the wallet.
+  3. Copy the data folder: `sudo cp -a /var/lib/csr /var/lib/csr-old`. The copy contains the runner's keys. Keep it
+     readable only for the `csr` user.
+  4. Create `/var/lib/csr-old/old.toml` with only `network = "testnet"` and, if your node uses another port, a
+     `[node]` section with `rpc_url`.
+  5. Run `sudo -u csr /path/to/0.2.1/csr --data-root /var/lib/csr-old --config /var/lib/csr-old/old.toml register
+     remove`. It removes one cell and prints the transaction. If it reports an error, nothing is removed.
+  6. Wait until the transaction is committed. If `register list-old` still shows such a cell, repeat step 5. Then
+     delete the copy (`sudo rm -r /var/lib/csr-old`) and start CSR again.
+- **Other cells:** there is no CSR release that can remove them with the runner's key. With `owned: false` only the
+  wallet that created the registration can remove it.
+
+A service's transaction can never spend these cells: the runner refuses to sign it.
+
 ## Uninstall
 
 Per network instance (`csr@testnet`, `csr@mainnet`):

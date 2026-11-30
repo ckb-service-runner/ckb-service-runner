@@ -6,6 +6,7 @@
 //! `chain::sign_wallet_inputs` takes a `Checked` transaction, and only `check` can make one.
 
 use crate::chain::out_point_str;
+use crate::failure::Failure;
 use crate::node::rpc::RpcClient;
 use ckb_jsonrpc_types as json;
 use ckb_types::{
@@ -116,7 +117,7 @@ fn output_of(tx: &packed::Transaction, out_point: &OutPoint) -> Result<VerifiedC
 }
 
 /// The creating transaction in a `get_transaction` answer. The `hash` the node reports is dropped unread.
-fn transaction_of(answer: &Value) -> Option<packed::Transaction> {
+pub(crate) fn transaction_of(answer: &Value) -> Option<packed::Transaction> {
     let t = &answer["transaction"];
     let mut t = t.get("inner").unwrap_or(t).clone();
     t.as_object_mut()?.remove("hash");
@@ -125,7 +126,7 @@ fn transaction_of(answer: &Value) -> Option<packed::Transaction> {
 }
 
 /// The verified cell at `out_point`.
-pub async fn verify(rpc: &RpcClient, out_point: &OutPoint) -> Result<VerifiedCell, String> {
+pub async fn verify(rpc: &RpcClient, out_point: &OutPoint) -> Result<VerifiedCell, Failure> {
     if let Some(c) = cached(out_point) {
         return Ok(c);
     }
@@ -134,7 +135,10 @@ pub async fn verify(rpc: &RpcClient, out_point: &OutPoint) -> Result<VerifiedCel
     let answer = rpc
         .call("get_transaction", json!([hash]))
         .await
-        .map_err(|e| format!("cell {name}: get_transaction: {}", printable(&e.to_string())))?;
+        .map_err(|e| Failure {
+            temporary: e.is_transport(),
+            text: format!("cell {name}: get_transaction: {}", printable(&e.to_string())),
+        })?;
     let tx = transaction_of(&answer).ok_or_else(|| {
         format!("cell {name}: the node does not know its creating transaction, so it cannot be verified")
     })?;

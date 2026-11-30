@@ -5,6 +5,8 @@
 //! operator only funds the wallet and signs the stake consent text in its own wallet.
 
 use crate::config::Config;
+use crate::failure::Failure;
+use crate::jobs::Exclusion;
 use crate::node::r2::expected_chain;
 use crate::node::rpc::{hex_u64, RpcClient, RpcError};
 use crate::presign;
@@ -1004,11 +1006,11 @@ impl Chain {
         &self.network
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, Failure> {
         self.rpc
             .call(method, params)
             .await
-            .map_err(|e| format!("{method}: {e}"))
+            .map_err(|e| Failure::rpc(method, &e))
     }
 
     async fn wait_indexer(&self) -> Result<(), String> {
@@ -1021,7 +1023,7 @@ impl Chain {
         Err("the node's indexer does not catch up with the tip".into())
     }
 
-    async fn indexer_caught_up(&self) -> Result<bool, String> {
+    async fn indexer_caught_up(&self) -> Result<bool, Failure> {
         let tip = hex_u64(&self.call("get_tip_header", json!([])).await?["number"]);
         let it = self.call("get_indexer_tip", json!([])).await?;
         Ok(match (tip, hex_u64(&it["block_number"])) {
@@ -1267,6 +1269,11 @@ impl Chain {
             epoch,
             median_ms,
         })
+    }
+
+    pub async fn tip_number(&self) -> Result<u64, Failure> {
+        let n = self.call("get_tip_block_number", json!([])).await?;
+        hex_u64(&n).ok_or_else(|| "bad tip number".into())
     }
 
     /// Live cells with this deployment's job lock, restricted to the job type.
@@ -1722,6 +1729,33 @@ impl Chain {
         Ok(json!({"tx_hash": tx_hash, "capacity_shannons": capacity}))
     }
 
+    /// The cells under the registries of earlier deployments whose dual lock names the runner. `owned` =
+    /// the runner is the owner, so the release of that deployment can remove the cell. Read only.
+    pub async fn old_registrations(&self) -> Result<Value, String> {
+        let current = self.registry_type();
+        let me = self.runner_lock_hash();
+        let mut found = Vec::new();
+        for registry in known_registry_types().filter(|r| *r != current) {
+            for c in self.cells_of_type(&registry).await? {
+                let lock = script_ref(&c.lock);
+                let args = &lock.args;
+                if !KNOWN_DUAL_LOCKS.iter().any(|k| k.0 == lock.code_hash)
+                    || !matches!(args.len(), 32 | 64)
+                    || !args.chunks(32).any(|h| h == me.as_bytes())
+                {
+                    continue;
+                }
+                found.push(json!({
+                    "outpoint": out_point_str(&c.out_point),
+                    "capacity_shannons": c.capacity,
+                    "registry_code_hash": hx(registry.code_hash().as_slice()),
+                    "owned": &args[..32] == me.as_bytes(),
+                }));
+            }
+        }
+        Ok(json!({"old_registrations": found}))
+    }
+
     /// Broadcasts a signed transaction file (ckb-cli tx file or a bare transaction).
     pub async fn submit(&self, file: &Value) -> Result<Value, String> {
         let raw = file.get("transaction").unwrap_or(file).clone();
@@ -1759,7 +1793,7 @@ impl Chain {
     }
 
     /// A live cell (output and data); `None` if it is dead or unknown.
-    pub async fn live_cell(&self, outpoint: &str) -> Result<Option<(CellOutput, Vec<u8>)>, String> {
+    pub async fn live_cell(&self, outpoint: &str) -> Result<Option<(CellOutput, Vec<u8>)>, Failure> {
         let (h, i) = parse_out_point(outpoint)?;
         let r = self
             .call(
@@ -1786,7 +1820,7 @@ impl Chain {
     }
 
     /// Is the cell live? The cell data is not requested.
-    pub async fn is_live(&self, outpoint: &str) -> Result<bool, String> {
+    pub async fn is_live(&self, outpoint: &str) -> Result<bool, Failure> {
         let (h, i) = parse_out_point(outpoint)?;
         let point = json!({"tx_hash": h, "index": format!("0x{i:x}")});
         let r = self.call("get_live_cell", json!([point, false])).await?;
@@ -1834,50 +1868,91 @@ impl Chain {
     }
 
     /// Finds the script with lock hash `want` among the cells around the transaction that created
-    /// `outpoint`: its outputs and spent inputs, following earlier job cells backwards.
-    pub async fn find_lock(&self, outpoint: &str, want: &[u8]) -> Result<Option<Script>, String> {
-        let tx_of = |r: &Value| -> Value {
-            let t = &r["transaction"];
-            t.get("inner").unwrap_or(t).clone()
-        };
+    /// `outpoint`: its outputs and spent inputs, following earlier job cells backwards. Each transaction is
+    /// requested once, with at most `REFUND_LOCK_REQUESTS` requests; then the script counts as not found.
+    /// The node's answers are not trusted: only the hash of the script counts.
+    pub async fn find_lock(&self, outpoint: &str, want: &[u8]) -> Result<Option<Script>, Failure> {
         let job_lock = self.job_lock_script();
-        let (mut hash, _) = parse_out_point(outpoint)?;
-        for _ in 0..64 {
-            let tx = tx_of(&self.call("get_transaction", json!([hash])).await?);
-            let lock_of = |o: &Value| serde_json::from_value::<json::Script>(o["lock"].clone());
-            for o in tx["outputs"].as_array().into_iter().flatten() {
-                if let Ok(l) = lock_of(o) {
-                    let l = Script::from(l);
-                    if script_hash(&l).as_bytes() == want {
-                        return Ok(Some(l));
-                    }
-                }
+        let fits = |l: &Script| {
+            l.as_slice().len() <= REFUND_LOCK_MAX_BYTES && script_hash(l).as_bytes() == want
+        };
+        let mut txs = TxReader::new(self);
+        let (h, i) = parse_out_point(outpoint)?;
+        let mut job = out_point_from(&h, i)?;
+        // Each step reads one more transaction, unless the node's answers form a circle.
+        for _ in 0..REFUND_LOCK_REQUESTS {
+            let Some(tx) = txs.get(&job.tx_hash()).await? else {
+                return Ok(None);
+            };
+            if let Some(l) = tx.raw().outputs().into_iter().map(|o| o.lock()).find(|l| fits(l)) {
+                return Ok(Some(l));
+            }
+            // A recreated job cell is at the index of the job input, so that input is looked at first. The
+            // transaction of an earlier run has only the runner's other inputs.
+            let index: u32 = job.index().unpack();
+            let mut spent: Vec<OutPoint> =
+                tx.raw().inputs().into_iter().map(|i| i.previous_output()).collect();
+            if (index as usize) < spent.len() {
+                spent[..=index as usize].rotate_right(1);
             }
             let mut previous_job = None;
-            for input in tx["inputs"].as_array().into_iter().flatten() {
-                let prev = &input["previous_output"];
-                let Some(h) = prev["tx_hash"].as_str() else {
+            for point in spent {
+                let Some(lock) = txs.lock_of(&point).await? else {
                     continue;
                 };
-                let idx = hex_u64(&prev["index"]).unwrap_or(0) as usize;
-                let ptx = tx_of(&self.call("get_transaction", json!([h])).await?);
-                let Ok(l) = lock_of(&ptx["outputs"][idx]) else {
-                    continue;
-                };
-                let l = Script::from(l);
-                if script_hash(&l).as_bytes() == want {
-                    return Ok(Some(l));
+                if fits(&lock) {
+                    return Ok(Some(lock));
                 }
-                if l == job_lock {
-                    previous_job = Some(h.to_string());
+                if lock == job_lock {
+                    previous_job = Some(point);
+                    break;
                 }
             }
             match previous_job {
-                Some(h) => hash = h,
+                Some(p) => job = p,
                 None => return Ok(None),
             }
         }
         Ok(None)
+    }
+
+    /// A trial settlement of `job` without a skeleton: checked like a real one, but not signed. An error
+    /// says why the job must not be run.
+    pub async fn trial_settlement(&self, ctx: &RunContext, job: &RunJob) -> Result<(), Exclusion> {
+        let refuse = |why: Exclusion, text: &str| {
+            let text = presign::printable(text);
+            tracing::debug!("job {} is not run ({}): {text}", job.outpoint, why.as_str());
+            Err(why)
+        };
+        let left = match (&job.refund_lock, job.remaining_runs <= 1) {
+            (None, _) => return refuse(Exclusion::RefundLockUnknown, "no refund lock"),
+            (Some(l), true) => occupied(l, None, 0),
+            (Some(_), false) => occupied(
+                &self.job_lock_script(),
+                Some(&self.job_type_script(&job.service_code_hash)),
+                job.data.len(),
+            ),
+        };
+        let draft = match self.draft_run(ctx, job).await {
+            Ok(d) => d,
+            Err(f) if f.temporary => return refuse(Exclusion::CheckFailed, &f),
+            Err(f) => return refuse(Exclusion::NotVerified, &f),
+        };
+        // `draft_run` has compared the capacity with the verified cell.
+        let after = job
+            .capacity
+            .checked_sub(job.tip_shannons)
+            .and_then(|c| c.checked_sub(job.max_fee_shannons));
+        if after.is_none_or(|c| c < left) {
+            return refuse(Exclusion::Underfunded, "it cannot pay for the output it leaves");
+        }
+        if draft.fee > job.max_fee_shannons.min(presign::MAX_FEE_SHANNONS) {
+            return refuse(Exclusion::FeeAboveLimit, &format!("the fee is {} shannons", draft.fee));
+        }
+        match draft.check(job.max_fee_shannons) {
+            Ok(_) => Ok(()),
+            Err(e) => refuse(Exclusion::NotVerified, &e),
+        }
     }
 
     /// Builds and signs the run transaction of `job` on top of `ctx` (see `job-cell-standard.md`
@@ -1891,17 +1966,34 @@ impl Chain {
         &self,
         ctx: &RunContext,
         job: &RunJob,
-        may_sign: &(dyn Fn() -> Result<(), String> + Sync),
-    ) -> Result<BuiltRun, String> {
+        may_sign: &(dyn Fn() -> Result<(), Failure> + Sync),
+    ) -> Result<BuiltRun, Failure> {
+        let key = self
+            .service_key
+            .as_ref()
+            .ok_or("the service key is not available")?;
+        let checked = self.draft_run(ctx, job).await?.check(job.max_fee_shannons)?;
+        may_sign()?;
+        let tx = sign_wallet_inputs(&checked, 1, key)?;
+        let next = RunContext {
+            runner: presign::own_output(&tx, 0)?,
+            deps: ctx.deps.clone(),
+        };
+        Ok(BuiltRun {
+            tx_hash: hx(tx.hash().as_slice()),
+            tx,
+            fee: checked.fee(),
+            next,
+        })
+    }
+
+    /// The unsigned transaction of `build_run` with the fee for its size, not yet checked.
+    async fn draft_run(&self, ctx: &RunContext, job: &RunJob) -> Result<Draft, Failure> {
         // Before any node request.
         if let Some(t) = &job.skeleton {
             let (h, i) = parse_out_point(&job.outpoint)?;
             check_skeleton(t, &out_point_from(&h, i)?, job.max_fee_shannons)?;
         }
-        let key = self
-            .service_key
-            .as_ref()
-            .ok_or("the service key is not available")?;
         let wallet = self.wallet_input(ctx.runner.clone())?;
         let job_input = self.job_input(job).await?;
         let mut all = vec![wallet, job_input];
@@ -2005,29 +2097,17 @@ impl Chain {
             )
         };
         let fee = fee_for_size(build(0)?.data().as_slice().len())?;
-        let checked = presign::check(
-            build(fee)?,
-            all,
-            &outputs(fee)?,
-            Some(job.max_fee_shannons),
-        )?;
-        may_sign()?;
-        let tx = sign_wallet_inputs(&checked, 1, key)?;
-        let next = RunContext {
-            runner: presign::own_output(&tx, 0)?,
-            deps: ctx.deps.clone(),
-        };
-        Ok(BuiltRun {
-            tx_hash: hx(tx.hash().as_slice()),
-            tx,
-            fee: checked.fee(),
-            next,
+        Ok(Draft {
+            tx: build(fee)?,
+            inputs: all,
+            outputs: outputs(fee)?,
+            fee,
         })
     }
 
     /// The job cell as an input: verified, exactly this deployment's job lock and the job type of the service
     /// that ran, with the data that was run. The terms in `job` are the ones in that data.
-    async fn job_input(&self, job: &RunJob) -> Result<presign::Input, String> {
+    async fn job_input(&self, job: &RunJob) -> Result<presign::Input, Failure> {
         let (h, i) = parse_out_point(&job.outpoint)?;
         let cell = presign::verify(&self.rpc, &out_point_from(&h, i)?).await?;
         let input = presign::Input::new(
@@ -2040,10 +2120,10 @@ impl Chain {
             },
         )?;
         let differs = |what: &str| {
-            Err(format!(
+            Err(Failure::from(format!(
                 "the {what} of job {} is not the one of its verified cell; nothing is signed",
                 job.outpoint
-            ))
+            )))
         };
         if input.cell.capacity() != job.capacity {
             return differs("capacity");
@@ -2070,8 +2150,9 @@ impl Chain {
         Ok(input)
     }
 
-    /// Broadcasts a run transaction; the error carries the node's message.
-    pub async fn send(&self, tx: &TransactionView) -> Result<String, String> {
+    /// Broadcasts a run transaction; the error carries the node's message. It is temporary when the node
+    /// gave no answer.
+    pub async fn send(&self, tx: &TransactionView) -> Result<String, Failure> {
         let t = json::TransactionView::from(tx.clone()).inner;
         match self
             .rpc
@@ -2079,8 +2160,8 @@ impl Chain {
             .await
         {
             Ok(h) => Ok(h.as_str().unwrap_or_default().to_string()),
-            Err(RpcError::Rpc { message, .. }) => Err(message),
-            Err(e) => Err(e.to_string()),
+            Err(RpcError::Rpc { message, .. }) => Err(message.into()),
+            Err(e) => Err(Failure::temporary(e.to_string())),
         }
     }
 
@@ -2105,14 +2186,14 @@ impl Chain {
     async fn skeleton_inputs(
         &self,
         tx: &packed::Transaction,
-    ) -> Result<Vec<presign::VerifiedCell>, String> {
+    ) -> Result<Vec<presign::VerifiedCell>, Failure> {
         let policy = self.skeleton_policy();
         let mut cells = Vec::new();
         for (index, i) in tx.raw().inputs().into_iter().enumerate() {
             let point = i.previous_output();
             let op = out_point_str(&point);
             if !self.is_live(&op).await? {
-                return Err(format!("skeleton input {op} is not live"));
+                return Err(format!("skeleton input {op} is not live").into());
             }
             let cell = presign::verify(&self.rpc, &point).await?;
             let type_script = cell.type_().map(|t| script_ref(&t));
@@ -2135,7 +2216,7 @@ impl Chain {
 
     /// Molecule `CellOutput` and data of a live cell, molecule `Header` or `Transaction` for the
     /// `chain_read` service call.
-    pub async fn read_for_service(&self, kind: u64, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub async fn read_for_service(&self, kind: u64, key: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
         match kind {
             0 | 1 => {
                 let h = hx(&key[..32]);
@@ -2175,11 +2256,11 @@ impl Chain {
         script: &Script,
         script_type: u64,
         limit: usize,
-    ) -> Result<Vec<OutPoint>, String> {
+    ) -> Result<Vec<OutPoint>, Failure> {
         // A service does not wait for an indexer that is behind.
         check_script(script)?;
         if !self.indexer_caught_up().await? {
-            return Err("the node's indexer is behind the tip".into());
+            return Err(Failure::temporary("the node's indexer is behind the tip"));
         }
         let key = json!({
             "script": json::Script::from(script.clone()),
@@ -2227,6 +2308,59 @@ pub struct RunJob {
     pub remaining_runs: u32,
     pub refund_lock: Option<Script>,
     pub skeleton: Option<packed::Transaction>,
+}
+
+/// The most node requests and the largest script of a search for a refund lock (`Chain::find_lock`).
+pub const REFUND_LOCK_REQUESTS: usize = 16;
+pub const REFUND_LOCK_MAX_BYTES: usize = 4096;
+
+/// Reads transactions for `Chain::find_lock`: each one once, up to the request limit.
+struct TxReader<'a> {
+    chain: &'a Chain,
+    seen: std::collections::HashMap<packed::Byte32, Option<packed::Transaction>>,
+}
+
+impl<'a> TxReader<'a> {
+    fn new(chain: &'a Chain) -> TxReader<'a> {
+        TxReader {
+            chain,
+            seen: Default::default(),
+        }
+    }
+
+    /// `None` if the node does not know the transaction, or no request is left.
+    async fn get(&mut self, hash: &packed::Byte32) -> Result<Option<packed::Transaction>, Failure> {
+        if let Some(t) = self.seen.get(hash) {
+            return Ok(t.clone());
+        }
+        if self.seen.len() >= REFUND_LOCK_REQUESTS {
+            return Ok(None);
+        }
+        let answer = self.chain.call("get_transaction", json!([hx(hash.as_slice())])).await?;
+        let tx = presign::transaction_of(&answer);
+        self.seen.insert(hash.clone(), tx.clone());
+        Ok(tx)
+    }
+
+    async fn lock_of(&mut self, point: &OutPoint) -> Result<Option<Script>, Failure> {
+        let i: u32 = point.index().unpack();
+        let tx = self.get(&point.tx_hash()).await?;
+        Ok(tx.and_then(|t| t.raw().outputs().get(i as usize)).map(|o| o.lock()))
+    }
+}
+
+/// An unsigned run transaction: what `presign::check` needs, and the fee for its size.
+struct Draft {
+    tx: TransactionView,
+    inputs: Vec<presign::Input>,
+    outputs: Vec<presign::Output>,
+    fee: u64,
+}
+
+impl Draft {
+    fn check(self, max_fee: u64) -> Result<presign::Checked, String> {
+        presign::check(self.tx, self.inputs, &self.outputs, Some(max_fee))
+    }
 }
 
 pub struct BuiltRun {
@@ -2405,7 +2539,47 @@ pub(crate) fn parse_skeleton(
     Ok(tx)
 }
 
-/// What a skeleton input must not be: a cell owned by the runner.
+/// The testnet deployments of the CSR contracts (all `data2`). A skeleton never spends a cell of any of
+/// them. Hashes are only added to these lists: cells of an old deployment can still be live.
+const KNOWN_DUAL_LOCKS: [H256; 2] = [
+    h256!("0xe81c8076b9fd9e18e2394a5933f841b6ce924d398d52bdcd26f876378a7feb76"),
+    h256!("0x1d934fbd6f1e7bf0bfe39119f321c625659e61c479f2b1740f30d790ebf1c2d5"),
+];
+const KNOWN_REGISTRIES: [H256; 4] = [
+    h256!("0x47fee83ea91eabdfc8827045f63fe051b8fee5c05b9280a35f42f2e3597d3f36"),
+    h256!("0x4796879ebfc99db2cfd6205545382ab81a662bfdac7cc276d438f8aaef1788eb"),
+    h256!("0x411aceb357a61684226169902cab2ccf64f470f0aaf93687d7cd2904f3c741d8"),
+    h256!("0xc047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067"),
+];
+const KNOWN_JOB_LOCKS: [H256; 3] = [
+    h256!("0x7dc04432bf57078a8865e119aae43644adee88f3098467375939eb4c9364a66b"),
+    h256!("0x93122d3717533f248c22b7a4cf208f1bcf5226799b890fc758dc494e9d3d0657"),
+    h256!("0x74f086bb31e2499b0674667639049a8e866e9fdb96fb8986b67d51a1356517c7"),
+];
+/// The float lock of the first deployment; its args can name the runner as well.
+const KNOWN_FLOAT_LOCK: H256 =
+    h256!("0x12e08905bf148b00a0a492b709deb88a46c08e5fb9c80be6395034867543dd37");
+
+/// The type args of the registry cells: the config cell's type hash before contracts v3, its Type ID since.
+const REGISTRY_ARGS_V2: H256 =
+    h256!("0x581bc7bfe6c621361d665f79452e4ce3c8644d134980c0d29ca5302cd6b37439");
+const REGISTRY_ARGS_V3: H256 =
+    h256!("0x912124d6e825500f3ef8b5d91f213d637e4b23ddf9f44a8142ed9a5e70678bc2");
+
+/// The registry type scripts of the testnet deployments, oldest first.
+fn known_registry_types() -> impl Iterator<Item = Script> {
+    KNOWN_REGISTRIES.iter().enumerate().map(|(i, code_hash)| {
+        let args = if i < 3 { REGISTRY_ARGS_V2 } else { REGISTRY_ARGS_V3 };
+        Script::new_builder()
+            .code_hash(code_hash.pack())
+            .hash_type(packed::Byte::new(ScriptHashType::Data2 as u8))
+            .args(Bytes::copy_from_slice(args.as_bytes()).pack())
+            .build()
+    })
+}
+
+/// What a skeleton input must not be: a cell owned by the runner. The hashes of the current deployment are
+/// here; `check_skeleton_input` also knows the earlier ones.
 pub struct SkeletonPolicy {
     pub runner_lock: ScriptRef,
     pub runner_lock_hash: [u8; 32],
@@ -2414,30 +2588,200 @@ pub struct SkeletonPolicy {
     pub registry_type: ([u8; 32], u8),
 }
 
-/// Rejects a skeleton input that is a runner-owned cell: the runner wallet lock, a dual lock naming
-/// the runner lock hash, a job cell or a registry cell (F-SEC-001).
+/// Rejects a skeleton input that is a runner-owned cell (F-SEC-001): the runner wallet lock, a dual lock
+/// naming the runner (or with malformed args), a job cell or a registry cell, of any CSR deployment. Only
+/// the code hash is compared: each hash names one program, whatever the hash type.
 pub fn check_skeleton_input(
     p: &SkeletonPolicy,
     index: usize,
     lock: &ScriptRef,
     type_script: Option<&ScriptRef>,
 ) -> Result<(), String> {
-    let is = |s: &ScriptRef, k: &([u8; 32], u8)| s.code_hash == k.0 && s.hash_type == k.1;
+    let is = |s: &ScriptRef, current: &([u8; 32], u8), known: &[H256]| {
+        s.code_hash == current.0 || known.iter().any(|k| k.0 == s.code_hash)
+    };
+    let names_runner = || match lock.args.len() {
+        32 | 64 => lock.args.chunks(32).any(|h| h == p.runner_lock_hash),
+        _ => true,
+    };
     let reason = if *lock == p.runner_lock {
         "is a cell of the runner wallet"
-    } else if is(lock, &p.dual_lock)
-        && lock.args.len() == 64
-        && (lock.args[..32] == p.runner_lock_hash || lock.args[32..] == p.runner_lock_hash)
-    {
+    } else if is(lock, &p.dual_lock, &KNOWN_DUAL_LOCKS) && names_runner() {
         "is locked by a dual lock naming the runner"
-    } else if is(lock, &p.job_lock) {
+    } else if is(lock, &p.job_lock, &KNOWN_JOB_LOCKS) {
         "is a job cell"
-    } else if type_script.is_some_and(|t| is(t, &p.registry_type)) {
+    } else if lock.code_hash == KNOWN_FLOAT_LOCK.0 {
+        "is a cell of an old CSR deployment"
+    } else if type_script.is_some_and(|t| is(t, &p.registry_type, &KNOWN_REGISTRIES)) {
         "is a registry cell"
     } else {
         return Ok(());
     };
     Err(format!("skeleton input {index} {reason}: a skeleton must not spend runner-owned cells"))
+}
+
+#[cfg(test)]
+mod audit_guard_tests {
+    use super::*;
+    use crate::testnode::{deployed, deployment, hx as hex0x, job_data, key, output, rig, script_json, Rig};
+
+    /// The scripts of the A8 deployment.
+    fn a8(name: &str, args: &str) -> Script {
+        let d: Value = serde_json::from_str(include_str!("testdata/deployments-testnet-a8.json")).unwrap();
+        let s = &d["scripts"][name];
+        crate::testnode::script_of(
+            json!({"code_hash": s["code_hash"], "hash_type": s["hash_type"], "args": args}),
+        )
+    }
+
+    fn data2(code_hash: &H256, args: &[u8]) -> Script {
+        Script::new_builder()
+            .code_hash(code_hash.pack())
+            .hash_type(packed::Byte::new(ScriptHashType::Data2 as u8))
+            .args(Bytes::copy_from_slice(args).pack())
+            .build()
+    }
+
+    fn other() -> Script {
+        key(0x42).1
+    }
+
+    /// Builds the settlement of a real job whose skeleton spends a real cell with these scripts and pays
+    /// another lock. `Err` = why nothing was signed.
+    async fn settle(r: &Rig, lock: &Script, type_: Option<&Script>) -> Result<TransactionView, String> {
+        let cap = 545 * CKB;
+        let live = r.w.lock().unwrap().add(output(cap, lock, type_), &[0; 373]);
+        let (h, i) = parse_out_point(&live).unwrap();
+        let skeleton = TransactionBuilder::default()
+            .input(CellInput::new(out_point_from(&h, i).unwrap(), 0))
+            .output(output(cap, &other(), None))
+            .output_data(Bytes::new().pack())
+            .build()
+            .data();
+        let data = job_data(CKB, 10_000_000, 70_000_000, 5000, &other(), 1);
+        let chain = r.chain().await;
+        let ctx = chain.run_context().await.unwrap();
+        let job = RunJob {
+            outpoint: r.add_job(400 * CKB, &data, &other()),
+            service_code_hash: hex::decode(&r.service[2..]).unwrap(),
+            capacity: 400 * CKB,
+            data,
+            since: 0,
+            tip_shannons: CKB,
+            max_fee_shannons: 10_000_000,
+            remaining_runs: 1,
+            refund_lock: Some(other()),
+            skeleton: Some(skeleton),
+        };
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let may_sign = || {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let built = chain.build_run(&ctx, &job, &may_sign).await;
+        // Refused before anything was about to be signed.
+        assert_eq!(asked.into_inner(), built.is_ok());
+        built.map(|b| b.tx).map_err(String::from)
+    }
+
+    async fn ready() -> Rig {
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(1000 * CKB);
+        r
+    }
+
+    #[tokio::test]
+    async fn audit_p5_4_guard_protects_old_deployments() {
+        let r = ready().await;
+        let me = r.runner_lock.calc_script_hash();
+        let me = me.as_slice();
+        let twice = hex0x([me, me].concat());
+        let config = REGISTRY_ARGS_V2.to_string();
+        let config = format!("0x{}", config.trim_start_matches("0x"));
+
+        // An A8 registration that the runner owns, and the current one (control).
+        let old = (a8("dual_lock", &twice), a8("registry", &config));
+        let now = (deployed("dual_lock", &twice), crate::testnode::registry_type());
+        for (lock, type_) in [&old, &now] {
+            for t in [Some(type_), None] {
+                let e = settle(&r, lock, t).await.unwrap_err();
+                assert!(e.contains("skeleton input 0 is locked by a dual lock naming the runner"), "{e}");
+            }
+            let e = settle(&r, &other(), Some(type_)).await.unwrap_err();
+            assert!(e.contains("is a registry cell"), "{e}");
+        }
+        // Every deployment.
+        for registry in &KNOWN_REGISTRIES {
+            let e = settle(&r, &other(), Some(&data2(registry, &[1; 32]))).await.unwrap_err();
+            assert!(e.contains("is a registry cell"), "{e}");
+        }
+        for job_lock in &KNOWN_JOB_LOCKS {
+            let e = settle(&r, &data2(job_lock, &[1; 32]), None).await.unwrap_err();
+            assert!(e.contains("is a job cell"), "{e}");
+        }
+        let e = settle(&r, &data2(&KNOWN_FLOAT_LOCK, &[1; 72]), None).await.unwrap_err();
+        assert!(e.contains("old CSR deployment"), "{e}");
+        // The lists contain the current deployment.
+        let hash = |name: &str| -> H256 {
+            serde_json::from_value(deployment()["scripts"][name]["code_hash"].clone()).unwrap()
+        };
+        assert!(KNOWN_DUAL_LOCKS.contains(&hash("dual_lock")));
+        assert!(KNOWN_REGISTRIES.contains(&hash("registry")));
+        assert!(KNOWN_JOB_LOCKS.contains(&hash("job_lock")));
+
+        // Control: a cell that has nothing to do with CSR can be spent.
+        let tx = settle(&r, &other(), None).await.unwrap();
+        assert_eq!(script_json(&tx.outputs().get(2).unwrap().lock()), script_json(&other()));
+    }
+
+    #[tokio::test]
+    async fn audit_p5_4_guard_protects_32_byte_dual_lock_args() {
+        let r = ready().await;
+        let me = r.runner_lock.calc_script_hash().as_slice().to_vec();
+        let foreign = vec![0x55u8; 32];
+        for dual in &KNOWN_DUAL_LOCKS {
+            let protected = [
+                me.clone(),
+                [me.clone(), foreign.clone()].concat(),
+                [foreign.clone(), me.clone()].concat(),
+                // Malformed args.
+                vec![],
+                vec![0x55; 20],
+                vec![0x55; 33],
+                [me.clone(), vec![0]].concat(),
+                vec![0x55; 96],
+            ];
+            for args in protected {
+                let e = settle(&r, &data2(dual, &args), None).await.unwrap_err();
+                assert!(e.contains("dual lock"), "{} bytes: {e}", args.len());
+            }
+            // Control: dual locks of others.
+            for args in [foreign.clone(), vec![0x55; 64]] {
+                assert!(settle(&r, &data2(dual, &args), None).await.is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_old_finds_only_own_cells_of_old_registries() {
+        let r = ready().await;
+        let me = r.runner_lock.calc_script_hash().as_slice().to_vec();
+        let foreign = vec![0x55u8; 32];
+        let old: Vec<Script> = known_registry_types().take(3).collect();
+        let add = |args: Vec<u8>, type_: &Script| {
+            let lock = data2(&KNOWN_DUAL_LOCKS[0], &args);
+            r.w.lock().unwrap().add(output(543 * CKB, &lock, Some(type_)), &[0; 10])
+        };
+        let mine = add([me.clone(), me.clone()].concat(), &old[2]);
+        let operated = add([foreign.clone(), me.clone()].concat(), &old[0]);
+        add([foreign.clone(), foreign].concat(), &old[2]);
+        let found = r.chain().await.old_registrations().await.unwrap();
+        let found = found["old_registrations"].as_array().unwrap().clone();
+        let seen: Vec<_> = found.iter().map(|c| (c["outpoint"].clone(), c["owned"].clone())).collect();
+        assert_eq!(seen, [(json!(operated), json!(false)), (json!(mine), json!(true))]);
+        assert_eq!(found[1]["capacity_shannons"], 543 * CKB);
+    }
 }
 
 #[cfg(test)]

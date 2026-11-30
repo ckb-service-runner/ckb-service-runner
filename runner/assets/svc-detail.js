@@ -39,7 +39,7 @@
     var title = (item && item.name) || svc.name || shortId(id);
     var parts = [];
     if (item && item.version) parts.push(item.version);
-    if (item && item.publisher_address) parts.push('by ' + shortAddress(item.publisher_address));
+    if (item && item.publisher_address) parts.push('manifest by ' + shortAddress(item.publisher_address) + ' (not verified)');
     parts.push(shortId(id));
     return { title: title, sub: parts.join(' · '), noManifest: noManifest };
   }
@@ -58,7 +58,9 @@
       add('Name', item.name);
       add('Version', item.version);
       add('Description', item.description);
-      add('Publisher', item.publisher_address, explorerAddressUrl(ex, item.publisher_address), true);
+      add('Publisher', item.publisher_address && item.publisher_address + ' (manifest publisher, not verified)',
+        explorerAddressUrl(ex, item.publisher_address), true);
+      add('Same service ID', item.publishers > 1 ? publishersNote(item) : '');
       add('Project', item.url, safeUrl(item.url));
       add('Source', item.source, safeUrl(item.source));
       if (item.first_seen_ms) add('First seen', fmt(item.first_seen_ms));
@@ -75,6 +77,10 @@
     var mop = svc.manifest_outpoint || (item && item.outpoint);
     add('Manifest cell', mop, explorerTxUrl(ex, mop), true);
     return rows;
+  }
+
+  function publishersNote(item) {
+    return item.publishers + ' publishers have a manifest with this service ID. The code is the same; the name, text and links are each publisher\'s own.';
   }
 
   function approveWarning(svc, item) {
@@ -97,6 +103,6 @@
     CLAIM_NOTE: CLAIM_NOTE, NO_MANIFEST_WARNING: NO_MANIFEST_WARNING,
     shortId: shortId, shortAddress: shortAddress, outpointTx: outpointTx,
     explorerTxUrl: explorerTxUrl, explorerAddressUrl: explorerAddressUrl, safeUrl: safeUrl,
-    displayName: displayName, facts: facts, approveWarning: approveWarning, verifyText: verifyText
+    publishersNote: publishersNote, displayName: displayName, facts: facts, approveWarning: approveWarning, verifyText: verifyText
   };
 })();

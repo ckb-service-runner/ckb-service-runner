@@ -33,6 +33,8 @@ pubkey = ""                         # empty = network default; 0x + 66 hex (comp
 enabled = false
 allowed_services = []               # service IDs (the code hash for single-binary services): 0x + 64 hex characters each
 min_ckb_per_mcycle = 0.0
+expiry_margin = 30                  # 10..=100000, a run starts only if the job expires more than this many blocks later
+min_job_cycles = 1000000            # >= 1, the tip rate of a job counts at least this many cycles
 
 [catalog]
 enabled = true                      # read the on-chain service catalog from your own node (nothing runs without your click)

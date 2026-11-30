@@ -68,12 +68,16 @@ the 32 bytes.
 Within a day (at start, daily and on "Refresh") every runner lists your manifest on the Services page with name,
 version, description and links, and the Overview shows **"New service available: <name>"** until the operator opens
 the Services page or dismisses it. The operator clicks *Add* (or *Add & approve*); only then does the runner run your
-jobs. Links are shown as text and, for `https://` URLs only, as links; runners never fetch them. If you update the
+jobs. *Add & approve* sends the service ID and the manifest cell that the page shows: if either has changed, nothing is
+added and the page shows the current values. The runner also refuses a manifest with a newer `min_csr`, and does not
+approve a deprecated one this way. The address shown is that of the manifest cell, as "manifest publisher (not
+verified)": it does not prove who published the manifest or wrote the code. If several publishers have a manifest for
+one service ID, the page says so. Links are shown as text and, for `https://` URLs only, as links; runners never fetch them. If you update the
 manifest, runners that already added the service show "Update available" on its row. If jobs name a service ID that
 has no manifest, runners list it as "seen on chain" without a description.
 
 When an operator clicks **Details** on a service (or **approve**), the **detail panel** shows name, version,
-description, project link, source link, publisher address, first seen, minimum CSR version and whether the service is
+description, project link, source link, manifest publisher address (not verified), first seen, minimum CSR version and whether the service is
 deprecated, plus the code, data and manifest cells with explorer links. The operator can press **Verify binary**: the
 runner reads the cells from its own node and recomputes the service ID. The project and source links are shown as the
 publisher's own claim, not a proof. A good description and a source link that really builds the binary make approval

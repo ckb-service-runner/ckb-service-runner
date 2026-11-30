@@ -76,6 +76,8 @@ pub struct HostState {
     pub deadline: Option<Instant>,
     /// Set from outside to stop the run (the service is no longer approved, or the runner shuts down).
     pub stop: Arc<AtomicBool>,
+    /// A node call failed because the node cannot be reached or is behind.
+    pub node_unavailable: bool,
     /// Storage write calls so far.
     storage_writes: u32,
 }
@@ -88,6 +90,8 @@ pub const MAX_QUERY_RESULTS: usize = 64;
 pub enum ChainError {
     /// The deadline of the run has passed.
     Deadline,
+    /// The node cannot be reached or is behind: the run may be tried again.
+    Unavailable(String),
     Failed(String),
 }
 
@@ -126,6 +130,7 @@ impl HostState {
             chain: None,
             deadline: None,
             stop: Arc::new(AtomicBool::new(false)),
+            node_unavailable: false,
             storage_writes: 0,
         }
     }
@@ -589,7 +594,9 @@ impl Host {
                 };
                 m.add_cycles(NODE_CALL_CYCLES)?;
                 let key = read_mem(m, a1, key_len)?;
-                match chain.read(a0, &key, st.deadline).map_err(chain_error)? {
+                let answer = chain.read(a0, &key, st.deadline);
+                st.node_unavailable |= matches!(answer, Err(ChainError::Unavailable(_)));
+                match answer.map_err(chain_error)? {
                     Some(d) if d.len() > MAX_CHAIN_READ_BYTES => SVC_TOO_LARGE,
                     Some(d) => {
                         // The size is only known now: the whole object is charged, however much is copied.
@@ -610,7 +617,9 @@ impl Host {
                 }
                 m.add_cycles(NODE_CALL_CYCLES)?;
                 let script = read_mem(m, a0, a1)?;
-                match chain.query(&script, a2, st.deadline).map_err(chain_error)? {
+                let answer = chain.query(&script, a2, st.deadline);
+                st.node_unavailable |= matches!(answer, Err(ChainError::Unavailable(_)));
+                match answer.map_err(chain_error)? {
                     Some(ops) => {
                         write_partial(m, &out_point_vec(&ops), a3, a4, a5)?;
                         SVC_OK
@@ -627,7 +636,7 @@ impl Host {
 fn chain_error(e: ChainError) -> Error {
     match e {
         ChainError::Deadline => Error::Pause,
-        ChainError::Failed(e) => Error::External(format!("csr:chain: {}", crate::presign::printable(&e))),
+        ChainError::Unavailable(e) | ChainError::Failed(e) => Error::External(format!("csr:chain: {}", crate::presign::printable(&e))),
     }
 }
 

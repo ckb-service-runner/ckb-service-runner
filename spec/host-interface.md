@@ -126,7 +126,9 @@ these does not hold:
 Building the transaction, with all its node requests, may take at most 60 seconds.
 
 A skeleton input must not be a runner-owned cell: a cell with the runner wallet lock, a dual lock naming the
-runner lock hash, a job cell, or a registry cell. Such a skeleton is rejected before signing and the run fails.
+runner lock hash (32- or 64-byte args), a dual lock with args of any other length, a job cell, or a registry cell.
+This holds for **all CSR deployments**, also earlier ones, and for every cell of the first deployment's float lock.
+Only the code hash is compared. Such a skeleton is rejected before signing and the run fails.
 
 ## Result
 

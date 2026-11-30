@@ -152,15 +152,81 @@ pub fn store_manifest(
     Ok(json!({"service_id": id, "code_hash": id, "name": m.name, "type_id": raw.type_id}))
 }
 
+/// What the operator saw when choosing a manifest.
+pub struct Shown {
+    pub service_id: String,
+    /// Out point of the manifest cell.
+    pub outpoint: String,
+}
+
+pub enum AddError {
+    /// The manifest is no longer the one that was shown; the current values.
+    Changed { service_id: String, outpoint: String },
+    /// The manifest does not allow it: `min_csr` or `deprecated`.
+    Refused(&'static str, String),
+    Other(String),
+}
+
+impl From<String> for AddError {
+    fn from(e: String) -> AddError {
+        AddError::Other(e)
+    }
+}
+
+impl AddError {
+    pub fn message(&self) -> String {
+        match self {
+            AddError::Changed { service_id, outpoint } => format!(
+                "the manifest has changed: it is now {outpoint} with the service ID {service_id}"
+            ),
+            AddError::Refused(_, m) | AddError::Other(m) => m.clone(),
+        }
+    }
+}
+
+/// Checks the current manifest before anything is stored: against what was shown, its `min_csr` and, for an
+/// approval, `deprecated`.
+fn check_manifest(
+    raw: &RawManifest,
+    m: &catalog::Manifest,
+    shown: Option<&Shown>,
+    approve: bool,
+) -> Result<(), AddError> {
+    let service_id = format!("0x{}", hex::encode(m.service_id()));
+    if shown.is_some_and(|s| {
+        !s.service_id.eq_ignore_ascii_case(&service_id)
+            || !s.outpoint.eq_ignore_ascii_case(&raw.outpoint)
+    }) {
+        return Err(AddError::Changed {
+            service_id,
+            outpoint: raw.outpoint.clone(),
+        });
+    }
+    catalog::runnable(&m.min_csr, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| AddError::Refused("needs_newer_csr", e))?;
+    if approve && m.deprecated {
+        return Err(AddError::Refused(
+            "deprecated",
+            "the manifest is marked as deprecated; add the service without approving it, and approve it \
+             separately if you still want to run it"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Adds a service from its manifest cell: `target` is the manifest's Type ID (`0x` + 64 hex) or the out point
-/// of the manifest cell. Reads the manifest, the code cell and the data cells from the node.
+/// of the manifest cell. Reads the manifest, the code cell and the data cells from the node. Nothing is stored
+/// when the manifest is not the one `shown`, needs a newer csr or, with `approve`, is deprecated.
 pub async fn add_from_manifest(
     db: &Db,
     rpc: &RpcClient,
     script: &ckb_jsonrpc_types::Script,
     network: &str,
     target: &str,
-) -> Result<Value, String> {
+    shown: Option<&Shown>,
+    approve: bool,
+) -> Result<Value, AddError> {
     let type_id = if target.contains(':') {
         let cell = live_cell_type_args(rpc, target).await?;
         format!("0x{}", hex::encode(cell))
@@ -168,7 +234,7 @@ pub async fn add_from_manifest(
         target.to_ascii_lowercase()
     };
     if type_id.len() != 66 || hex::decode(&type_id[2..]).is_err() {
-        return Err("--manifest must be a Type ID (0x + 64 hex) or a manifest out point 0x<tx hash>:<index>".into());
+        return Err("--manifest must be a Type ID (0x + 64 hex) or a manifest out point 0x<tx hash>:<index>".to_string().into());
     }
     let (cells, _) = catalog::read_manifests(rpc, script, network, Some(&type_id)).await?;
     let raw = cells
@@ -176,6 +242,7 @@ pub async fn add_from_manifest(
         .find(|c| c.type_id == type_id)
         .ok_or_else(|| format!("no live manifest with Type ID {type_id}"))?;
     let m = catalog::decode(&raw.data).map_err(|e| format!("invalid manifest: {e}"))?;
+    check_manifest(&raw, &m, shown, approve)?;
     let code = live_data(rpc, &m.code_cell)
         .await?
         .ok_or_else(|| format!("the code cell {} is not live", m.code_cell))?;
@@ -187,7 +254,7 @@ pub async fn add_from_manifest(
                 .ok_or_else(|| format!("data cell {c} is not live"))?,
         );
     }
-    store_manifest(db, &raw, &code, &data)
+    Ok(store_manifest(db, &raw, &code, &data)?)
 }
 
 /// The type script args of a live cell.

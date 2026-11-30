@@ -6,6 +6,7 @@ mod chain;
 mod config;
 mod consent;
 mod db;
+mod failure;
 mod identity;
 mod jobs;
 mod keeper;
@@ -254,6 +255,11 @@ enum RegisterAction {
     },
     /// Remove the registry cell; its capacity returns to the runner wallet
     Remove {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List this runner's cells under the registries of earlier deployments (read only)
+    ListOld {
         #[arg(long)]
         json: bool,
     },
@@ -880,6 +886,9 @@ fn main() -> ExitCode {
             RegisterAction::Remove { json } => {
                 chain_cmd(&cli, *json, |c| async move { c.register_remove().await })
             }
+            RegisterAction::ListOld { json } => {
+                chain_cmd(&cli, *json, |c| async move { c.old_registrations().await })
+            }
             RegisterAction::Attest { stake, out, json } => {
                 let r = (|| {
                     let stake = chain::parse_stake(stake)?;
@@ -1064,7 +1073,10 @@ fn main() -> ExitCode {
                             &script,
                             &cfg.network,
                             target,
-                        ))?;
+                            None,
+                            *approve,
+                        ))
+                        .map_err(|e| e.message())?;
                         if !*approve {
                             println!("{v}");
                             return Ok(());

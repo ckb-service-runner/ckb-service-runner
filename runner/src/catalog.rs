@@ -474,10 +474,18 @@ fn added_by_id(db: &Db) -> Result<HashMap<String, crate::db::ServiceRow>, String
 pub fn items(db: &Db, csr_version: &str) -> Result<Vec<Value>, String> {
     let added = added_by_id(db)?;
     let open = db.open_by_service()?;
-    Ok(db
-        .catalog()?
+    let mut rows = db.catalog()?;
+    rows.retain(|r| !r.removed);
+    // Anyone can publish a manifest for code that is public, so several publishers can use one service ID.
+    let mut publishers: HashMap<String, HashSet<String>> = HashMap::new();
+    for r in &rows {
+        publishers
+            .entry(r.service_id.to_ascii_lowercase())
+            .or_default()
+            .insert(r.publisher_lock_hash.clone());
+    }
+    Ok(rows
         .into_iter()
-        .filter(|r| !r.removed)
         .map(|r| {
             let svc = added.get(&r.service_id.to_ascii_lowercase());
             let (jobs, tips) = open.get(&r.service_id.to_ascii_lowercase()).copied().unwrap_or((0, 0));
@@ -489,6 +497,9 @@ pub fn items(db: &Db, csr_version: &str) -> Result<Vec<Value>, String> {
                 "outpoint": r.outpoint,
                 "publisher_lock_hash": r.publisher_lock_hash,
                 "publisher_address": r.publisher_address,
+                // The lock of the manifest cell does not prove who published it (until the new contract).
+                "publisher_verified": false,
+                "publishers": publishers.get(&r.service_id.to_ascii_lowercase()).map_or(1, HashSet::len),
                 "name": r.name,
                 "version": r.version,
                 "description": r.description,
@@ -689,6 +700,22 @@ mod tests {
         let mut m = sample_manifest("a");
         m.min_csr = "1.x".into();
         assert!(decode(&encode_manifest(&m)).is_err());
+    }
+
+    #[test]
+    fn publishers_of_one_service_id_are_counted() {
+        let db = Db::open_memory();
+        // The same code by two publishers (one of them twice), and other code by one of them.
+        let mut cells = [raw(1, "a"), raw(2, "b"), raw(3, "c"), raw(4, "other")];
+        cells[1].lock_hash = hx(&[8; 32]);
+        let mut m = sample_manifest("other");
+        m.code_hash = [0x22; 32];
+        cells[3].data = encode_manifest(&m);
+        apply_scan(&db, &cells, true, 100).unwrap();
+        for i in items(&db, "0.7.0").unwrap() {
+            assert_eq!(i["publishers"], if i["name"] == "other" { 1 } else { 2 });
+            assert_eq!(i["publisher_verified"], false);
+        }
     }
 
     #[test]
