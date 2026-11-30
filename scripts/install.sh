@@ -86,13 +86,20 @@ parse_args() {
     esac
     shift
   done
-  local u
-  for u in "${RPCS[@]}"; do
+  local u i
+  for i in "${!RPCS[@]}"; do
+    u="${RPCS[$i]}"
     case "$u" in
       http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;;
       *) die "--rpc must be a loopback http URL (127.0.0.1, localhost or [::1]): $u" ;;
     esac
+    RPCS[$i]="$(norm_rpc "$u")"
   done
+}
+
+norm_rpc() { # localhost is accepted but always connected as the loopback address (never resolved)
+  local rest="${1#http://localhost:}"
+  if [ "$rest" != "$1" ]; then echo "http://127.0.0.1:$rest"; else echo "$1"; fi
 }
 
 check_system() {
@@ -147,41 +154,68 @@ configured_rpc_urls() { # rpc_url of every existing CSR config in $DATA (loopbac
   for f in "$DATA"/csr.toml "$DATA"/csr-*.toml; do
     [ -f "$f" ] || continue
     u="$(sed -nE 's/^rpc_url[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$f" | head -1)"
-    case "$u" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) echo "$u" ;; esac
+    case "$u" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) norm_rpc "$u" ;; esac
   done
 }
 
-find_nodes() { # prints "testnet URL" and/or "mainnet URL" (first node per network wins)
-  local cands=() u k seen=" " chain net tn="" mn=""
+choose_rpc() { # choose_rpc NET PREFERRED URL...: the RPC URL to use for NET (prints it)
+  local net="$1" pref="$2" u i=1 reply; shift 2
+  if [ $# -eq 1 ]; then echo "$1"; return; fi
+  if ! { [ -t 0 ] && [ -t 2 ]; }; then
+    echo "several RPC URLs answer for the $net network ($*); no terminal to ask on. Pass --rpc <url> to choose." >&2
+    return 1
+  fi
+  {
+    echo "Several RPC URLs answer for the $net network:"
+    for u in "$@"; do
+      if [ "$u" = "$pref" ]; then echo "  $i) $u  (from the ckb.toml next to the node key)"; else echo "  $i) $u"; fi
+      i=$((i + 1))
+    done
+  } >&2
+  while :; do
+    printf 'Which one should CSR use? [number] ' >&2
+    read -r reply || return 1
+    if [ -z "$reply" ] && [ -n "$pref" ]; then echo "$pref"; return; fi
+    case "$reply" in ''|*[!0-9]*) continue ;; esac
+    if [ "$reply" -ge 1 ] && [ "$reply" -le $# ]; then echo "${!reply}"; return; fi
+  done
+}
+
+find_nodes() { # prints "testnet URL" and/or "mainnet URL"; asks when several URLs answer for one network
+  local cands=() u k seen=" " chain net tp="" mp="" pref=""
+  local tl=() ml=()
   if [ ${#RPCS[@]} -gt 0 ]; then
     cands=("${RPCS[@]}")
   else
-    cands=("${DEFAULT_RPCS[@]}")
-    # nodes an existing CSR install already uses (csr.toml of an older install, csr-<network>.toml)
-    while IFS= read -r u; do if [ -n "$u" ]; then cands+=("$u"); fi; done < <(configured_rpc_urls)
+    # the RPC address from the ckb.toml next to the node key comes first
     while IFS= read -r k; do
       [ -n "$k" ] || continue
       if u="$(rpc_url_from_ckb_toml "${k%/data/network/secret_key}/ckb.toml")"; then cands+=("$u"); fi
     done < <(find_keys)
+    pref="${cands[0]:-}"
+    cands+=("${DEFAULT_RPCS[@]}")
+    # nodes an existing CSR install already uses (csr.toml of an older install, csr-<network>.toml)
+    while IFS= read -r u; do if [ -n "$u" ]; then cands+=("$u"); fi; done < <(configured_rpc_urls)
   fi
   for u in "${cands[@]}"; do
     case "$seen" in *" $u "*) continue ;; esac
     seen="$seen$u "
     chain="$(rpc_call_at "$u" get_blockchain_info 2>/dev/null | grep -o '"chain":"[^"]*"' | cut -d'"' -f4)" || true
     net="$(chain_network "$chain")" || continue
-    if [ "$net" = testnet ] && [ -z "$tn" ]; then tn="$u"
-    elif [ "$net" = mainnet ] && [ -z "$mn" ]; then mn="$u"
-    fi
+    if [ "$net" = testnet ]; then tl+=("$u"); else ml+=("$u"); fi
   done
-  [ -n "$tn$mn" ] || return 1
-  [ -z "$tn" ] || echo "testnet $tn"
-  [ -z "$mn" ] || echo "mainnet $mn"
+  [ $((${#tl[@]} + ${#ml[@]})) -gt 0 ] || return 1
+  if [ ${#tl[@]} -gt 0 ]; then tp="$(choose_rpc testnet "$pref" "${tl[@]}")" || return 2; echo "testnet $tp"; fi
+  if [ ${#ml[@]} -gt 0 ]; then mp="$(choose_rpc mainnet "$pref" "${ml[@]}")" || return 2; echo "mainnet $mp"; fi
 }
 
 discover_nodes() {
   step "Looking for CKB full nodes on this machine"
   local out
-  out="$(find_nodes)" || die "no CKB node answers on this machine.
+  local rc=0
+  out="$(find_nodes)" || rc=$?
+  [ "$rc" -ne 2 ] || die "several RPC URLs answer and none was chosen. Pass --rpc <url> (once per network)."
+  [ "$rc" -eq 0 ] || die "no CKB node answers on this machine.
        CSR must run on the SAME machine as your CKB full node (it only talks to a local node and reads
        the node's key file). If your node runs elsewhere, run this script on that machine and open the
        dashboard from here with: ssh -L 8130:127.0.0.1:8130 <user>@<node machine>

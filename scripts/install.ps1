@@ -33,6 +33,8 @@ Updating: run the installer of the new zip again. It stops the services, replace
 data, and starts the services again.
 
 Parameters:
+  -RepairDataRoot   take over an existing data folder that is not trusted (sets owner and permissions, lists
+                    every key file in it, continues only after you type TRUST; never deletes keys)
   -Rpc <url[]>      node RPC URL(s) (loopback http only); may list a testnet and a mainnet node
   -CkbDir <dir[]>   folder(s) that contain a ckb.toml
   -SearchWide       also search the user profile and LocalAppData for node folders (asks first)
@@ -44,6 +46,7 @@ Parameters:
 param(
     [string[]]$Rpc = @(),
     [string[]]$CkbDir = @(),
+    [switch]$RepairDataRoot,
     [switch]$SearchWide,
     [switch]$NoRanking,
     [string]$Source = '',
@@ -98,6 +101,11 @@ function Get-InstancePorts([string]$Net) {
 
 function Test-LoopbackUrl([string]$Url) {
     return ($Url -match '^http://(127\.0\.0\.1|localhost|\[::1\]):\d+')
+}
+
+function ConvertTo-LoopbackUrl([string]$Url) {
+    # "localhost" is accepted but always connected as 127.0.0.1 (never resolved)
+    return ($Url -replace '^(http://)localhost(:)', '${1}127.0.0.1${2}')
 }
 
 function Invoke-NodeRpc([string]$Url, [string]$Method) {
@@ -231,7 +239,7 @@ function Get-ConfiguredRpcUrls {
         foreach ($f in (Get-ChildItem -LiteralPath $Data -Filter 'csr-*.toml' -File -ErrorAction SilentlyContinue)) {
             foreach ($line in (Get-Content -LiteralPath $f.FullName)) {
                 if ($line -match '^rpc_url\s*=\s*"([^"]+)"') {
-                    if (Test-LoopbackUrl $Matches[1]) { $urls += $Matches[1] }
+                    if (Test-LoopbackUrl $Matches[1]) { $urls += (ConvertTo-LoopbackUrl $Matches[1]) }
                     break
                 }
             }
@@ -240,15 +248,34 @@ function Get-ConfiguredRpcUrls {
     return $urls
 }
 
+function Select-NodeRpc([string]$Net, [string[]]$Urls, [string]$Preferred) {
+    # One RPC URL for a network. Several answering URLs: ask which one; no terminal: stop and point to -Rpc.
+    if ($Urls.Count -eq 1) { return $Urls[0] }
+    $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+    if (-not $interactive) {
+        Stop-Install "several RPC URLs answer for the $Net network ($($Urls -join ', ')) and there is no terminal to ask on. Pass -Rpc <url> to choose."
+    }
+    Write-Host "Several RPC URLs answer for the $Net network:"
+    for ($i = 0; $i -lt $Urls.Count; $i++) {
+        $note = ''
+        if ($Urls[$i] -eq $Preferred) { $note = '  (from the ckb.toml next to the node key)' }
+        Write-Host ("  {0}) {1}{2}" -f ($i + 1), $Urls[$i], $note)
+    }
+    while ($true) {
+        $a = (Read-Host 'Which one should CSR use? [number]').Trim()
+        if (-not $a -and $Preferred -and ($Urls -contains $Preferred)) { return $Preferred }
+        $n = 0
+        if ([int]::TryParse($a, [ref]$n) -and $n -ge 1 -and $n -le $Urls.Count) { return $Urls[$n - 1] }
+    }
+}
+
 function Find-Nodes {
-    # Returns objects with Network and Url (first node per network wins); empty array when none answers.
+    # Returns objects with Network and Url; the RPC address from the ckb.toml next to the node key is preferred.
     $cands = @()
+    $preferred = ''
     if ($Rpc.Count -gt 0) {
-        $cands += $Rpc
+        foreach ($r in $Rpc) { $cands += (ConvertTo-LoopbackUrl $r) }
     } else {
-        $cands += 'http://127.0.0.1:8114'
-        $cands += 'http://127.0.0.1:9000'   # Neuron's light client (only probed to report it clearly)
-        $cands += Get-ConfiguredRpcUrls
         foreach ($d in @($CkbDir) + @($script:RunningNodeDirs)) {
             if (-not $d) { continue }
             $u = Get-RpcUrlFromCkbToml (Join-Path $d 'ckb.toml')
@@ -258,10 +285,13 @@ function Find-Nodes {
             $u = Get-RpcUrlFromCkbToml (Join-Path (Get-KeyNodeDir $k) 'ckb.toml')
             if ($u) { $cands += $u }
         }
+        if ($cands.Count -gt 0) { $preferred = $cands[0] }
+        $cands += 'http://127.0.0.1:8114'
+        $cands += 'http://127.0.0.1:9000'   # Neuron's light client (only probed to report it clearly)
+        $cands += Get-ConfiguredRpcUrls
     }
-    $nodes = @()
+    $byNet = @{}
     $seen = @{}
-    $have = @{}
     $script:LightClients = @()
     foreach ($u in $cands) {
         if ($seen.ContainsKey($u)) { continue }
@@ -274,14 +304,20 @@ function Find-Nodes {
         }
         if (-not ($info.PSObject.Properties.Name -contains 'chain')) { continue }
         $net = Get-ChainNetwork ([string]$info.chain)
-        if (-not $net -or $have.ContainsKey($net)) { continue }
-        $have[$net] = $true
+        if (-not $net) { continue }
+        if (-not $byNet.ContainsKey($net)) { $byNet[$net] = @() }
+        $byNet[$net] += $u
         if ($info.PSObject.Properties.Name -contains 'is_initial_block_download' -and $info.is_initial_block_download) {
             Write-Warn "the $net node at $u is still syncing (initial block download); CSR starts anyway and works once it is synced"
         }
-        $nodes += [pscustomobject]@{ Network = $net; Url = $u }
     }
-    return @($nodes | Sort-Object { if ($_.Network -eq 'testnet') { 0 } else { 1 } })
+    $nodes = @()
+    foreach ($net in @('testnet', 'mainnet')) {
+        if (-not $byNet.ContainsKey($net)) { continue }
+        $url = Select-NodeRpc $net @($byNet[$net]) $preferred
+        $nodes += [pscustomobject]@{ Network = $net; Url = $url }
+    }
+    return @($nodes)
 }
 
 function Get-NodeCkbToml([string]$Url) {
@@ -442,6 +478,95 @@ function Get-IdentityState([string]$Net) {
     return ''
 }
 
+function Get-DataRootProblems {
+    # What makes an existing data root untrusted (empty array = trusted). Reads only ACLs and attributes.
+    $problems = @()
+    $admin = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $item = Get-Item -LiteralPath $Data -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $problems += "$Data is a link" }
+    try {
+        $acl = Get-Acl -LiteralPath $Data
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+        if (-not ($owner.Equals($admin) -or $owner.Equals($system))) { $problems += "the owner of $Data is $($acl.Owner), not Administrators" }
+        $writeBits = [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData -bor
+            [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+            [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
+        foreach ($ace in $acl.Access) {
+            if ($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+            $sid = $null
+            try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { }
+            if ($null -ne $sid -and ($sid.Equals($admin) -or $sid.Equals($system))) { continue }
+            if ([string]$ace.IdentityReference -like 'NT SERVICE\CSR-*') { continue }
+            if (($ace.FileSystemRights -band $writeBits) -ne 0) {
+                $problems += "$($ace.IdentityReference) has write access to $Data"
+            }
+        }
+    } catch {
+        $problems += "the permissions of $Data cannot be read: $($_.Exception.Message)"
+    }
+    foreach ($l in @(Get-ChildItem -LiteralPath $Data -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue)) {
+        $problems += "$($l.FullName) is a link (ReparsePoint)"
+    }
+    return $problems
+}
+
+function Initialize-DataRoot {
+    # The data root holds the runner keys: create it with a closed ACL, or prove an existing one is trusted,
+    # before anything is read from or written into it.
+    Write-Step "Checking the data folder $Data"
+    if (-not (Test-Path -LiteralPath $Data)) {
+        New-Item -ItemType Directory -Force -Path $Data | Out-Null
+        $null = & icacls.exe $Data /setowner '*S-1-5-32-544' 2>&1
+        if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the owner of $Data" }
+        $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
+        if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the permissions of $Data" }
+        $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        foreach ($ace in (Get-Acl -LiteralPath $Data).Access) {
+            $sid = $null
+            try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { }
+            if ($null -eq $sid -or -not $sid.Equals($adminSid)) {
+                Stop-Install "the new data folder $Data has an unexpected entry for $($ace.IdentityReference)"
+            }
+        }
+        Write-Ok "created $Data (Administrators only)"
+        return
+    }
+    $problems = @(Get-DataRootProblems)
+    if ($problems.Count -eq 0) { Write-Ok "$Data is trusted"; return }
+    Write-Host ''
+    Write-Host "Error: the data folder $Data is not trusted:" -ForegroundColor Red
+    foreach ($p in $problems) { Write-Host "       - $p" }
+    if (-not $RepairDataRoot) {
+        Write-Host '       Nothing in it was read. Check who created it, then run the installer again with -RepairDataRoot'
+        Write-Host '       (see docs/windows.md), or move the folder away.'
+        exit 1
+    }
+    if ((Get-Item -LiteralPath $Data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Stop-Install "$Data is a link; remove the link first (it is not followed)."
+    }
+    $null = & icacls.exe $Data /setowner '*S-1-5-32-544' /T /C 2>&1
+    $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
+    if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the permissions of $Data" }
+    if (Get-ChildItem -LiteralPath $Data -Force -ErrorAction SilentlyContinue) {
+        $null = & icacls.exe "$Data\*" /reset /T /C 2>&1
+    }
+    $left = @(Get-DataRootProblems)
+    if ($left.Count -gt 0) {
+        foreach ($p in $left) { Write-Host "       - $p" }
+        Stop-Install "the data folder $Data is still not trusted after the repair (remove any links by hand)."
+    }
+    Write-Host 'Key files found in the data folder (nothing is deleted):'
+    $keys = @(Get-ChildItem -LiteralPath $Data -Recurse -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '(key|secret|wallet|\.pem$)' })
+    if ($keys.Count -eq 0) { Write-Host '  (none)' }
+    foreach ($k in $keys) { Write-Host "  $($k.FullName)" }
+    $a = Read-Host 'Type TRUST to keep using these files'
+    if ($a -cne 'TRUST') { Stop-Install 'not confirmed; nothing was changed further.' }
+    Write-Ok "$Data repaired and trusted"
+}
+
 function Install-Files {
     Write-Step 'Installing CSR'
     foreach ($n in @('csr.exe', 'csr.example.toml')) {
@@ -476,8 +601,6 @@ function Install-Files {
     $netDest = Join-Path $InstallDir 'networks'
     New-Item -ItemType Directory -Force -Path $netDest | Out-Null
     Copy-Item -Path (Join-Path (Join-Path $Source 'networks') '*') -Destination $netDest -Recurse -Force
-    New-Item -ItemType Directory -Force -Path $Data | Out-Null
-    $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
     $v = (& $Exe version 2>&1 | Out-String).Trim()
     $was = ''
     if ($old) { $was = " (was: $old)" }
@@ -490,12 +613,23 @@ function Restrict-DataRoot([string[]]$Nets) {
     $grants = @('*S-1-5-32-544:(OI)(CI)F')
     foreach ($n in $Nets) { $grants += "NT SERVICE\CSR-${n}:(OI)(CI)F" }
     $null = & icacls.exe $Data /inheritance:r /grant:r @grants 2>&1
-    if ($LASTEXITCODE -ne 0) { Write-Warn "could not restrict the permissions of $Data"; return }
+    if ($LASTEXITCODE -ne 0) { Stop-Install "could not restrict the permissions of $Data" }
     # existing files take the new ACL from the folder; an old SYSTEM entry is removed everywhere
     if (Get-ChildItem -LiteralPath $Data -Force -ErrorAction SilentlyContinue) {
         $null = & icacls.exe "$Data\*" /reset /T /C 2>&1
     }
     $null = & icacls.exe $Data /remove:g '*S-1-5-18' /T /C 2>&1
+    # read the result back: only Administrators and the CSR service accounts may have an entry
+    $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    foreach ($ace in (Get-Acl -LiteralPath $Data).Access) {
+        $sid = $null
+        try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { }
+        $isAdmin = ($null -ne $sid -and $sid.Equals($adminSid))
+        $isSvc = ([string]$ace.IdentityReference -like 'NT SERVICE\CSR-*')
+        if (-not ($isAdmin -or $isSvc)) {
+            Stop-Install "the permissions of $Data could not be restricted: unexpected entry for $($ace.IdentityReference)"
+        }
+    }
     Write-Ok "data root readable only by Administrators and the CSR service accounts ($($Nets -join ', '))"
 }
 
@@ -738,6 +872,7 @@ function Show-Summary($Nodes) {
 
 # ---------------------------------------------------------------- main
 function Install-Csr {
+    Initialize-DataRoot
     Write-Step 'Looking for CKB full nodes on this PC'
     $script:RunningNodeDirs = @(Get-RunningNodeDirs)
     foreach ($d in $script:RunningNodeDirs) { Write-Ok "running ckb.exe uses $d" }
