@@ -24,113 +24,113 @@ audit (see 0.7.0, Transparency). Its findings are fixed in 0.7.1. Details stay p
 the full report is then published as `docs/security-review-2026-12.md`.
 
 Runner wallet
-- [ ] Wallet cell selection: query cells by exact lock, keep only cells whose lock equals the runner lock, and refuse to
+- [x] Wallet cell selection: query cells by exact lock, keep only cells whose lock equals the runner lock, and refuse to
       sign any input with another lock (send, sweep, registration, settlement)
-- [ ] One wallet transaction journal shared by the daemon and the CLI, with a lock between processes: inputs stay
+- [x] One wallet transaction journal shared by the daemon and the CLI, with a lock between processes: inputs stay
       reserved until a transaction is committed or definitely rejected; replaced payments are shown to the operator
 
-- [ ] One shared pre-signing check for every transaction CSR signs (settlement, registration create/update/refresh/remove,
+- [x] One shared pre-signing check for every transaction CSR signs (settlement, registration create/update/refresh/remove,
       sweep, send, `csr service publish`): verify every input against the transaction that created it (hash computed
       locally) and take capacity, lock, type and data from there; exact expected locks and types per input; the finished
       transaction is checked against its expected outputs, with an absolute fee limit
 
 Node checks (R2)
-- [ ] Tip age limit (and no timestamps in the future) before a node counts as Synced; `best_known` below the tip treated
+- [x] Tip age limit (and no timestamps in the future) before a node counts as Synced; `best_known` below the tip treated
       as a wrong answer
-- [ ] Genesis hash of testnet and mainnet checked at each connection and after an outage
-- [ ] Whole-poll time limit; Synced results expire; holds read again after waiting for the wallet lock and before a run
-- [ ] Keeper makes no final decisions (job lost, cell spent) and the consumed-cell watch deletes nothing unless the node is
+- [x] Genesis hash of testnet and mainnet checked at each connection and after an outage
+- [x] Whole-poll time limit; Synced results expire; holds read again after waiting for the wallet lock and before a run
+- [x] Keeper makes no final decisions (job lost, cell spent) and the consumed-cell watch deletes nothing unless the node is
       currently Synced on the right chain
-- [ ] One shared node client; a changed RPC URL takes effect only after a restart
-- [ ] Size limit on node RPC answers; RPC URL limited to `127.0.0.1` / `[::1]`; installers prefer the RPC from the node's
+- [x] One shared node client; a changed RPC URL takes effect only after a restart
+- [x] Size limit on node RPC answers; RPC URL limited to `127.0.0.1` / `[::1]`; installers prefer the RPC from the node's
       `ckb.toml`
-- [ ] Docs: R2 protects an honest operator and is not a remote proof of a full node
+- [x] Docs: R2 protects an honest operator and is not a remote proof of a full node
 
 Dashboard and password
 - [x] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
       and change only the requested fields (lock between processes)
-- [ ] Password prompt uses the OS terminal functions (Windows and Unix), and stops if input cannot be hidden
-- [ ] Every dashboard write needs the password by default (allow-list of the few exceptions), with a test over all
+- [x] Password prompt uses the OS terminal functions (Windows and Unix), and stops if input cannot be hidden
+- [x] Every dashboard write needs the password by default (allow-list of the few exceptions), with a test over all
       routes; after the update, review approved services on runners that had no password
-- [ ] Login: attempt counted before the password check, Argon2 slot held until the hash ends, limit on waiting logins
-- [ ] Password asked again to send funds, change the sweep address or install an update; a second per-tab secret so
+- [x] Login: attempt counted before the password check, Argon2 slot held until the hash ends, limit on waiting logins
+- [x] Password asked again to send funds, change the sweep address or install an update; a second per-tab secret so
       a session cookie alone is not enough
-- [ ] Logout route, sessions ended on password change, shorter idle timeout, event streams re-check the session
-- [ ] No anonymous sessions stored; lockout with growing delays instead of a fixed block; CLI command to reset it
-- [ ] Host check uses the real listener address and treats every loopback address correctly
-- [ ] Header and body read timeouts, connection and event-stream limits (dashboard and ping listener)
-- [ ] Strict Type ID parsing; "Add & approve" sends the service ID shown and gets 409 if it changed
+- [x] Logout route, sessions ended on password change, shorter idle timeout, event streams re-check the session
+- [x] No anonymous sessions stored; lockout with growing delays instead of a fixed block; CLI command to reset it
+- [x] Host check uses the real listener address and treats every loopback address correctly
+- [x] Header and body read timeouts, connection and event-stream limits (dashboard and ping listener)
+- [x] Strict Type ID parsing; "Add & approve" sends the service ID shown and gets 409 if it changed
 
 Service Runtime and sandbox
-- [ ] Validate every enum value in data that comes from a service (transaction skeleton, `cells_query` script) before use;
+- [x] Validate every enum value in data that comes from a service (transaction skeleton, `cells_query` script) before use;
       an invalid value fails only that run
-- [ ] A panic in one run or one service never ends the daemon or aborts other services' runs
-- [ ] Limits on transaction skeletons (size, inputs, deps, outputs, no repeated out points) checked before any node request
-- [ ] Wall-time limit also covers host calls (node requests); no indexer wait inside `cells_query`
-- [ ] Host work charged by its real size (storage reads and writes, data hashes, `chain_read`)
-- [ ] Revoking a service also stops its runs in the current batch, before signing and sending
-- [ ] `csr service run-local`: temporary data root by default, manifest files restricted to the manifest folder, service
+- [x] A panic in one run or one service never ends the daemon or aborts other services' runs
+- [x] Limits on transaction skeletons (size, inputs, deps, outputs, no repeated out points) checked before any node request
+- [x] Wall-time limit also covers host calls (node requests); no indexer wait inside `cells_query`
+- [x] Host work charged by its real size (storage reads and writes, data hashes, `chain_read`)
+- [x] Revoking a service also stops its runs in the current batch, before signing and sending
+- [x] `csr service run-local`: temporary data root by default, manifest files restricted to the manifest folder, service
       ID computed from the code that actually runs
 
 Service storage
-- [ ] One lock per service (and between processes) for every storage change and for `delete_on_consume`
-- [ ] Quota counts real disk use per entry, with a limit on the number of entries; totals kept in an index
-- [ ] `delete_on_consume`: rules handled per service; a key whose cell is already consumed cannot be written again;
+- [x] One lock per service (and between processes) for every storage change and for `delete_on_consume`
+- [x] Quota counts real disk use per entry, with a limit on the number of entries; totals kept in an index
+- [x] `delete_on_consume`: rules handled per service; a key whose cell is already consumed cannot be written again;
       deletion waits a configurable number of confirmations (default 24 blocks)
-- [ ] Leftover temporary files removed at start; directory sync after rename and delete
+- [x] Leftover temporary files removed at start; directory sync after rename and delete
 
 Keys and identity
-- [ ] Node P2P key kept in one erasable buffer and read only when a proof is signed; security model wording updated
-- [ ] Windows: the installer creates the data folder with its final owner and permissions, and refuses an existing folder
+- [x] Node P2P key kept in one erasable buffer and read only when a proof is signed; security model wording updated
+- [x] Windows: the installer creates the data folder with its final owner and permissions, and refuses an existing folder
       it cannot trust; the runner refuses key files with an untrusted owner on Windows
 
 Job handling
-- [ ] The runner skips underfunded jobs and jobs above the payload limit before running them
-- [ ] Catalog shows the manifest publisher as "not verified" until the new manifest contract is deployed
+- [x] The runner skips underfunded jobs and jobs above the payload limit before running them
+- [x] Catalog shows the manifest publisher as "not verified" until the new manifest contract is deployed
 
 Jobs and settlement
-- [ ] Check that a job can be settled before running it: trigger format, exact lock args, funding, size, refund lock,
+- [x] Check that a job can be settled before running it: trigger format, exact lock args, funding, size, refund lock,
       fee limit (trial settlement) and an expiry margin; no retries for errors that will not change
-- [ ] Fair job ranking: minimum `max_cycles` and tip, limit on failed runs per service, places for other services
-- [ ] Skeleton guard knows the code hashes of all CSR deployments (incl. older testnet versions) and all arg lengths;
+- [x] Fair job ranking: minimum `max_cycles` and tip, limit on failed runs per service, places for other services
+- [x] Skeleton guard knows the code hashes of all CSR deployments (incl. older testnet versions) and all arg lengths;
       a way to find and remove old registrations with the current release
-- [ ] `publish --update` builds the output type locally from the deployment and the Type ID; system dep groups built in
-- [ ] Registration refresh: verified input, payout and endpoint set locally, attestation signature checked
-- [ ] Run results and logs stored with size limits; the keeper loads only what it needs; cleanup at start
-- [ ] A dropped settlement in a batch does not drop the others; settlements rebuilt without re-running the service
-- [ ] A run is marked lost only when the job cell itself was spent by a committed transaction
-- [ ] Settled only after confirmations (with block hash), reorg handling; interrupted runs counted
-- [ ] Fewer node requests per job (refund lock found once, watched cells only for approved jobs)
-- [ ] `csr service run-local` and service approvals respect the mainnet lock; re-approval at unlock
+- [x] `publish --update` builds the output type locally from the deployment and the Type ID; system dep groups built in
+- [x] Registration refresh: verified input, payout and endpoint set locally, attestation signature checked
+- [x] Run results and logs stored with size limits; the keeper loads only what it needs; cleanup at start
+- [x] A dropped settlement in a batch does not drop the others; settlements rebuilt without re-running the service
+- [x] A run is marked lost only when the job cell itself was spent by a committed transaction
+- [x] Settled only after confirmations (with block hash), reorg handling; interrupted runs counted
+- [x] Fewer node requests per job (refund lock found once, watched cells only for approved jobs)
+- [x] `csr service run-local` and service approvals respect the mainnet lock; re-approval at unlock
 
 Contracts (one testnet redeploy; old testnet cells keep the old code)
-- [ ] Service manifest: creation needs an input with the publisher's lock
-- [ ] Job lock: refund and tip outputs must be plain cells (no type, no data); the refund path checks the refunded amount
-- [ ] Job type: updates keep the lock and the full funding; payload size limit
-- [ ] Registry and stake: only locks that need a signature count as authorisation; stake consent v2 with owner, deployment
+- [x] Service manifest: creation needs an input with the publisher's lock
+- [x] Job lock: refund and tip outputs must be plain cells (no type, no data); the refund path checks the refunded amount
+- [x] Job type: updates keep the lock and the full funding; payload size limit
+- [x] Registry and stake: only locks that need a signature count as authorisation; stake consent v2 with owner, deployment
       and expiry
-- [ ] Config cell: clock bounded by a header dep; decide and document whether its lock may change
-- [ ] One tip output per job, so jobs under two job-lock versions cannot share a tip
+- [x] Config cell: clock bounded by a header dep; decide and document whether its lock may change
+- [x] One tip output per job, so jobs under two job-lock versions cannot share a tip
 
 Ping listener and monitor client
-- [ ] One size-limited reader for all monitor and node RPC answers (Content-Length check, chunked read), typed parsing
+- [x] One size-limited reader for all monitor and node RPC answers (Content-Length check, chunked read), typed parsing
       with list and text limits; random delay and back-off before the first check-in
-- [ ] Ping listener: header and whole-body timeouts, connection limits when accepted (total and per address), 4 KiB body limit
-- [ ] Rate limit rebuilt: fixed-size record per address, rejected requests not stored, monitor challenges counted per
+- [x] Ping listener: header and whole-body timeouts, connection limits when accepted (total and per address), 4 KiB body limit
+- [x] Rate limit rebuilt: fixed-size record per address, rejected requests not stored, monitor challenges counted per
       monitor key after the signature check, optional trusted-proxy setting
-- [ ] Outbound: after a check-in, answer only a challenge signed by that same monitor
-- [ ] Addresses passed to the node's `add_node` must be public IP addresses
-- [ ] Text from the monitor: known error codes only, control characters escaped, log entries limited; log rotation
+- [x] Outbound: after a check-in, answer only a challenge signed by that same monitor
+- [x] Addresses passed to the node's `add_node` must be public IP addresses
+- [x] Text from the monitor: known error codes only, control characters escaped, log entries limited; log rotation
       enforces its size limit
-- [ ] Overflow-safe challenge time check; inbound requests refused when inbound mode or ranking is off
-- [ ] Update download: small limits for `SHA256SUMS` and signature, signature checked before the program is downloaded
+- [x] Overflow-safe challenge time check; inbound requests refused when inbound mode or ranking is off
+- [x] Update download: small limits for `SHA256SUMS` and signature, signature checked before the program is downloaded
 
 Monitor protocol (with the monitor repository)
 - [ ] One new protocol version: signed attestation request (stake, monitor, time, nonce); node-identity proof, check-in and
       answer name the monitor; challenges name the runner (network, peer ID, service key, mode); end date for v1
 
 Dependencies and release
-- [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
+- [x] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
 - [ ] Items from the remaining review passes (installers and update) are added here when those passes are done
 - [ ] Publish the review report with the 0.7.1 release
 

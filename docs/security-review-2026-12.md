@@ -1,0 +1,153 @@
+# AI-assisted security review: CSR v0.7.0 (78a411b)
+
+> **This is not an independent audit.** It is an AI-assisted review of the CSR source at commit `78a411b` (v0.7.0).
+> The independent audit planned before the mainnet Service Runtime is a separate milestone (see `docs/roadmap.md`).
+
+## Method
+
+The review ran in 8 passes (sandbox and storage, keys and wallet, dashboard, ping and monitor client, jobs and
+settlement, contracts, installers and update, node checks) plus a summary pass that merged the results with tool reports
+(cargo-audit, cargo-deny, Clippy, Semgrep). Findings are counted only with evidence: a proof-of-concept test, or a
+named place in the code or a specification. Each finding has a cause, a scenario, the reason the existing checks do not
+stop it, and a fix. Confidence is given per finding in the pass reports.
+
+**Pass 7 (installers and update) was not completed.** Its result is not "clean": it is a gap. See "Not reviewed".
+
+The review found **81 findings: 5 High, 24 Medium, 36 Low, 16 Info**. This table lists all of them with their status
+in release 0.7.1. Reports and proofs of concept stay in the repository:
+
+- [Summary](../acceptance/aiworker-csr-071-audit/review/summary.md), [tool classification](../acceptance/aiworker-csr-071-audit/review/summary-tools.md)
+- Passes: [1 sandbox and storage](../acceptance/aiworker-csr-071-audit/review/pass-1.md),
+  [2 keys, identity, wallet](../acceptance/aiworker-csr-071-audit/review/pass-2.md),
+  [3 dashboard](../acceptance/aiworker-csr-071-audit/review/pass-3.md),
+  [4 ping and monitor client](../acceptance/aiworker-csr-071-audit/review/pass-4.md),
+  [5 jobs and settlement](../acceptance/aiworker-csr-071-audit/review/pass-5.md),
+  [6 contracts](../acceptance/aiworker-csr-071-audit/review/pass-6.md),
+  [8 node checks](../acceptance/aiworker-csr-071-audit/review/pass-8.md)
+- Proofs of concept: [poc/](../acceptance/aiworker-csr-071-audit/review/poc/)
+
+## Status in 0.7.1
+
+Every fix has a regression test with the `audit_` prefix that repeats the proof of concept and asserts that the problem
+no longer occurs. The contract fixes are done in code and tests; they take effect only after the contracts are
+redeployed on testnet (old testnet cells keep the old code). P2-3 and P2-7 are Windows issues: the fixes are in the
+installer and the password prompt, but nobody has tested them on Windows, so they stay open until the owner confirms them.
+P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol version and the monitor repository.
+
+## Findings
+
+| ID | Severity | Title | Status |
+|---|---|---|---|
+| P1-1 | High | Invalid enum byte in a skeleton panics the keeper task and ends the daemon | fixed in 0.7.1 |
+| P2-1 | High | Anyone can block the runner wallet with one 69 CKB cell | fixed in 0.7.1 |
+| P5-1 | High | A fake RPC can **steal** wallet cells through a job settlement | fixed in 0.7.1 |
+| P6-1 | High | Anyone can publish a manifest in another publisher's name, with their own data cells and args | fixed in code, contract redeploy pending |
+| P6-2 | High | A registered runner can freeze a job's refund and demand a ransom, by adding a type script to the refund output | fixed in code, contract redeploy pending |
+| P1-2 | Medium | `cells_query` with an invalid `hash_type` panics and aborts the whole batch, including other services' jobs | fixed in 0.7.1 |
+| P1-3 | Medium | Unlimited, repeated node requests for skeleton inputs outside all sandbox limits | fixed in 0.7.1 |
+| P1-4 | Medium | `run-local` manifests can read any file and take over another service's storage and signing identity | fixed in 0.7.1 |
+| P1-5 | Medium | Tiny entries bypass the storage quota; each `kv_put` scans every service's files | fixed in 0.7.1 |
+| P1-6 | Medium | Unlocked storage: a `delete_on_consume` rule can be lost although the call returned 0 | fixed in 0.7.1 |
+| P2-2 | Medium | A password change does not affect the running server, and its next config save undoes the change | fixed in 0.7.1 |
+| P2-3 | Medium | **OPEN, unconfirmed on Windows:** a local user can prepare the data folder before installation and keep access to the keys, or choose them | open: needs a Windows test |
+| P3-1 | Medium | "Add & approve" in the catalog works without a dashboard password | fixed in 0.7.1 |
+| P3-2 | Medium | Parallel logins bypass the login limit (the note from pass 2) | fixed in 0.7.1 |
+| P3-3 | Medium | Aborted logins remove the limit on parallel Argon2 hashes: gigabytes of memory without a login | fixed in 0.7.1 |
+| P3-4 | Medium | The session cookie alone is enough for every action, and browsers also send it to other ports of the same host | fixed in 0.7.1 |
+| P4-1 | Medium | Monitor answers have no size limit: a small answer uses up the runner's memory, again after each restart | fixed in 0.7.1 |
+| P4-2 | Medium | Behind a reverse proxy, ten junk requests a minute block the monitor's challenges | fixed in 0.7.1 |
+| P4-3 | Medium | The ping listener has no timeouts and no connection limit, and can use up the runner's file limit (P3-8 on a public port) | fixed in 0.7.1 |
+| P5-2 | Medium | `csr service publish --update` can lock the publisher's CKB behind a type script chosen by the RPC | fixed in 0.7.1 |
+| P5-3 | Medium | Jobs that can never be settled run three times for free, and impossible jobs go first | fixed in 0.7.1 |
+| P5-4 | Medium | The skeleton guard does not protect registrations of the old deployment | fixed in 0.7.1 |
+| P5-5 | Medium | Stored run results are loaded on each batch check and can exceed the service's memory limit, also after a restart | fixed in 0.7.1 |
+| P6-3 | Medium | Anyone-can-pay (ACP) locks count as authorisation: expired jobs and operator-owned registrations can be taken without a signature | fixed in code, contract redeploy pending |
+| P6-4 | Medium | The job funding check can be bypassed by an update into the job lock; unfunded jobs with high tips then go first | fixed in code, contract redeploy pending |
+| P6-5 | Medium | One clock update can disable a whole deployment for good | fixed in code, contract redeploy pending |
+| P8-1 | Medium | A process on the node's RPC port can make CSR sign away the wallet as a fee | fixed in 0.7.1 |
+| P8-2 | Medium | A node whose tip is a year old counts as Synced | fixed in 0.7.1 |
+| P9-1 | Medium | The built-in trust list and certificate check accept emSign intermediates whose private keys are publicly known | fixed in 0.7.1 |
+| P1-7 | Low | One unreadable `rules.bin` stops `delete_on_consume` for all services | fixed in 0.7.1 |
+| P1-8 | Low | A value stored after its out point was consumed is never deleted | fixed in 0.7.1 |
+| P1-9 | Low | Host work is done before it is charged, or is not charged | fixed in 0.7.1 |
+| P1-10 | Low | The wall-time limit cannot interrupt a host call | fixed in 0.7.1 |
+| P1-11 | Low | Revoking a service does not stop its started batch, including signing and sending | fixed in 0.7.1 |
+| P1-12 | Low | Rules that can never apply cause node requests on every new tip, without limit in time | fixed in 0.7.1 |
+| P1-13 | Low | Secrets are deleted without waiting for confirmations, so a reorg can destroy one whose cell is live again | fixed in 0.7.1 |
+| P1-14 | Low | A crash during a write can leave a `.tmp` copy that `kv_delete` and `delete_on_consume` miss | fixed in 0.7.1 |
+| P2-4 | Low | Wallet sends leave no pending marker, so a later transaction can replace a payment reported as sent | fixed in 0.7.1 |
+| P2-5 | Low | Copies of the node's P2P key stay in memory after it is "erased" | fixed in 0.7.1 |
+| P2-6 | Low | The signature for `/v1/attest` never expires and does not cover the stake | open (monitor protocol, next release) |
+| P2-7 | Low | Windows: `set-password` shows the password while it is typed and looks for `stty` through `PATH` | open: needs a Windows test |
+| P3-5 | Low | The Host check is off for some loopback addresses, and it follows the saved setting instead of the open port | fixed in 0.7.1 |
+| P3-6 | Low | Anyone who can reach the dashboard can block all logins | fixed in 0.7.1 |
+| P3-7 | Low | Another website can log the operator out; there is no logout, and old sessions stay valid | fixed in 0.7.1 |
+| P3-8 | Low | Unfinished requests are never closed, and connections are not limited | fixed in 0.7.1 |
+| P4-4 | Low | A challenge does not name its runner, so anyone who gets one can create false dashboard messages on others | open (monitor protocol, next release) |
+| P4-5 | Low | A check-in does not name its monitor, so one monitor can pass it on to another | local part fixed in 0.7.1; protocol part open (monitor protocol, next release) |
+| P4-6 | Low | A monitor can make the node connect to local and private addresses | fixed in 0.7.1 |
+| P4-7 | Low | A monitor can write false log lines and remove the log history | fixed in 0.7.1 |
+| P4-8 | Low | Rejected requests are stored, and each one makes the next one slower | fixed in 0.7.1 |
+| P5-6 | Low | A job can run just before it expires and be refunded before settlement (the note from pass 6) | fixed in 0.7.1 |
+| P5-7 | Low | One replaced settlement drops all later ones in its batch | fixed in 0.7.1 |
+| P5-8 | Low | Any dead input or dep marks a live job as `Lost` for good | fixed in 0.7.1 |
+| P5-9 | Low | Job creators can cause many node requests | fixed in 0.7.1 |
+| P5-10 | Low | A registration refresh signs a payout lock that the RPC chose | fixed in 0.7.1 |
+| P5-11 | Low | `Settled` is final after one confirmation | fixed in 0.7.1 |
+| P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed in code, contract redeploy pending |
+| P6-7 | Low | Jobs under two job-lock versions can share one tip (F-CON-003 is only partly fixed) | fixed in code, contract redeploy pending |
+| P6-8 | Low | Large `Every` jobs can be created but not settled | fixed in code, contract redeploy pending |
+| P8-3 | Low | Seven fixed answers pass as a full node; only the chain's name is checked | fixed in 0.7.1 |
+| P8-4 | Low | The consumed-cell watch deletes secrets whatever the node's chain or sync state | fixed in 0.7.1 |
+| P8-5 | Low | A syncing node turns waiting jobs into Lost for good | fixed in 0.7.1 |
+| P8-6 | Low | After an RPC URL change, the old node's state covers the new node's data until a restart | fixed in 0.7.1 |
+| P8-7 | Low | A slow node keeps its old Synced state during a poll; the keeper can also use an old hold result | fixed in 0.7.1 |
+| P8-8 | Low | RPC answers have no size limit | fixed in 0.7.1 |
+| P1-15 | Info | Services running in parallel can slightly exceed the total quota | fixed in 0.7.1 |
+| P1-16 | Info | The sum of skeleton output capacities is unchecked and can wrap in release builds | fixed in 0.7.1 |
+| P1-17 | Info | Results and debug lines are stored as plain text | fixed in 0.7.1 |
+| P2-8 | Info | The P2P key is also read when nothing is signed, which the security model rules out | fixed in 0.7.1 |
+| P2-9 | Info | A node-identity proof does not name the monitor it is for | open (monitor protocol, next release) |
+| P3-9 | Info | A Type ID with a multi-byte character causes a panic | fixed in 0.7.1 |
+| P3-10 | Info | "Add & approve" does not send the service ID shown; only the contract keeps the code the same | fixed in 0.7.1 |
+| P4-9 | Info | The challenge time check wraps for extreme values | fixed in 0.7.1 |
+| P4-10 | Info | Turning inbound mode off leaves the listener open and answering until a restart | fixed in 0.7.1 |
+| P4-11 | Info | Update downloads are limited, but together they can come close to the memory limit | fixed in 0.7.1 |
+| P5-12 | Info | Interrupted runs do not count as attempts | fixed in 0.7.1 |
+| P5-13 | Info | The mainnet lock does not cover `csr service run-local` or approvals | fixed in 0.7.1 |
+| P6-9 | Info | The config type does not fix the config cell's lock | fixed in code, contract redeploy pending |
+| P6-10 | Info | Publisher binding proves ownership of one copy of the code, not authorship | fixed in code, contract redeploy pending |
+| P6-11 | Info | Two statements in the specs do not match the contracts | fixed in code, contract redeploy pending |
+| P8-9 | Info | Ranking and attestation requests do not need a synced node locally | fixed in 0.7.1 |
+
+## Not reviewed
+
+- **Pass 7, not completed.** From `AGENTS.md`, these are still open:
+  - the install, uninstall, update, release and package scripts, `update.rs` as a whole, and `winservice.rs`
+  - privilege boundaries, Windows permissions (including the node key entry), and planted programs or DLLs
+  - races between download, check and install; the full signature and `SHA256SUMS` process
+  - unquoted paths and arguments in `sc.exe`, `icacls` and `schtasks`
+  - systemd hardening and the `.path` units
+  - GitHub Actions: pinned actions, token permissions, `pull_request_target` and provenance
+
+  Other passes read only parts of these files. Give these points to Pass 7: P2-3 (folder, links and races), the installer part
+  of P2-7, the RPC choice in P8-1, the file handling in P4-11, and the missing Windows memory limit noted in P3-3, P4-1 and P8-8.
+  For this summary, I only read the code needed to classify tool items.
+- **Windows:** no Windows machine was available. P2-3 and P2-7 are not confirmed there, and other Windows effects were not tested.
+- **The monitor:** its code is not in this repository. The effects on ranking, attestations and location are not verified.
+- **Real systems:** there was no full test with a synced node, testnet or mainnet, real browsers, proxies or a registered runner.
+  Pass 2 used a private dev chain for P2-1 and P2-4. See each report for its limits.
+- **Dependencies:** no full audit, and no coverage-guided fuzzing. For the tool items, I checked the dependency trees and the code needed
+  for each reason. The `origin()` search covered 300 source folders, found by package name and version from the runner's
+  dependency list for all targets. It is a text search, not proof that no path exists. The tool reports are from 29 November
+  2026, and I did not run the tools again. The `cargo-deny` result line lists advisories, bans and sources, but not licenses.
+- **Tool limits:** I did not review each Clippy style line by hand, as the appendix explains. Semgrep skipped 17 ignored files
+  and 1 large file, and the report does not name them.
+- **Earlier findings:** I merged them from the reports and did not run their PoCs again. The proposed fixes were not implemented
+  or tested.
+
+## Limits
+
+The findings table gives the confidence for each finding. It is about whether the problem exists, not how likely an attack is.
+Where there are two levels, the text says what each covers. **P2-3 has medium confidence from the code, but is not confirmed on Windows.**
+The mainnet column comes from the code and the reports, not from a mainnet test.

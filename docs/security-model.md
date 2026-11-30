@@ -92,9 +92,41 @@ R2 protects an honest operator from running jobs on a node that is behind or on 
 and clock, best known block, peers and indexer. R2 is not a remote proof of a full node: the runner reports its own
 result, and a changed runner can report anything. Only the monitor's checks over P2P can show something from outside.
 
+## Signing, sessions and limits (0.7.1)
+
+An AI-assisted review of v0.7.0 led to these rules. The full report, with every finding and its status, is
+[`security-review-2026-12.md`](security-review-2026-12.md). It is not an independent audit.
+
+- **Pre-signing check.** Before the runner, wallet, service or publisher key signs a transaction, every input is verified
+  against the transaction that created it (fetched from the node, the raw transaction rebuilt and hashed locally, the hash
+  compared with the out point). Capacity, lock, type and data come from that verified output only. Each input must have
+  the exact lock its role requires, the finished transaction is compared with its expected outputs, and the fee must stay
+  below an absolute limit (1 CKB) and, for jobs, below the job's `max_fee_shannons`. Cell searches use exact script
+  matching and drop answers that do not match.
+- **Jobs.** A job runs only if a trial settlement can be built (well-formed trigger, exact job lock, funding, payload of
+  at most 65,536 bytes, refund lock, fee limit, and an expiry margin). A run counts as settled only after
+  `confirmations` blocks (default 24) on the main chain; `delete_on_consume` waits the same depth.
+- **`csr service run-local`.** Uses a temporary data root with new keys unless `--use-real-data` is given. Manifest
+  files must lie inside the manifest folder or a folder given with `--allow-dir`; the data root and the node key file
+  are refused. The service ID is computed from the code that runs. It is refused on mainnet while the lock is on.
+- **Run results and debug lines** are stored as plain text, with size limits; services must not put secrets in them.
+- **Dashboard sessions.** The CSRF token is returned only in the login answer and kept per browser tab
+  (`sessionStorage`); a new tab needs a login. Sending CKB, changing the sweep address and installing an update ask for the
+  password again. Failed logins are counted before the check and wait longer each time.
+- **Server limits.** The dashboard and the ping listener have header and body timeouts and connection limits; the ping
+  listener has a fixed-size rate limit per address and per monitor key. Monitor and node answers are read with size limits
+  (16 KiB, 256 KiB, node RPC 32 MiB). Text from the monitor, the node or services is escaped and length-limited before
+  it is logged or shown. Addresses given to the node's `add_node` must be public IP addresses.
+- **Node checks.** A node is not `Synced` with a stale or future tip, a `best_known` far below the tip, or a wrong
+  genesis hash (testnet and mainnet).
+- **Contracts.** Registry owner and stake consent count only for signing locks; stake consent v2 names owner, registry and
+  expiry. These rules apply after the testnet redeploy.
+
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
+- The review of v0.7.0 did not cover installers and update (Pass 7), and the next monitor protocol version (signed
+  attestation request, monitor named in proofs and check-ins, runner named in challenges) is not done yet.
 - No independent security audit yet. It is planned before the mainnet Service Runtime.
 - Testnet and mainnet services of one machine share one data root (as on Linux).
 - The monitor is trusted for ranking; CSR cannot verify its ranking.
