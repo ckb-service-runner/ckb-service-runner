@@ -31,8 +31,17 @@ Runner wallet
 Dashboard and password
 - [ ] `csr set-password` takes effect in the running service and ends all sessions; config saves read the file again
       and change only the requested fields (lock between processes)
-- [ ] Login rate limit counted before the password check, with a limit on waiting requests
 - [ ] Password prompt uses the OS terminal functions (Windows and Unix), and stops if input cannot be hidden
+- [ ] Every dashboard write needs the password by default (allow-list of the few exceptions), with a test over all
+      routes; after the update, review approved services on runners that had no password
+- [ ] Login: attempt counted before the password check, Argon2 slot held until the hash ends, limit on waiting logins
+- [ ] Password asked again to send funds, change the sweep address or install an update; a second per-tab secret so
+      a session cookie alone is not enough
+- [ ] Logout route, sessions ended on password change, shorter idle timeout, event streams re-check the session
+- [ ] No anonymous sessions stored; lockout with growing delays instead of a fixed block; CLI command to reset it
+- [ ] Host check uses the real listener address and treats every loopback address correctly
+- [ ] Header and body read timeouts, connection and event-stream limits (dashboard and ping listener)
+- [ ] Strict Type ID parsing; "Add & approve" sends the service ID shown and gets 409 if it changed
 
 Service Runtime and sandbox
 - [ ] Validate every enum value in data that comes from a service (transaction skeleton, `cells_query` script) before use;
@@ -75,7 +84,7 @@ Monitor protocol (with the monitor repository)
 
 Dependencies and release
 - [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
-- [ ] Items from the remaining review passes (dashboard, ping and monitor client, settlement, installers and update,
+- [ ] Items from the remaining review passes (ping and monitor client, settlement, installers and update,
       full-node checks) are added here when those passes are done
 - [ ] Publish the review report with the 0.7.1 release
 
