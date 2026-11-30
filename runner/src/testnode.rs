@@ -201,6 +201,16 @@ pub struct World {
     pub down: std::collections::HashSet<String>,
     /// The node's error message for `send_transaction`.
     pub refuse: Option<String>,
+    /// As `refuse`, if this returns a message for the transaction.
+    #[allow(clippy::type_complexity)]
+    pub refuse_if: Option<Box<dyn Fn(&Value) -> Option<String> + Send>>,
+    /// Main chain block hashes that differ from `block_hash`.
+    pub blocks: HashMap<u64, String>,
+}
+
+/// The default hash of block `n`.
+pub fn block_hash(n: u64) -> String {
+    format!("0x{n:064x}")
 }
 
 impl World {
@@ -220,7 +230,86 @@ impl World {
             delay: HashMap::new(),
             down: Default::default(),
             refuse: None,
+            refuse_if: None,
+            blocks: HashMap::new(),
         }
+    }
+
+    /// The main chain's block `n`.
+    fn main_block(&self, n: u64) -> String {
+        self.blocks.get(&n).cloned().unwrap_or_else(|| block_hash(n))
+    }
+
+    /// The node's status of a transaction; the transaction itself stays if it is known.
+    pub fn set_status(&mut self, hash: &str, status: Value) {
+        let t = self.txs.entry(hash.to_string()).or_insert(json!({"transaction": null}));
+        t["tx_status"] = status;
+    }
+
+    /// The transaction is in main chain block `n`.
+    pub fn commit(&mut self, hash: &str, n: u64) {
+        let block = self.main_block(n);
+        let n = format!("0x{n:x}");
+        self.set_status(hash, json!({"status": "committed", "block_number": n, "block_hash": block}));
+    }
+
+    /// Commits all pending transactions in the block of the tip: their inputs are spent, their outputs listed.
+    pub fn mine(&mut self) {
+        let pending = |t: &Value| t["tx_status"]["status"] == "pending";
+        let hashes: Vec<String> =
+            self.txs.iter().filter(|(_, t)| pending(t)).map(|(h, _)| h.clone()).collect();
+        let txs: Vec<Value> = hashes.iter().map(|h| self.txs[h]["transaction"].clone()).collect();
+        for (hash, tx) in hashes.iter().zip(&txs) {
+            self.commit(hash, self.tip);
+            for (i, o) in tx["outputs"].as_array().unwrap().iter().enumerate() {
+                self.cells.push(json!({
+                    "out_point": {"tx_hash": hash, "index": format!("0x{i:x}")},
+                    "output": o, "output_data": tx["outputs_data"][i], "block_number": format!("0x{:x}", self.tip),
+                }));
+            }
+        }
+        // Also outputs that another one of them spends.
+        for input in txs.iter().flat_map(|t| t["inputs"].as_array().unwrap()) {
+            self.cells.retain(|c| c["out_point"] != input["previous_output"]);
+        }
+    }
+
+    /// The node no longer knows the transaction.
+    pub fn forget(&mut self, hash: &str) {
+        self.set_status(hash, json!({"status": "unknown"}));
+    }
+
+    /// Another transaction spends the listed cell in block `n`; returns its hash.
+    pub fn spend(&mut self, op: &str, n: u64) -> String {
+        let (h, i) = crate::chain::parse_out_point(op).unwrap();
+        let point = crate::chain::out_point_from(&h, i).unwrap();
+        let spender = self.create_from(&[point], &[(output(61 * CKB, &key(0x99).1, None), vec![])]);
+        self.commit(&spender, n);
+        let listed = self.listed(op).clone();
+        self.cells.retain(|c| *c != listed);
+        spender
+    }
+
+    /// The `get_transactions` entries for inputs with this script, newest first.
+    fn spent(&self, key: &Value) -> Vec<Value> {
+        let field = key["script_type"].as_str().unwrap();
+        let mut found = Vec::new();
+        for (hash, tx) in &self.txs {
+            if tx["tx_status"]["status"] != "committed" {
+                continue;
+            }
+            for (n, input) in tx["transaction"]["inputs"].as_array().into_iter().flatten().enumerate() {
+                let p = &input["previous_output"];
+                let i = crate::node::rpc::hex_u64(&p["index"]).unwrap() as usize;
+                let parent = p["tx_hash"].as_str().and_then(|h| self.txs.get(h));
+                if parent.is_some_and(|t| t["transaction"]["outputs"][i][field] == key["script"]) {
+                    found.push(json!({"tx_hash": hash, "io_index": format!("0x{n:x}"), "io_type": "input",
+                        "block_number": tx["tx_status"]["block_number"]}));
+                }
+            }
+        }
+        found.sort_by_key(|t| std::cmp::Reverse(crate::node::rpc::hex_u64(&t["block_number"])));
+        found
     }
 
     /// Stores a real transaction with these outputs and returns its hash. Its input is random, so the hash
@@ -244,7 +333,8 @@ impl World {
         let view = ckb_jsonrpc_types::TransactionView::from(tx);
         self.txs.insert(
             hash.clone(),
-            json!({"transaction": view, "tx_status": {"status": "committed", "block_number": "0x1"}}),
+            json!({"transaction": view, "tx_status":
+                {"status": "committed", "block_number": "0x1", "block_hash": block_hash(1)}}),
         );
         hash
     }
@@ -296,6 +386,17 @@ impl World {
             "get_tip_header" => json!({"number": hex(self.tip), "hash": hx([0xab; 32]),
                                        "epoch": "0x7080018000001", "timestamp": hex(CLOCK)}),
             "get_tip_block_number" => hex(self.tip),
+            "get_block_hash" => match crate::node::rpc::hex_u64(&p[0]).unwrap() {
+                n if n <= self.tip => json!(self.main_block(n)),
+                _ => Value::Null,
+            },
+            "get_transactions" => {
+                let number = crate::node::rpc::hex_u64;
+                let (limit, from) = (number(&p[2]).unwrap(), number(&p[3]).unwrap_or(0));
+                let all = self.spent(&p[0]).into_iter();
+                let page: Vec<Value> = all.skip(from as usize).take(limit as usize).collect();
+                json!({"last_cursor": hex(from + page.len() as u64), "objects": page})
+            }
             "get_block_median_time" => hex(CLOCK),
             "get_indexer_tip" => json!({"block_number": hex(self.indexer_tip.unwrap_or(self.tip))}),
             "get_block_by_number" => self.genesis.clone(),
@@ -330,9 +431,21 @@ impl World {
                 .unwrap_or(json!({"transaction": null, "tx_status": {"status": "unknown"}})),
             "send_transaction" if self.refuse.is_some() => return Err(self.refuse.clone().unwrap()),
             "send_transaction" => {
-                self.sent.push(p[0].clone());
+                if let Some(e) = self.refuse_if.as_ref().and_then(|f| f(&p[0])) {
+                    return Err(e);
+                }
                 let t: ckb_jsonrpc_types::Transaction = serde_json::from_value(p[0].clone()).unwrap();
-                json!(hx(ckb_types::packed::Transaction::from(t).calc_tx_hash().as_slice()))
+                let view = ckb_types::packed::Transaction::from(t).into_view();
+                let hash = hx(view.hash().as_slice());
+                let known = self.txs.get(&hash).map(|t| &t["tx_status"]["status"]);
+                if known.is_some_and(|s| *s == "pending") {
+                    return Err("PoolRejectedDuplicatedTransaction: already exists".into());
+                }
+                self.sent.push(p[0].clone());
+                let view = ckb_jsonrpc_types::TransactionView::from(view);
+                let pending = json!({"transaction": view, "tx_status": {"status": "pending"}});
+                self.txs.insert(hash.clone(), pending);
+                json!(hash)
             }
             _ => return Err(format!("mock: {m} not found")),
         })
@@ -367,6 +480,13 @@ async fn serve(w: Arc<Mutex<World>>) -> String {
     url
 }
 
+/// What the R2 guard stores for a synced node.
+fn synced() -> crate::node::Polled {
+    let mut p = crate::node::Polled::unknown();
+    p.report.state = crate::node::r2::R2State::Synced;
+    p
+}
+
 pub fn make_state(dir: &std::path::Path, cfg: Config) -> Arc<AppState> {
     let id = crate::identity::Identity::load_or_create(dir).unwrap();
     let p2p_key = crate::identity::ConfiguredP2pKey::load("");
@@ -382,7 +502,7 @@ pub fn make_state(dir: &std::path::Path, cfg: Config) -> Arc<AppState> {
         ping_nonces: Mutex::new(Default::default()),
         db: crate::db::Db::open_memory(),
         set_log_level: Box::new(|_| {}),
-        node: RwLock::new(crate::node::Polled::unknown()),
+        node: RwLock::new(synced()),
         peer_id: RwLock::new(None),
         resources: RwLock::new(None),
         last_check_ok_at: AtomicI64::new(0),
@@ -450,6 +570,7 @@ impl Rig {
             .await
             .unwrap()
             .with_service_key(self.st.service_key)
+            .with_db(self.st.db.clone())
     }
 
     /// One full keeper tick, with no hold.

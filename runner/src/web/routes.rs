@@ -291,21 +291,29 @@ fn db_error(e: String) -> Response {
         .into_response()
 }
 
-/// The runs, and the job cells of the approved services that are not run now, with the reason.
-async fn jobs(State(s): St) -> Response {
+/// A page of runs (`keeper::RunsQuery`), and the job cells of the approved services that are not run now,
+/// with the reason.
+async fn jobs(
+    State(s): St,
+    axum::extract::Query(q): axum::extract::Query<crate::keeper::RunsQuery>,
+) -> Response {
     let cells = s.db.job_cells_not_run(MAX_CELLS_SHOWN);
-    match s.db.runs().and_then(|runs| Ok((runs, cells?))) {
-        Ok((runs, cells)) => Json(json!({
-            "jobs": runs.iter().map(crate::keeper::run_json).collect::<Vec<_>>(),
-            "not_run": cells.iter().map(|c| json!({
-                "outpoint": c.outpoint,
-                "code_hash": c.code_hash,
-                "trigger": c.trigger,
-                "tip_shannons": c.tip_shannons,
-                "reason": c.reason,
-            })).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+    match crate::keeper::runs_json(&s, &q).and_then(|runs| Ok((runs, cells?))) {
+        Ok((mut v, cells)) => {
+            v["not_run"] = cells
+                .iter()
+                .map(|c| {
+                    json!({
+                        "outpoint": c.outpoint,
+                        "code_hash": c.code_hash,
+                        "trigger": c.trigger,
+                        "tip_shannons": c.tip_shannons,
+                        "reason": c.reason,
+                    })
+                })
+                .collect();
+            Json(v).into_response()
+        }
         Err(e) => db_error(e),
     }
 }

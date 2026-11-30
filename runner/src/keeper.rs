@@ -2,19 +2,24 @@
 //! settlement tracking (`spec/job-cell-standard.md`).
 //!
 //! Lifecycle of a run (one per job cell outpoint):
-//! `Discovered → Queued → Scheduled → Running → Completed → Submitting → Settled | Lost`,
-//! side exits `Failed` (execution or transaction building failed), `Rejected` (the node refused
-//! the transaction while the job cell is still live) and `Expired` (the job reached its expiry
-//! before it ran). `Paused` is a hold on runs that have not started yet (`Queued`/`Scheduled`
-//! ⇄ `Paused`); a started run (`Running`) is never paused, it finishes within
+//! `Discovered → Queued → Scheduled → Running → Completed → Submitting → Committed → Settled | Lost`,
+//! side exits `Failed` (execution or transaction building failed), `Rejected` (the settlement was
+//! refused or dropped and cannot be built again while the job cell is still live) and `Expired` (the
+//! job reached its expiry before it ran). `Paused` is a hold on runs that have not started yet
+//! (`Queued`/`Scheduled` ⇄ `Paused`); a started run (`Running`) is never paused, it finishes within
 //! `max_job_wall_seconds`.
+//!
+//! `Settled` and `Lost` need a transaction that is `confirmations` blocks deep, and nothing is final while the
+//! node is not Synced. A `Submitting` run waits in one of three steps (`db::Step`). Its settlement is
+//! followed through the wallet journal, and can be built again without running the service again.
 
 use crate::app::AppState;
-use crate::chain::{Chain, RunJob};
+use crate::chain::{Chain, RunContext, RunJob, SendError, SpenderSearch};
 use crate::config::Config;
 use crate::failure::Failure;
-use crate::db::{JobRun, Settlement, MAX_INTERRUPTED_STARTS};
+use crate::db::{Db, JobRun, RunRef, Settlement, Step, MAX_INTERRUPTED_STARTS};
 use crate::jobs::{self, Exclusion, Job, Plan, Trigger};
+use crate::journal;
 use crate::runtime::host::{ChainAccess, ChainError, HostState, MAX_QUERY_RESULTS};
 use crate::runtime::vtx::{ckb_hash, VirtualTx};
 use crate::runtime::{self, Limits, Status};
@@ -34,6 +39,8 @@ pub const RUNNING: &str = "Running";
 pub const PAUSED: &str = "Paused";
 pub const COMPLETED: &str = "Completed";
 pub const SUBMITTING: &str = "Submitting";
+/// The settlement is in a block that is not deep enough to be final.
+pub const COMMITTED: &str = "Committed";
 pub const SETTLED: &str = "Settled";
 pub const LOST: &str = "Lost";
 pub const FAILED: &str = "Failed";
@@ -43,16 +50,26 @@ pub const EXPIRED: &str = "Expired";
 /// Runs that wait for execution.
 const PENDING: [&str; 4] = [DISCOVERED, QUEUED, SCHEDULED, PAUSED];
 /// Runs that block a new run of the same outpoint.
-const BLOCKING: [&str; 10] = [
-    DISCOVERED, QUEUED, SCHEDULED, PAUSED, RUNNING, COMPLETED, SUBMITTING, SETTLED, LOST, EXPIRED,
+const BLOCKING: [&str; 11] = [
+    DISCOVERED, QUEUED, SCHEDULED, PAUSED, RUNNING, COMPLETED, SUBMITTING, COMMITTED, SETTLED, LOST, EXPIRED,
 ];
 /// A job cell whose runs failed or were rejected this often is not tried again. After an error that will not
 /// change it is not tried again at all.
 const MAX_ATTEMPTS: usize = 3;
-/// A submitted transaction the node no longer knows is given up after this many blocks.
+/// A settlement that cannot be sent again is given up when the node has not known it for this many blocks,
+/// and so is one that could not be built again for this many blocks.
 const UNKNOWN_AFTER_BLOCKS: u64 = 30;
-/// A transaction still pending after this many blocks is given up.
+/// A transaction that is still pending after this many blocks no longer holds back the next batch. It is
+/// still followed, and its cells stay reserved.
 const PENDING_AFTER_BLOCKS: u64 = 500;
+/// How often the settlement of a run is built again. After a dropped parent it does not count.
+const MAX_REBUILDS: u32 = 3;
+/// If a job cell that seemed spent is still live after this many blocks, its settlement is built again.
+const LIVE_AFTER_BLOCKS: u64 = 10;
+/// Job cells per block for which the spending transaction is searched, and the longest wait (in blocks)
+/// after a search that found nothing.
+const SPENT_CHECKS: usize = 8;
+const SPENT_MAX_WAIT: u64 = 100;
 /// Time limit for building and signing one run transaction, with all its node requests. Sending has the
 /// limits of its own requests: it is never cut off halfway.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -241,7 +258,74 @@ struct Checks {
 }
 
 /// A job that may still be run, with its waiting run if it has one.
-type Open = (Option<JobRun>, Job);
+type Open = (Option<RunRef>, Job);
+
+/// The search for the transaction that spent a job cell.
+#[derive(Default)]
+struct Search {
+    pages: SpenderSearch,
+    found: Option<String>,
+    /// The next block at which to search, and the wait before it.
+    next: u64,
+    wait: u64,
+}
+
+/// Whether the node is Synced now. Otherwise its answers do not decide anything.
+fn synced(st: &AppState) -> bool {
+    let node = st.node.read().unwrap_or_else(|e| e.into_inner());
+    node.report.state == crate::node::r2::R2State::Synced
+}
+
+/// Ends a run whose settlement cannot be made. The job itself may be fine, so it may be tried again.
+fn reject(db: &Db, id: i64, tip: u64, note: &str) -> Result<(), String> {
+    tracing::warn!("run {id}: {note}");
+    db.set_run_state(id, REJECTED, Some(note))?;
+    db.record_failure(id, tip, false)
+}
+
+/// The settlement must be built again because of `why`. False when that happened too often: the run has ended.
+fn count_rebuild(db: &Db, id: i64, tip: u64, why: &str) -> Result<bool, String> {
+    let saved = db.saved_settlement(id)?;
+    match saved {
+        Some(s) if !s.removed && s.rebuilds < MAX_REBUILDS => {
+            let note = format!("the settlement is built again: {why}");
+            db.set_step(id, Step::Rebuild, tip, true, &note)?;
+            Ok(true)
+        }
+        _ => {
+            reject(db, id, tip, why)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Decides what follows when the node refused a settlement. Returns the out point in the node's error if
+/// the settlement is built again because of another cell than the job's.
+async fn after_refusal(
+    chain: &Chain,
+    db: &Db,
+    (id, outpoint): (i64, &str),
+    error: &str,
+    tip: u64,
+) -> Result<Option<String>, String> {
+    let points = journal::out_points(error);
+    let text = format!("the node rejected the transaction: {}", crate::presign::printable(error));
+    if !points.iter().any(|p| p == outpoint) {
+        if let Some(cell) = points.into_iter().next() {
+            return Ok(count_rebuild(db, id, tip, &text)?.then_some(cell));
+        }
+        // The winner's transaction may only be in the pool, so a conflict does not depend on the live cells.
+        if !is_conflict(error) && chain.is_live(outpoint).await.unwrap_or(true) {
+            tracing::warn!("job {outpoint}: {text}");
+            db.set_run_state(id, REJECTED, Some(&text))?;
+            db.record_failure(id, tip, true)?;
+            return Ok(None);
+        }
+    }
+    tracing::warn!("job {outpoint}: {text}; the job cell may be spent");
+    db.set_step(id, Step::Spent, tip, false, &text)?;
+    Ok(None)
+}
 
 /// The parts of a run transaction that come from the job.
 fn run_job(
@@ -326,6 +410,8 @@ pub struct Keeper {
     watch_last: String,
     /// The service of the first run of the last batch.
     last_service: String,
+    /// The searches for spent job cells, by run.
+    searches: HashMap<i64, Search>,
     #[cfg(test)]
     hook: Option<Hook>,
 }
@@ -363,6 +449,7 @@ impl Keeper {
             watch_count: 0,
             watch_last: String::new(),
             last_service: String::new(),
+            searches: HashMap::new(),
             #[cfg(test)]
             hook: None,
         }
@@ -382,11 +469,20 @@ impl Keeper {
         hold: Option<String>,
     ) -> Result<String, String> {
         let tip = self.chain.tip_info().await?;
-        self.track(st, tip.number).await?;
+        self.track(st, cfg, tip.number).await?;
         if !runtime_on {
             return Ok(format!("block {}: runtime not on", tip.number));
         }
+        let not_synced = || Ok(format!("block {}: the node is not synced", tip.number));
+        if !synced(st) {
+            return not_synced();
+        }
+        self.rebuild(st, tip.number).await?;
         let cells = self.chain.job_cells().await?;
+        // Checked again after the slow requests, before anything is stored.
+        if !synced(st) {
+            return not_synced();
+        }
         let (raws, complete) = (cells.jobs, cells.complete);
         let data: HashMap<String, Vec<u8>> = raws
             .iter()
@@ -407,9 +503,10 @@ impl Keeper {
             .collect();
         plan.exclude(&refused);
         jobs::store(&st.db, &plan)?;
-        self.reconcile(st, &plan, &data, complete)?;
+        let gone = self.reconcile(st, &plan, &data, complete)?;
+        self.check_spent(st, cfg, tip.number, gone).await?;
         // One batch at a time: its transactions chain on each other's runner wallet output.
-        if !st.db.runs_in(&[RUNNING, COMPLETED, SUBMITTING])?.is_empty() {
+        if st.db.batch_active(tip.number.saturating_sub(PENDING_AFTER_BLOCKS))? {
             return Ok(summary(&plan));
         }
         // Checks that need the node, only for jobs that pass all the other rules.
@@ -435,6 +532,9 @@ impl Keeper {
                 return Err(e);
             }
         };
+        if !synced(st) {
+            return not_synced();
+        }
         let mut reasons = HashMap::new();
         let end = now + CHECKS_TIMEOUT;
         let consumed = self
@@ -446,6 +546,9 @@ impl Keeper {
         }
         let cap = plan.capacity as usize;
         let picked = self.pick(st, &ctx, open, cap, &data, end, &mut reasons).await?;
+        if !synced(st) {
+            return not_synced();
+        }
         plan.exclude(&reasons);
         jobs::store(&st.db, &plan)?;
         self.reconcile(st, &plan, &data, complete)?;
@@ -476,9 +579,9 @@ impl Keeper {
     }
 
     /// While a runner wallet sweep is pending: follows submitted transactions only, starts no batch.
-    pub async fn follow(&mut self, st: &Arc<AppState>) -> Result<(), String> {
+    pub async fn follow(&mut self, st: &Arc<AppState>, cfg: &Config) -> Result<(), String> {
         let tip = self.chain.tip_info().await?;
-        self.track(st, tip.number).await
+        self.track(st, cfg, tip.number).await
     }
 
     /// The refund lock of a job: stored by its hash, or searched around the job cell.
@@ -683,17 +786,20 @@ impl Keeper {
         st: &AppState,
         picked: Vec<Open>,
         min_cycles: u64,
-    ) -> Result<Vec<(JobRun, Job)>, String> {
+    ) -> Result<Vec<(RunRef, Job)>, String> {
         let mut batch = Vec::new();
         for (run, j) in picked {
             let run = match run {
                 Some(r) => r,
                 None => {
-                    let mut r = new_run(&j, min_cycles);
-                    r.id = st.db.add_run(&r)?;
-                    st.db.set_run_state(r.id, QUEUED, None)?;
-                    r.state = QUEUED.into();
-                    r
+                    let id = st.db.add_run(&new_run(&j, min_cycles))?;
+                    st.db.set_run_state(id, QUEUED, None)?;
+                    RunRef {
+                        id,
+                        state: QUEUED.into(),
+                        ended: false,
+                        interrupted: 0,
+                    }
                 }
             };
             batch.push((run, j));
@@ -701,15 +807,15 @@ impl Keeper {
         Ok(batch)
     }
 
-    /// Waiting runs whose job cell is gone become `Lost`, those (almost) expired `Expired`, and those whose
-    /// terms can never be settled `Failed`.
+    /// Waiting runs that are (almost) expired become `Expired`, and those whose terms can never be settled
+    /// `Failed`. Returns the ones whose job cell is gone: only the spending transaction makes them `Lost`.
     fn reconcile(
         &self,
         st: &AppState,
         plan: &Plan,
         live: &HashMap<String, Vec<u8>>,
         complete: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<JobRun>, String> {
         let why: HashMap<&str, Exclusion> = plan
             .excluded
             .iter()
@@ -718,10 +824,10 @@ impl Keeper {
         let pending = st.db.runs_in(&PENDING)?;
         let keys: HashSet<String> = live.keys().cloned().collect();
         let lost: HashSet<i64> = lost_runs(&pending, &keys, complete).into_iter().collect();
+        let mut gone = Vec::new();
         for r in pending {
             if lost.contains(&r.id) {
-                st.db
-                    .set_run_state(r.id, LOST, Some("the job cell was spent by someone else"))?;
+                gone.push(r);
                 continue;
             }
             match why.get(r.outpoint.as_str()) {
@@ -745,7 +851,7 @@ impl Keeper {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(gone)
     }
 
     /// The service's program, data cells and args from the chain. The program is cached by service ID;
@@ -784,7 +890,7 @@ impl Keeper {
         &mut self,
         st: &Arc<AppState>,
         cfg: &Config,
-        batch: Vec<(JobRun, Job)>,
+        batch: Vec<(RunRef, Job)>,
         tip: &crate::chain::TipInfo,
     ) -> Result<Vec<Executed>, String> {
         let mut groups: Vec<(String, Vec<(i64, Job)>)> = Vec::new();
@@ -942,98 +1048,361 @@ impl Keeper {
         }))
     }
 
-    /// Completes, signs and submits the run transactions one after another, each in its own task: a panic
-    /// fails only its run. The task ends with the keeper (`JoinSet` aborts it when dropped).
+    /// Completes, signs and submits the run transactions one after another. Each one spends the wallet output of
+    /// the one before it, so the jobs closest to their expiry, which a refund can still spend, come last.
     async fn submit(
         &self,
         st: &Arc<AppState>,
-        mut ctx: crate::chain::RunContext,
-        executed: Vec<Executed>,
+        mut ctx: RunContext,
+        mut executed: Vec<Executed>,
         data: &HashMap<String, Vec<u8>>,
         tip: u64,
     ) -> Result<(), String> {
+        executed.sort_by_key(|e| std::cmp::Reverse(e.job.expiry_block));
+        // The config and registry cells may have changed while the services ran.
+        if let Ok(c) = self.chain.reload_deps(&ctx).await {
+            ctx = c;
+        }
         for e in executed {
-            let (run_id, outpoint) = (e.run_id, e.job.outpoint.clone());
-            let one = Submission {
-                chain: self.chain.clone(),
-                st: st.clone(),
-                ctx: ctx.clone(),
-                data: data.get(&outpoint).cloned(),
-                refund_lock: self
-                    .verdicts
-                    .get(&outpoint)
-                    .and_then(|v| v.result.as_ref().ok().cloned()),
-                tip,
-                #[cfg(test)]
-                hook: self.hook.clone(),
-            };
-            let mut task = tokio::task::JoinSet::new();
-            task.spawn(one.run(e));
-            match task.join_next().await {
-                Some(Ok(Ok(Some(next)))) => ctx = next,
-                Some(Ok(Ok(None))) => {}
-                // The database failed.
-                Some(Ok(Err(err))) => return Err(err),
-                Some(Err(err)) => {
-                    tracing::error!("job {outpoint}: submitting failed: {err}");
-                    st.db
-                        .set_run_state(run_id, FAILED, Some("submitting this run failed unexpectedly"))?;
-                    st.db.record_failure(run_id, tip, true)?;
-                }
-                None => return Err("the submit task did not start".into()),
+            let (id, outpoint) = (e.run_id, e.job.outpoint.clone());
+            let refund_lock = self
+                .verdicts
+                .get(&outpoint)
+                .and_then(|v| v.result.as_ref().ok().cloned());
+            let one = self.submission(st, &ctx, data.get(&outpoint).cloned(), refund_lock, tip);
+            let sending = one.sending.clone();
+            if let Some(next) = in_task(st, id, &outpoint, tip, &sending, one.run(e)).await? {
+                ctx = next;
             }
         }
         Ok(())
     }
 
-    /// Follows submitted transactions: committed → `Settled` (with the block), dropped while the
-    /// job cell is gone → `Lost`, dropped while it is live → `Rejected`.
-    async fn track(&self, st: &AppState, tip: u64) -> Result<(), String> {
+    fn submission(
+        &self,
+        st: &Arc<AppState>,
+        ctx: &RunContext,
+        data: Option<Vec<u8>>,
+        refund_lock: Option<packed::Script>,
+        tip: u64,
+    ) -> Submission {
+        Submission {
+            chain: self.chain.clone(),
+            st: st.clone(),
+            ctx: ctx.clone(),
+            data,
+            refund_lock,
+            tip,
+            sending: Default::default(),
+            #[cfg(test)]
+            hook: self.hook.clone(),
+        }
+    }
+
+    /// Builds the settlements that wait for it again (`Step::Rebuild`) from the saved skeletons. The services
+    /// do not run again, and it is the same attempt.
+    async fn rebuild(&self, st: &Arc<AppState>, tip: u64) -> Result<(), String> {
+        let mut ctx = None;
         for r in st.db.runs_in(&[SUBMITTING])? {
+            let Some(saved) = st.db.saved_settlement(r.id)?.filter(|s| s.step == Step::Rebuild) else {
+                continue;
+            };
+            if saved.removed {
+                reject(&st.db, r.id, tip, "the data to build the settlement again was removed")?;
+                continue;
+            }
+            if tip >= saved.since.saturating_add(UNKNOWN_AFTER_BLOCKS) {
+                reject(&st.db, r.id, tip, "the settlement could not be built again in time")?;
+                continue;
+            }
+            let interrupted = st.db.interrupted_starts(&r.outpoint)?;
+            if interrupted >= MAX_INTERRUPTED_STARTS {
+                let why = format!("the runner ended {interrupted} times during this job; it is not tried again");
+                reject(&st.db, r.id, tip, &why)?;
+                continue;
+            }
+            if !self.chain.is_live(&r.outpoint).await? {
+                let note = "the job cell is no longer live";
+                st.db.set_step(r.id, Step::Spent, tip, false, note)?;
+                continue;
+            }
+            if ctx.is_none() {
+                match self.chain.run_context().await {
+                    Ok(c) => ctx = Some(c),
+                    Err(e) => {
+                        tracing::warn!("settlements cannot be built again yet: {e}");
+                        continue;
+                    }
+                }
+            }
+            let Some(current) = &ctx else { continue };
+            let raw = match self.chain.verified_job(&r.outpoint).await {
+                Ok(raw) => raw,
+                Err(e) => {
+                    tracing::warn!("job {}: {}", r.outpoint, crate::presign::printable(&e));
+                    continue;
+                }
+            };
+            let Some(job) = jobs::decode(&raw) else {
+                reject(&st.db, r.id, tip, "the job data is malformed")?;
+                continue;
+            };
+            let lock = match self.refund_lock(st, &job).await {
+                Ok(lock) => lock,
+                Err(e) => {
+                    tracing::warn!("job {}: {}", r.outpoint, crate::presign::printable(&e));
+                    continue;
+                }
+            };
+            let skeleton = st.db.skeleton(r.id)?;
+            let one = self.submission(st, current, Some(raw.data), lock, tip);
+            let sending = one.sending.clone();
+            let task = one.settle(r.id, job, skeleton, true);
+            if let Some(next) = in_task(st, r.id, &r.outpoint, tip, &sending, task).await? {
+                ctx = Some(next);
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows the settlements through the wallet journal. Only commits are recorded while the node is not
+    /// Synced: nothing becomes final, and nothing counts as dropped or spent.
+    async fn track(&mut self, st: &AppState, cfg: &Config, tip: u64) -> Result<(), String> {
+        let synced = synced(st);
+        let follow = journal::Follow {
+            tip,
+            confirmations: cfg.runtime.confirmations,
+            synced,
+            resend: true,
+        };
+        let mut unknown = journal::follow(&st.db, &self.chain, follow).await?;
+        let mut spent = Vec::new();
+        for r in st.db.runs_in(&[SUBMITTING, COMMITTED])? {
+            let saved = st.db.saved_settlement(r.id)?;
+            match saved.as_ref().filter(|_| r.state == SUBMITTING).map(|s| s.step) {
+                Some(Step::Rebuild) => continue,
+                Some(Step::Spent) => {
+                    spent.push(r);
+                    continue;
+                }
+                Some(Step::Sent) | None => {}
+            }
             let Some(tx) = r.result_tx.clone() else {
                 st.db
                     .set_run_state(r.id, FAILED, Some("no transaction recorded"))?;
                 continue;
             };
-            let (status, block) = self.chain.tx_status(&tx).await?;
-            let age = tip.saturating_sub(r.submit_block.unwrap_or(tip));
-            let give_up = match status.as_str() {
-                "committed" => {
-                    let Some(block) = block else { continue };
+            let is_unknown = unknown.remove(&tx);
+            let Some(e) = st.db.journal_entry(&tx)? else {
+                // Followed from the next block on.
+                st.db
+                    .import_settlement(&tx, &r.outpoint, r.submit_block.unwrap_or(tip))?;
+                continue;
+            };
+            match (e.state.as_str(), &e.block) {
+                (journal::CONFIRMED, Some((block, _))) if synced => {
                     st.db.settle(&Settlement {
                         job_outpoint: r.outpoint.clone(),
                         run_id: r.id,
                         tx_hash: tx.clone(),
                         tip_shannons: r.tip_shannons,
-                        block,
+                        block: *block,
                         t: crate::run::now(),
                     })?;
                     tracing::info!("job {}: settled in block {block}", r.outpoint);
-                    false
                 }
-                "rejected" => true,
-                "pending" | "proposed" => age > PENDING_AFTER_BLOCKS,
-                _ => age > UNKNOWN_AFTER_BLOCKS,
-            };
-            if give_up {
-                if self.chain.is_live(&r.outpoint).await? {
-                    st.db.set_run_state(
-                        r.id,
-                        REJECTED,
-                        Some(&format!("transaction {tx} was not committed ({status})")),
-                    )?;
-                    // The job itself may be fine, so it may be tried again.
-                    st.db.record_failure(r.id, tip, false)?;
-                } else {
-                    st.db.set_run_state(
-                        r.id,
-                        LOST,
-                        Some("the job cell was spent by someone else"),
-                    )?;
+                (journal::COMMITTED | journal::CONFIRMED, Some((block, hash))) => {
+                    if r.state != COMMITTED {
+                        let note = format!("block {block} ({})", crate::presign::printable(hash));
+                        st.db.set_run_state(r.id, COMMITTED, Some(&note))?;
+                    }
                 }
+                (journal::SENT, _) => {
+                    if r.state == COMMITTED {
+                        let note = "its block left the chain; the transaction is followed again";
+                        st.db.set_run_state(r.id, SUBMITTING, Some(note))?;
+                    }
+                    if is_unknown {
+                        self.resend(st, &r, &e, tip).await?;
+                    }
+                }
+                _ if synced && e.failed() => self.dropped(st, &r, tip).await?,
+                _ => {}
+            }
+        }
+        // Settlements without a run that follows them, for example after an unexpected failure.
+        for tx in unknown {
+            let e = st.db.journal_entry(&tx)?.filter(|e| e.kind == journal::SETTLEMENT);
+            if e.is_some_and(|e| tip >= e.sent_block.saturating_add(UNKNOWN_AFTER_BLOCKS)) {
+                let note = Some("the node does not know it");
+                st.db.journal_end(&tx, journal::REJECTED, tip, note, None)?;
+            }
+        }
+        if synced {
+            self.check_spent(st, cfg, tip, spent).await?;
+        }
+        Ok(())
+    }
+
+    /// A settlement that a synced node does not know is sent again.
+    async fn resend(
+        &self,
+        st: &AppState,
+        r: &JobRun,
+        e: &journal::Entry,
+        tip: u64,
+    ) -> Result<(), String> {
+        let end = |note: &str| st.db.journal_end(&e.tx_hash, journal::REJECTED, tip, Some(note), None);
+        if self.parent_failed(st, r.id)? {
+            end("its parent transaction was dropped")?;
+            return self.dropped(st, r, tip).await;
+        }
+        let raw = st.db.journal_raw(&e.tx_hash)?;
+        // It is not kept after a commit, and it is not sent for a service that was revoked.
+        let Some(raw) = raw.filter(|_| check_approved(st, &r.code_hash).is_ok()) else {
+            if tip >= e.sent_block.saturating_add(UNKNOWN_AFTER_BLOCKS) {
+                end("the node does not know it")?;
+                return self.dropped(st, r, tip).await;
+            }
+            return Ok(());
+        };
+        if tip <= e.sent_block {
+            return Ok(());
+        }
+        match self.chain.send_raw(&raw).await {
+            Ok(()) => tracing::info!("job {}: {} sent again", r.outpoint, e.tx_hash),
+            Err(SendError::Unclear(m)) => {
+                tracing::debug!("job {}: {}", r.outpoint, crate::presign::printable(&m));
+            }
+            Err(SendError::Refused(m)) => {
+                end(&crate::presign::printable(&m))?;
+                after_refusal(&self.chain, &st.db, (r.id, &r.outpoint), &m, tip).await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the transaction whose wallet output the settlement spends has failed.
+    fn parent_failed(&self, st: &AppState, id: i64) -> Result<bool, String> {
+        let parent = st.db.saved_settlement(id)?.and_then(|s| s.parent_tx);
+        Ok(match parent {
+            Some(p) => st.db.journal_entry(&p)?.is_some_and(|e| e.failed()),
+            None => false,
+        })
+    }
+
+    /// A settlement was dropped. If the job cell is live, it is built again. That does not count if only its
+    /// parent failed.
+    async fn dropped(&self, st: &AppState, r: &JobRun, tip: u64) -> Result<(), String> {
+        let tx = r.result_tx.as_deref().unwrap_or("-");
+        if !self.chain.is_live(&r.outpoint).await? {
+            let note = format!("transaction {tx} was dropped and the job cell is no longer live");
+            return st.db.set_step(r.id, Step::Spent, tip, false, &note);
+        }
+        let can_rebuild = st.db.saved_settlement(r.id)?.is_some_and(|s| !s.removed);
+        if can_rebuild && self.parent_failed(st, r.id)? {
+            let note = format!("the settlement is built again: the parent of transaction {tx} was dropped");
+            return st.db.set_step(r.id, Step::Rebuild, tip, false, &note);
+        }
+        count_rebuild(&st.db, r.id, tip, &format!("transaction {tx} was not committed")).map(|_| ())
+    }
+
+    /// Runs whose job cell seems to be spent: `Lost` only when the spending transaction is found, is not a
+    /// settlement of this runner, and is `confirmations` deep. If the cell is live, the run continues.
+    async fn check_spent(
+        &mut self,
+        st: &AppState,
+        cfg: &Config,
+        tip: u64,
+        runs: Vec<JobRun>,
+    ) -> Result<(), String> {
+        if self.searches.len() > MAX_VERDICTS {
+            self.searches.clear();
+        }
+        let due = |r: &JobRun| self.searches.get(&r.id).is_none_or(|s| tip >= s.next);
+        let due: Vec<JobRun> = runs.into_iter().filter(due).take(SPENT_CHECKS).collect();
+        for r in due {
+            if self.chain.is_live(&r.outpoint).await? {
+                self.searches.remove(&r.id);
+                if r.state == SUBMITTING {
+                    let since = st.db.saved_settlement(r.id)?.map_or(0, |s| s.since);
+                    if tip >= since.saturating_add(LIVE_AFTER_BLOCKS) {
+                        count_rebuild(&st.db, r.id, tip, "the job cell is still live")?;
+                    }
+                }
+                continue;
+            }
+            let s = self.searches.entry(r.id).or_default();
+            if s.found.is_none() {
+                let found = self.chain.find_spender(&r.outpoint, &mut s.pages).await;
+                match found {
+                    Ok(f) => s.found = f.map(|(hash, _)| hash),
+                    Err(e) => {
+                        tracing::debug!("job {}: {}", r.outpoint, crate::presign::printable(&e));
+                    }
+                }
+            }
+            let Some(hash) = s.found.clone() else {
+                if !s.pages.has_more() {
+                    s.wait = (s.wait * 2).clamp(1, SPENT_MAX_WAIT);
+                    s.next = tip.saturating_add(s.wait);
+                }
+                continue;
+            };
+            let Some((block, block_hash)) = self.chain.tx_status(&hash).await?.block else {
+                self.searches.remove(&r.id);
+                continue;
+            };
+            if st.db.journal_entry(&hash)?.is_some_and(|e| e.kind == journal::SETTLEMENT) {
+                self.searches.remove(&r.id);
+                st.db.adopt_settlement(r.id, &hash, tip)?;
+            } else if tip >= block.saturating_add(cfg.runtime.confirmations)
+                && self.chain.block_hash(block).await? == Some(block_hash)
+                && synced(st)
+            {
+                self.searches.remove(&r.id);
+                let note = format!("the job cell was spent by someone else ({hash} in block {block})");
+                tracing::warn!("job {}: {note}", r.outpoint);
+                st.db.set_run_state(r.id, LOST, Some(&note))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs the submission of one run in its own task: a panic fails only this run, and frees the cells of its
+/// transaction. If that may have been sent (`sending`), the run is followed instead. The task ends with the
+/// keeper (`JoinSet` aborts it when dropped). An error means that the database failed.
+async fn in_task(
+    st: &AppState,
+    id: i64,
+    outpoint: &str,
+    tip: u64,
+    sending: &AtomicBool,
+    work: impl Future<Output = Result<Option<RunContext>, String>> + Send + 'static,
+) -> Result<Option<RunContext>, String> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(work);
+    match task.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(err)) => {
+            tracing::error!("job {outpoint}: submitting failed: {err}");
+            if sending.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if let Some(tx) = st.db.run(id)?.and_then(|r| r.result_tx) {
+                // A stored transaction that was not sent. Earlier ones of this run have ended already.
+                if st.db.journal_entry(&tx)?.is_some_and(|e| e.state == journal::SENT) {
+                    let note = Some("not sent after an unexpected failure");
+                    st.db.journal_end(&tx, journal::REFUSED, tip, note, None)?;
+                }
+            }
+            st.db
+                .set_run_state(id, FAILED, Some("submitting this run failed unexpectedly"))?;
+            st.db.record_failure(id, tip, true)?;
+            Ok(None)
+        }
+        None => Err("the submit task did not start".into()),
     }
 }
 
@@ -1049,7 +1418,7 @@ fn summary(plan: &Plan) -> String {
 /// Holds runs that have not started.
 fn pause<'a>(
     st: &AppState,
-    runs: impl Iterator<Item = &'a JobRun>,
+    runs: impl Iterator<Item = &'a RunRef>,
     why: &str,
 ) -> Result<(), String> {
     for r in runs.filter(|r| r.state != PAUSED) {
@@ -1070,27 +1439,22 @@ fn known_dead(st: &AppState, seen: &[Job], tip: u64) -> Result<HashSet<[u8; 36]>
     st.db.watched_dead()
 }
 
-/// The jobs that may still be run: with a waiting run, or with attempts left.
+/// The jobs that may still be run: with a waiting run, or with attempts left. Reads only the states and
+/// counts of their runs (`Db::runs_of`).
 fn open_jobs(st: &AppState, list: &[Job]) -> Result<Vec<Open>, String> {
-    if list.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut runs: HashMap<String, Vec<JobRun>> = HashMap::new();
-    for r in st.db.runs()? {
-        runs.entry(r.outpoint.clone()).or_default().push(r);
-    }
-    let ended = st.db.ended_jobs()?;
     let mut open = Vec::new();
     for j in list {
-        let mine = runs.remove(&j.outpoint).unwrap_or_default();
-        let waiting = mine.iter().find(|r| PENDING.contains(&r.state.as_str()));
-        if waiting.is_some()
-            || !(mine.iter().any(|r| BLOCKING.contains(&r.state.as_str()))
-                || mine.len() >= MAX_ATTEMPTS
-                || ended.contains(&j.outpoint)
-                || st.db.interrupted_starts(&j.outpoint)? >= MAX_INTERRUPTED_STARTS)
+        let runs = st.db.runs_of(&j.outpoint)?;
+        let has = |states: &[&str]| runs.iter().any(|r| states.contains(&r.state.as_str()));
+        let interrupted: u32 = runs.iter().map(|r| r.interrupted).sum();
+        if has(&PENDING)
+            || !(has(&BLOCKING)
+                || runs.len() >= MAX_ATTEMPTS
+                || runs.iter().any(|r| r.ended)
+                || interrupted >= MAX_INTERRUPTED_STARTS)
         {
-            open.push((waiting.cloned(), j.clone()));
+            let waiting = runs.into_iter().find(|r| PENDING.contains(&r.state.as_str()));
+            open.push((waiting, j.clone()));
         }
     }
     Ok(open)
@@ -1100,12 +1464,14 @@ fn open_jobs(st: &AppState, list: &[Job]) -> Result<Vec<Open>, String> {
 struct Submission {
     chain: Arc<Chain>,
     st: Arc<AppState>,
-    ctx: crate::chain::RunContext,
+    ctx: RunContext,
     /// Data of the job cell.
     data: Option<Vec<u8>>,
     /// Found by the trial settlement before the run.
     refund_lock: Option<packed::Script>,
     tip: u64,
+    /// Set directly before a stored transaction is sent, cleared when the node's answer is handled.
+    sending: Arc<AtomicBool>,
     #[cfg(test)]
     hook: Option<Hook>,
 }
@@ -1123,11 +1489,11 @@ impl Submission {
     async fn build(
         &self,
         job: &Job,
-        skeleton: Option<Vec<u8>>,
+        skeleton: Option<&[u8]>,
     ) -> Result<crate::chain::BuiltRun, Failure> {
         let skeleton = skeleton
             .filter(|s| !s.is_empty())
-            .map(|b| crate::chain::parse_skeleton(&b, &job.outpoint, job.max_fee_shannons))
+            .map(|b| crate::chain::parse_skeleton(b, &job.outpoint, job.max_fee_shannons))
             .transpose()?;
         let run = run_job(job, self.data.as_ref(), self.refund_lock.clone(), skeleton)?;
         let may_sign = || {
@@ -1138,97 +1504,156 @@ impl Submission {
         self.chain.build_run(&self.ctx, &run, &may_sign).await
     }
 
-    /// Returns the context for the next run if the transaction was sent. An error means that the database failed.
-    async fn run(self, e: Executed) -> Result<Option<crate::chain::RunContext>, String> {
+    /// Only a temporary failure is tried again, and only the others count for the service.
+    fn fail(&self, id: i64, why: Failure) -> Result<Option<RunContext>, String> {
+        self.st.db.set_run_state(id, FAILED, Some(&why))?;
+        if !why.temporary {
+            self.st.db.record_failure(id, self.tip, true)?;
+        }
+        Ok(None)
+    }
+
+    /// Returns the context for the next run. An error means that the database failed.
+    async fn run(self, e: Executed) -> Result<Option<RunContext>, String> {
         let db = &self.st.db;
-        // Only a temporary failure is tried again, and only the others count for the service.
-        let fail = |why: Failure| {
-            db.set_run_state(e.run_id, FAILED, Some(&why))?;
-            if !why.temporary {
-                db.record_failure(e.run_id, self.tip, true)?;
-            }
-            Ok(None)
-        };
         let Ran { outcome: o, skeleton, node_unavailable } = match e.outcome {
-            Err(NotRun::Failed(err)) => return fail(err),
+            Err(NotRun::Failed(err)) => return self.fail(e.run_id, err),
             Err(NotRun::ExpiresTooSoon(why)) => {
                 return db.set_run_state(e.run_id, EXPIRED, Some(&why)).map(|()| None);
             }
             Ok(x) => x,
         };
-        let result_hex = hex_of(&o.result);
-        db.set_run_result(e.run_id, o.cycles, &result_hex, &o.debug)?;
+        db.set_run_result(e.run_id, o.cycles, &o.result, &o.debug)?;
         // First, so that a run that was stopped for this reason says so.
         if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
-            return fail(Failure::temporary(err));
+            return self.fail(e.run_id, Failure::temporary(err));
         }
         if o.status != Status::Ok {
             let text = match &o.error {
                 Some(m) => format!("{} (exit {}): {m}", o.status.as_str(), o.exit_code),
                 None => format!("{} (exit {})", o.status.as_str(), o.exit_code),
             };
-            return fail(Failure { temporary: node_unavailable, text });
+            return self.fail(e.run_id, Failure { temporary: node_unavailable, text });
         }
-        db.set_run_state(
-            e.run_id,
-            COMPLETED,
-            Some(&format!("{} cycles, result {result_hex}", o.cycles)),
-        )?;
-        // Ends when the run becomes `Submitting` or `Failed`.
-        db.start_run(e.run_id)?;
-        #[cfg(test)]
-        self.at("build", &e.job.outpoint);
-        let built = match tokio::time::timeout(BUILD_TIMEOUT, self.build(&e.job, skeleton)).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => return fail(err),
-            Err(_) => {
-                return fail(Failure::temporary(format!(
-                    "building the transaction took longer than {} s",
-                    BUILD_TIMEOUT.as_secs()
-                )))
-            }
-        };
-        db.set_run_tx(e.run_id, &built.tx_hash, self.tip)?;
-        db.set_run_state(
-            e.run_id,
-            SUBMITTING,
-            Some(&format!("{} (fee {} shannons)", built.tx_hash, built.fee)),
-        )?;
-        #[cfg(test)]
-        self.at("send", &e.job.outpoint);
-        // A revocation after this check comes too late: a sent transaction cannot be recalled.
-        if let Err(err) = check_approved(&self.st, &e.job.code_hash) {
-            return fail(Failure::temporary(format!("{err}; the transaction was not sent")));
-        }
-        match self.chain.send(&built.tx).await {
-            Ok(_) => {
-                tracing::info!(
-                    "job {}: submitted {} (tip {} shannons)",
-                    e.job.outpoint,
-                    built.tx_hash,
-                    e.job.tip_shannons
-                );
-                Ok(Some(built.next))
-            }
-            Err(msg) => {
-                // The winner's transaction may only be in the pool: the cell is still live
-                // on chain, but the node reports its input as spent.
-                let temporary = msg.temporary;
-                let live = !is_conflict(&msg)
-                    && self.chain.is_live(&e.job.outpoint).await.unwrap_or(true);
-                let (state, note) = if live {
-                    let msg = crate::presign::printable(&msg);
-                    (REJECTED, format!("the node rejected the transaction: {msg}"))
-                } else {
-                    (LOST, "the job cell was spent by someone else".to_string())
-                };
-                tracing::warn!("job {}: {note}", e.job.outpoint);
-                db.set_run_state(e.run_id, state, Some(&note))?;
-                if state == REJECTED && !temporary {
-                    db.record_failure(e.run_id, self.tip, true)?;
+        // `parse_skeleton` refuses a larger one, so it cannot be settled anyway.
+        let keep = skeleton.as_deref();
+        let keep = keep.filter(|s| !s.is_empty() && s.len() <= crate::chain::SKELETON_MAX_BYTES);
+        db.save_settlement(e.run_id, keep)?;
+        // Without the result: an event has no size limit and is kept as long as the run.
+        let note = format!("{} cycles, {} result bytes", o.cycles, o.result.len());
+        db.set_run_state(e.run_id, COMPLETED, Some(&note))?;
+        self.settle(e.run_id, e.job, skeleton, false).await
+    }
+
+    /// Builds the settlement, stores it in the journal and sends it. If the node refuses it because of another
+    /// cell than the job's, it is built again: at once if that cell can be reloaded, otherwise at the next
+    /// block. `again` = it was stored before, so a temporary error keeps the run waiting. Returns the context
+    /// for the next run.
+    async fn settle(
+        mut self,
+        id: i64,
+        job: Job,
+        skeleton: Option<Vec<u8>>,
+        mut again: bool,
+    ) -> Result<Option<RunContext>, String> {
+        let st = self.st.clone();
+        let db = &st.db;
+        loop {
+            // Counted before the transaction is built: the count stays if the runner ends during it.
+            db.start_run(id)?;
+            #[cfg(test)]
+            self.at("build", &job.outpoint);
+            let built = tokio::time::timeout(BUILD_TIMEOUT, self.build(&job, skeleton.as_deref()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Failure::temporary(format!(
+                        "building the transaction took longer than {} s",
+                        BUILD_TIMEOUT.as_secs()
+                    )))
+                });
+            db.end_run_start(id)?;
+            let built = match built {
+                Ok(b) => b,
+                Err(why) if !again || check_approved(&st, &job.code_hash).is_err() => {
+                    return self.fail(id, why);
                 }
-                Ok(None)
+                Err(why) if why.temporary => {
+                    tracing::warn!("job {}: {}", job.outpoint, crate::presign::printable(&why));
+                    return Ok(Some(self.ctx));
+                }
+                Err(why) => {
+                    let why = format!("the settlement cannot be built again: {}", crate::presign::printable(&why));
+                    reject(db, id, self.tip, &why)?;
+                    return Ok(Some(self.ctx));
+                }
+            };
+            let parent = hex_of(self.ctx.runner.out_point().tx_hash().as_slice());
+            let job_cell = Some(job.outpoint.clone());
+            let new =
+                crate::chain::journal_entry(&built.tx, journal::SETTLEMENT, job_cell, None, self.tip);
+            let note = format!("{} (fee {} shannons)", built.tx_hash, built.fee);
+            let other_cell = match db.submit_settlement(id, &new, &parent, &note)? {
+                // Another transaction took a cell since the context was read. Nothing was sent.
+                Err(taken) => count_rebuild(db, id, self.tip, &taken.to_string())?.then_some(taken.outpoint),
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.at("send", &job.outpoint);
+                    // A revocation after this check comes too late: a sent transaction cannot be recalled.
+                    if let Err(err) = check_approved(&st, &job.code_hash) {
+                        let why = format!("{err}; the transaction was not sent");
+                        db.journal_end(&built.tx_hash, journal::REFUSED, self.tip, Some(&why), None)?;
+                        return self.fail(id, Failure::temporary(why));
+                    }
+                    self.sending.store(true, Ordering::SeqCst);
+                    match self.chain.send(&built.tx).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                "job {}: submitted {} (tip {} shannons)",
+                                job.outpoint,
+                                built.tx_hash,
+                                job.tip_shannons
+                            );
+                            return Ok(Some(built.next));
+                        }
+                        Err(SendError::Unclear(msg)) => {
+                            // It may have been accepted: the run waits, and its cells stay reserved.
+                            let msg = crate::presign::printable(&msg);
+                            tracing::warn!("job {}: no clear answer to {}: {msg}", job.outpoint, built.tx_hash);
+                            return Ok(Some(built.next));
+                        }
+                        Err(SendError::Refused(msg)) => {
+                            let text = crate::presign::printable(&msg);
+                            db.journal_end(&built.tx_hash, journal::REFUSED, self.tip, Some(&text), None)?;
+                            self.sending.store(false, Ordering::SeqCst);
+                            after_refusal(&self.chain, db, (id, &job.outpoint), &msg, self.tip).await?
+                        }
+                    }
+                }
+            };
+            match other_cell {
+                Some(cell) if self.reload(&cell).await => again = true,
+                _ => return Ok(Some(self.ctx)),
             }
+        }
+    }
+
+    /// Replaces `cell` in the context. False if it is not part of it (a cell of the skeleton), or if the node
+    /// does not show another one yet.
+    async fn reload(&mut self, cell: &str) -> bool {
+        if !self.ctx.uses(cell) {
+            return false;
+        }
+        let new = if crate::chain::out_point_str(self.ctx.runner.out_point()) == cell {
+            self.chain.run_context().await
+        } else {
+            self.chain.reload_deps(&self.ctx).await
+        };
+        match new {
+            Ok(c) if !c.uses(cell) => {
+                self.ctx = c;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -1274,8 +1699,19 @@ pub fn run_detail(st: &AppState, id: i64) -> Result<Option<Value>, String> {
     v["attempt"] = json!(st.db.attempt_of(id)?);
     v["max_attempts"] = json!(MAX_ATTEMPTS);
     v["interrupted_starts"] = json!(st.db.interrupted_starts(&r.outpoint)?);
+    // Only the first part of a large result is stored, and old results and logs are removed.
+    let data = st.db.run_data(id)?;
     v["logs"] = json!(r.logs);
     v["result_hex"] = json!(r.result_hex);
+    v["result_bytes"] = json!(data.as_ref().map(|d| d.result_len));
+    v["data_removed"] = json!(data.is_none() && r.cycles.is_some());
+    if let Some(saved) = st.db.saved_settlement(id)?.filter(|_| r.state == SUBMITTING) {
+        v["waits_for"] = json!(match saved.step {
+            Step::Sent => "the commit of the transaction",
+            Step::Rebuild => "a new settlement (the service does not run again)",
+            Step::Spent => "the chain: another transaction may have spent the job cell",
+        });
+    }
     v["error"] = json!(r.error);
     v["limits"] = json!({
         "max_cycles": r.max_cycles.min(cfg.limits.max_cycles_per_job),
@@ -1285,10 +1721,50 @@ pub fn run_detail(st: &AppState, id: i64) -> Result<Option<Value>, String> {
     Ok(Some(v))
 }
 
+/// The parameters of `GET /api/jobs`: `states` (a comma-separated list), `before` (a run ID) and `limit`.
+#[derive(serde::Deserialize, Default)]
+pub struct RunsQuery {
+    pub states: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+/// The most runs on a page.
+pub const RUNS_PAGE: u32 = 100;
+
+/// A page of runs without results and logs, newest first, and the number of runs by state. `next` is the
+/// `before` of the next page, or `null`.
+pub fn runs_json(st: &AppState, q: &RunsQuery) -> Result<Value, String> {
+    let limit = q.limit.unwrap_or(RUNS_PAGE).clamp(1, RUNS_PAGE);
+    let states: Vec<&str> = q
+        .states
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    let runs = st.db.runs_page(&states, q.before, limit)?;
+    let next = runs.last().filter(|_| runs.len() == limit as usize).map(|r| r.id);
+    Ok(json!({
+        "jobs": runs.iter().map(run_json).collect::<Vec<_>>(),
+        "counts": st.db.run_counts()?,
+        "next": next,
+    }))
+}
+
 /// `GET /api/earnings` without the runner wallet balance (added by the caller from the chain).
 pub fn earnings_json(st: &AppState) -> Result<Value, String> {
     let s = st.db.settlements()?;
+    // Committed, but not deep enough to count.
+    let open = st.db.runs_in(&[COMMITTED])?;
     Ok(json!({
+        "unconfirmed_shannons": open.iter().map(|r| u128::from(r.tip_shannons)).sum::<u128>() as u64,
+        "unconfirmed": open.iter().map(|r| json!({
+            "job_outpoint": r.outpoint,
+            "tx_hash": r.result_tx,
+            "tip_shannons": r.tip_shannons,
+        })).collect::<Vec<_>>(),
         "tips_shannons": s.iter().map(|x| x.tip_shannons).sum::<u64>(),
         // Job transactions pay their fee from the job cell; the runner wallet never pays one.
         "fees_shannons": 0,
@@ -2236,24 +2712,28 @@ mod audit_selection_tests {
         assert_eq!(k.executed(), 1);
         assert_eq!(r.run_of(&job).0, REJECTED);
 
-        // Control: after a temporary error the job is tried again, up to the limit, and these runs do not
-        // count for the service.
+        // No answer to the settlement: it may have been accepted. The run waits, its cells stay reserved, and
+        // the same transaction is sent again. The service does not run again.
         for comes_back in [true, false] {
             let r = ready().await;
-            r.add_job(400 * CKB, &data, &refund());
+            let job = r.add_job(400 * CKB, &data, &refund());
             r.w.lock().unwrap().down.insert("send_transaction".into());
             let mut k = Runner::new(&r).await;
             k.blocks(&r, 1).await;
-            assert_eq!((k.executed(), r.runs()[0].0.as_str()), (1, REJECTED));
+            assert_eq!((k.executed(), r.run_of(&job).0.as_str()), (1, SUBMITTING));
+            let tx = r.st.db.runs().unwrap()[0].result_tx.clone().unwrap();
             if comes_back {
                 r.w.lock().unwrap().down.clear();
             }
             k.blocks(&r, 5).await;
-            assert_eq!(k.executed(), if comes_back { 2 } else { MAX_ATTEMPTS });
+            assert_eq!((k.executed(), r.run_of(&job).0.as_str()), (1, SUBMITTING));
             assert_eq!(r.sent().len(), usize::from(comes_back));
+            assert_eq!(r.w.lock().unwrap().txs.contains_key(&tx), comes_back);
+            assert_eq!(r.st.db.reserved_cells().unwrap().get(&job), Some(&tx));
             assert!(r.st.db.ended_jobs().unwrap().is_empty());
         }
-        // The same when the node is down during a host call.
+        // Control: after a temporary error before that, the job is tried again, up to the limit, and these runs
+        // do not count for the service. Here the node is down during a host call.
         let mut r = ready().await;
         let args = [Arg::N(2), Arg::Data, Arg::N(VM_BUF), Arg::N(VM_BUF + 64), Arg::N(0)];
         let service = r.add_service(&call_elf(&[(7003, &args)], &[1; 32]));
@@ -2280,7 +2760,7 @@ mod audit_selection_tests {
         let runs = r.st.db.runs().unwrap();
         assert_eq!(runs.iter().filter(|x| low.contains(&x.outpoint)).count(), 1);
         // Each of the cheap jobs is executed at most once.
-        r.st.db.set_run_state(runs.iter().find(|x| x.outpoint == honest).unwrap().id, SETTLED, None).unwrap();
+        r.w.lock().unwrap().mine();
         k.blocks(&r, 5).await;
         assert_eq!(k.executed(), 3);
     }
@@ -2319,9 +2799,7 @@ mod audit_selection_tests {
         let mut k = Runner::new(&r).await;
         for _ in 0..3 {
             k.blocks(&r, 1).await;
-            for run in r.st.db.runs_in(&[SUBMITTING]).unwrap() {
-                r.st.db.set_run_state(run.id, SETTLED, None).unwrap();
-            }
+            r.w.lock().unwrap().mine();
         }
         let order = k.executed.lock().unwrap().clone();
         assert_eq!(order, [r.service.clone(), other, r.service.clone()]);
@@ -2346,9 +2824,8 @@ mod audit_selection_tests {
         let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
         let job = r.add_job_for(&other, 400 * CKB, &data, &refund());
         k.blocks(&r, 1).await;
-        let id = r.st.db.runs().unwrap()[0].id;
         assert_eq!(r.run_of(&job).0, SUBMITTING);
-        r.st.db.set_run_state(id, SETTLED, None).unwrap();
+        r.w.lock().unwrap().mine();
         for (tip, executed) in [(1104, 7), (1105, 8)] {
             r.w.lock().unwrap().tip = tip;
             k.tick(&r).await;
@@ -2596,5 +3073,581 @@ mod audit_selection_tests {
         assert_eq!(db.refund_lock("0006", 1_001_030).unwrap(), Some("aa".into()));
         // They expire.
         assert_eq!(db.refund_lock("0006", 1_000_006 + 30 * 86400).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod audit_state_tests {
+    use super::*;
+    use crate::chain::CKB;
+    use crate::node::r2::R2State;
+    use crate::testnode::{call_elf, job_data, key, output, rig, Arg, Rig, VM_BUF};
+    use ckb_types::packed::Script;
+    use std::sync::atomic::AtomicUsize;
+
+    const TIP: u64 = CKB;
+    const MAX_FEE: u64 = 10_000_000;
+    const CYCLES: u64 = 70_000_000;
+    /// The default of `runtime.confirmations`.
+    const DEEP: u64 = 24;
+
+    fn refund() -> Script {
+        key(0x42).1
+    }
+
+    async fn ready() -> Rig {
+        let r = rig().await;
+        r.add_registration(&r.registration());
+        r.add_wallet(100_000 * CKB);
+        r
+    }
+
+    fn data(expiry: u64) -> Vec<u8> {
+        job_data(TIP, MAX_FEE, CYCLES, expiry, &refund(), 1)
+    }
+
+    /// A keeper that counts how often a service really runs.
+    async fn keeper(r: &Rig, hook: impl Fn(&str, &str) + Send + Sync + 'static) -> (Keeper, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let mut k = Keeper::new(r.chain().await);
+        k.hook = Some(Arc::new(move |point, id| {
+            if point == "running" {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            hook(point, id);
+        }));
+        (k, runs)
+    }
+
+    async fn tick_at(k: &mut Keeper, r: &Rig, tip: u64) {
+        r.w.lock().unwrap().tip = tip;
+        k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+    }
+
+    fn set_r2(r: &Rig, state: R2State) {
+        r.st.node.write().unwrap().report.state = state;
+    }
+
+    fn step(r: &Rig, job: &str) -> Step {
+        let run = r.st.db.runs().unwrap().into_iter().find(|x| x.outpoint == job).unwrap();
+        r.st.db.saved_settlement(run.id).unwrap().unwrap().step
+    }
+
+    fn input_of(tx: &Value, i: usize) -> String {
+        let p = &tx["inputs"][i]["previous_output"];
+        let n = crate::node::rpc::hex_u64(&p["index"]).unwrap();
+        format!("{}:{n}", p["tx_hash"].as_str().unwrap())
+    }
+
+    /// The node's error for a spent or unknown cell.
+    fn dead(op: &str) -> String {
+        let bytes = hex::encode(jobs::outpoint_bytes(op).unwrap());
+        format!("TransactionFailedToResolve: Resolve failed Dead(OutPoint(0x{bytes}))")
+    }
+
+    #[tokio::test]
+    async fn audit_p5_7_dropped_parent_rebuilds_later_settlements() {
+        let mut r = ready().await;
+        // The service of the second job makes a skeleton.
+        let (cell, skeleton) = {
+            let lock = key(0x51).1;
+            let cell = r.w.lock().unwrap().add(output(100 * CKB, &lock, None), &[]);
+            let (h, i) = crate::chain::parse_out_point(&cell).unwrap();
+            let point = crate::chain::out_point_from(&h, i).unwrap();
+            let tx = ckb_types::core::TransactionBuilder::default()
+                .input(packed::CellInput::new(point, 0))
+                .output(output(100 * CKB, &lock, None))
+                .output_data(ckb_types::bytes::Bytes::new().pack())
+                .build();
+            (cell, tx.data())
+        };
+        let len = skeleton.as_slice().len() as u32;
+        let service = r.add_service(&call_elf(&[(7030, &[Arg::Data, Arg::N(len)])], skeleton.as_slice()));
+        // This job comes first: its expiry is later.
+        let other = r.add_job(400 * CKB, &data(6000), &refund());
+        let job = r.add_job_for(&service, 400 * CKB, &data(5000), &refund());
+        let (mut k, executed) = keeper(&r, |_, _| {}).await;
+        tick_at(&mut k, &r, 1000).await;
+        let sent = r.sent();
+        assert_eq!((sent.len(), executed.load(Ordering::SeqCst)), (2, 2));
+        let hash = |job: &str| {
+            let runs = r.st.db.runs().unwrap();
+            runs.into_iter().find(|x| x.outpoint == job).unwrap().result_tx.unwrap()
+        };
+        let (first, second) = (hash(&other), hash(&job));
+        assert_eq!(input_of(&sent[0], 1), other);
+        assert_eq!(input_of(&sent[1], 0), format!("{first}:0"));
+
+        // A refund replaces the first settlement, so the node also drops the second one.
+        let spender = {
+            let mut w = r.w.lock().unwrap();
+            for h in [&first, &second] {
+                w.set_status(h, json!({"status": "rejected", "reason": "Resolve failed"}));
+            }
+            w.spend(&other, 1001)
+        };
+        tick_at(&mut k, &r, 1001).await;
+        // The same run has a new settlement with its skeleton and the free wallet cell. No service ran.
+        assert_eq!(executed.load(Ordering::SeqCst), 2);
+        let sent = r.sent();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(input_of(&sent[2], 0), input_of(&sent[0], 0));
+        assert_eq!((input_of(&sent[2], 1), input_of(&sent[2], 2)), (job.clone(), cell));
+        assert_eq!(sent[2]["outputs"][2], sent[1]["outputs"][2]);
+        assert_eq!(r.run_of(&job).0, SUBMITTING);
+        let id = r.st.db.runs().unwrap().iter().find(|x| x.outpoint == job).unwrap().id;
+        assert_eq!(r.st.db.attempt_of(id).unwrap(), Some(1));
+        assert_eq!(r.st.db.saved_settlement(id).unwrap().unwrap().rebuilds, 0);
+        assert_ne!(hash(&job), second);
+
+        // The job is settled. The other run is Lost only when the refund is deep enough.
+        r.w.lock().unwrap().mine();
+        tick_at(&mut k, &r, 1001 + DEEP - 1).await;
+        assert_eq!((r.run_of(&other).0.as_str(), step(&r, &other)), (SUBMITTING, Step::Spent));
+        assert_eq!(r.run_of(&job).0, COMMITTED);
+        tick_at(&mut k, &r, 1001 + DEEP).await;
+        let (state, error) = r.run_of(&other);
+        assert!(state == LOST && error.contains(&spender), "{state}: {error}");
+        assert_eq!(r.run_of(&job).0, SETTLED);
+        assert_eq!(executed.load(Ordering::SeqCst), 2);
+
+        // The job closest to its expiry is submitted last, also with the better tip.
+        let r = ready().await;
+        let near = job_data(50 * CKB, MAX_FEE, CYCLES, 1100, &refund(), 1);
+        let near = r.add_job(600 * CKB, &near, &refund());
+        let far = r.add_job(400 * CKB, &data(5000), &refund());
+        r.tick().await.unwrap();
+        let order: Vec<String> = r.sent().iter().map(|t| input_of(t, 1)).collect();
+        assert_eq!(order, [far, near]);
+    }
+
+    #[tokio::test]
+    async fn audit_p5_8_dead_dep_does_not_mark_lost() {
+        // While the settlement is sent, the config, registry or wallet cell is spent and another one is listed.
+        for kind in ["config", "registry", "wallet"] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            let old = {
+                let w = r.w.lock().unwrap();
+                let config = crate::testnode::deployed("config_type", "0x");
+                let registry = crate::testnode::registry_type();
+                let fits = |c: &&Value| {
+                    let t = &c["output"]["type"]["code_hash"];
+                    let is = |s: &Script| *t == crate::testnode::script_json(s)["code_hash"];
+                    match kind {
+                        "config" => is(&config),
+                        "registry" => is(&registry),
+                        _ => c["output"]["lock"] == crate::testnode::script_json(&r.runner_lock),
+                    }
+                };
+                w.cells.iter().find(fits).unwrap().clone()
+            };
+            let name = input_of(&json!({"inputs": [{"previous_output": old["out_point"]}]}), 0);
+            let out: ckb_jsonrpc_types::CellOutput = serde_json::from_value(old["output"].clone()).unwrap();
+            let content = hex::decode(&old["output_data"].as_str().unwrap()[2..]).unwrap();
+            let w = r.w.clone();
+            let (point, error) = (old["out_point"].clone(), dead(&name));
+            let (mut k, executed) = keeper(&r, move |p, _| {
+                let mut w = w.lock().unwrap();
+                if p == "send" && w.refuse_if.is_none() {
+                    w.cells.retain(|c| c["out_point"] != point);
+                    w.add(out.clone().into(), &content);
+                    let (point, error) = (point.clone(), error.clone());
+                    w.refuse_if = Some(Box::new(move |tx| {
+                        let deps = tx["cell_deps"].as_array().unwrap().iter().map(|d| &d["out_point"]);
+                        let inputs = tx["inputs"].as_array().unwrap().iter().map(|i| &i["previous_output"]);
+                        deps.chain(inputs).any(|p| *p == point).then(|| error.clone())
+                    }));
+                }
+            })
+            .await;
+            tick_at(&mut k, &r, 1000).await;
+            assert_eq!(r.run_of(&job).0, SUBMITTING, "{kind}: {}", r.run_of(&job).1);
+            assert_eq!(step(&r, &job), Step::Sent, "{kind}");
+            assert_eq!((r.sent().len(), executed.load(Ordering::SeqCst)), (1, 1), "{kind}");
+        }
+
+        // The node goes on listing the spent cell. It is tried at most three more times.
+        for blocks in [2, 10] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            r.w.lock().unwrap().refuse = Some(dead(&format!("0x{}:0", "b2".repeat(32))));
+            let (mut k, executed) = keeper(&r, |_, _| {}).await;
+            for i in 0..blocks {
+                tick_at(&mut k, &r, 1000 + i).await;
+                assert_ne!(r.runs().last().unwrap().0, LOST);
+                if i < u64::from(MAX_REBUILDS) {
+                    assert_eq!((r.run_of(&job).0.as_str(), executed.load(Ordering::SeqCst)), (SUBMITTING, 1));
+                }
+            }
+            if blocks == 2 {
+                r.w.lock().unwrap().refuse = None;
+                tick_at(&mut k, &r, 1002).await;
+                assert_eq!((r.run_of(&job).0.as_str(), step(&r, &job)), (SUBMITTING, Step::Sent));
+                assert_eq!((r.sent().len(), executed.load(Ordering::SeqCst)), (1, 1));
+            } else {
+                // Then the run ends as Rejected, not as Lost, and the limit of attempts holds.
+                assert_eq!(r.runs().last().unwrap().0, REJECTED);
+                assert!(executed.load(Ordering::SeqCst) <= MAX_ATTEMPTS);
+                assert!(r.w.lock().unwrap().calls["send_transaction"] <= MAX_ATTEMPTS * 4);
+            }
+        }
+
+        // The job's own cell, or a conflict without a cell: the chain decides.
+        for (named, spent) in [(true, true), (true, false), (false, true), (false, false)] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            let error = if named { dead(&job) } else { "PoolRejectedRBF: conflict".to_string() };
+            r.w.lock().unwrap().refuse = Some(error);
+            let (mut k, executed) = keeper(&r, |_, _| {}).await;
+            tick_at(&mut k, &r, 1000).await;
+            assert_eq!((r.run_of(&job).0.as_str(), step(&r, &job)), (SUBMITTING, Step::Spent));
+            // It does not hold back the next batch, and nothing is reserved.
+            assert!(!r.st.db.batch_active(500).unwrap());
+            assert!(r.st.db.reserved_cells().unwrap().is_empty());
+            r.w.lock().unwrap().refuse = None;
+            if spent {
+                r.w.lock().unwrap().spend(&job, 1001);
+                for (tip, state) in [(1001, SUBMITTING), (1000 + DEEP, SUBMITTING), (1001 + DEEP, LOST)] {
+                    tick_at(&mut k, &r, tip).await;
+                    assert_eq!(r.run_of(&job).0, state, "{tip}");
+                }
+            } else {
+                tick_at(&mut k, &r, 1000 + LIVE_AFTER_BLOCKS - 1).await;
+                assert_eq!((step(&r, &job), r.sent().len()), (Step::Spent, 0));
+                tick_at(&mut k, &r, 1000 + LIVE_AFTER_BLOCKS).await;
+                assert_eq!((step(&r, &job), r.sent().len()), (Step::Sent, 1));
+            }
+            assert_eq!(executed.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p5_11_settled_only_after_confirmations() {
+        let earned = |r: &Rig| {
+            let e = earnings_json(&r.st).unwrap();
+            let n = |k: &str| e[k].as_u64().unwrap();
+            (n("tips_shannons"), n("unconfirmed_shannons"), e["settlements"].as_array().unwrap().len())
+        };
+        // What happens after a reorg: nothing, committed again, dropped with the job live, or a refund.
+        for case in ["no reorg", "again", "dropped", "refunded"] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            let (mut k, executed) = keeper(&r, |_, _| {}).await;
+            tick_at(&mut k, &r, 1000).await;
+            let tx = r.st.db.runs().unwrap()[0].result_tx.clone().unwrap();
+            let before = r.w.lock().unwrap().cells.clone();
+            r.w.lock().unwrap().mine();
+            for tip in [1001, 1000 + DEEP - 1] {
+                tick_at(&mut k, &r, tip).await;
+                assert_eq!(r.run_of(&job).0, COMMITTED);
+                assert_eq!(earned(&r), (0, TIP, 0));
+            }
+            let entry = r.st.db.journal_entry(&tx).unwrap().unwrap();
+            assert_eq!(entry.block, Some((1000, crate::testnode::block_hash(1000))));
+            if case == "no reorg" {
+                // Deep enough, but nothing is final while the node is not synced.
+                set_r2(&r, R2State::Syncing);
+                tick_at(&mut k, &r, 1000 + DEEP).await;
+                assert_eq!((r.run_of(&job).0.as_str(), earned(&r).0), (COMMITTED, 0));
+                set_r2(&r, R2State::Synced);
+                tick_at(&mut k, &r, 1000 + DEEP).await;
+                assert_eq!(r.run_of(&job).0, SETTLED);
+                assert_eq!(earned(&r), (TIP, 0, 1));
+                assert!(r.st.db.reserved_cells().unwrap().is_empty());
+                continue;
+            }
+
+            // The block is replaced just before the run would be settled.
+            {
+                let mut w = r.w.lock().unwrap();
+                w.blocks.insert(1000, format!("0x{}", "ee".repeat(32)));
+                w.cells = before;
+                w.set_status(&tx, json!({"status": "pending"}));
+            }
+            tick_at(&mut k, &r, 1000 + DEEP).await;
+            assert_eq!(r.run_of(&job).0, SUBMITTING);
+            assert_eq!(earned(&r), (0, 0, 0));
+            assert_eq!(r.st.db.reserved_cells().unwrap().get(&job), Some(&tx));
+            match case {
+                "again" => {
+                    r.w.lock().unwrap().commit(&tx, 1025);
+                    for (tip, state) in [(1025, COMMITTED), (1048, COMMITTED), (1049, SETTLED)] {
+                        tick_at(&mut k, &r, tip).await;
+                        assert_eq!(r.run_of(&job).0, state, "{tip}");
+                    }
+                    assert_eq!((earned(&r), r.sent().len()), ((TIP, 0, 1), 1));
+                }
+                "dropped" => {
+                    r.w.lock().unwrap().set_status(&tx, json!({"status": "rejected"}));
+                    tick_at(&mut k, &r, 1025).await;
+                    assert_eq!((r.run_of(&job).0.as_str(), r.sent().len()), (SUBMITTING, 2));
+                    assert_eq!(input_of(&r.sent()[1], 1), job);
+                    r.w.lock().unwrap().mine();
+                    tick_at(&mut k, &r, 1025 + DEEP).await;
+                    assert_eq!((r.run_of(&job).0.as_str(), earned(&r)), (SETTLED, (TIP, 0, 1)));
+                }
+                _ => {
+                    {
+                        let mut w = r.w.lock().unwrap();
+                        w.set_status(&tx, json!({"status": "rejected"}));
+                        w.spend(&job, 1025);
+                    }
+                    for (tip, state) in [(1025, SUBMITTING), (1048, SUBMITTING), (1049, LOST)] {
+                        tick_at(&mut k, &r, tip).await;
+                        assert_eq!(r.run_of(&job).0, state, "{tip}");
+                    }
+                    assert_eq!(earned(&r), (0, 0, 0));
+                }
+            }
+            assert_eq!((executed.load(Ordering::SeqCst), r.runs().len()), (1, 1), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p8_5_no_final_state_while_not_synced() {
+        for spent in [false, true] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            let (mut k, executed) = keeper(&r, |_, _| {}).await;
+            k.tick(&r.st, &r.cfg, true, Some("low disk".into())).await.unwrap();
+            assert_eq!(r.run_of(&job).0, PAUSED);
+            let listed = r.st.db.job_cells().unwrap();
+            assert_eq!(listed.len(), 1);
+
+            // The node was rebuilt: it does not have the job cell yet, and its list is complete but empty.
+            let (cells, txs) = {
+                let mut w = r.w.lock().unwrap();
+                (std::mem::take(&mut w.cells), std::mem::take(&mut w.txs))
+            };
+            for state in [R2State::Syncing, R2State::Degraded, R2State::Unknown] {
+                set_r2(&r, state);
+                let hold = Some("node not synced".to_string());
+                r.w.lock().unwrap().tip = 10;
+                k.tick(&r.st, &r.cfg, true, hold).await.unwrap();
+                assert_eq!(r.run_of(&job).0, PAUSED, "{state:?}");
+                assert_eq!(r.st.db.job_cells().unwrap(), listed, "{state:?}");
+            }
+            // Also when it counts as synced, the missing cell alone proves nothing.
+            set_r2(&r, R2State::Synced);
+            tick_at(&mut k, &r, 11).await;
+            assert_eq!(r.run_of(&job).0, PAUSED);
+
+            {
+                let mut w = r.w.lock().unwrap();
+                (w.cells, w.txs) = (cells, txs);
+            }
+            if spent {
+                r.w.lock().unwrap().spend(&job, 1001);
+                for (tip, state) in [(1000 + DEEP, PAUSED), (1001 + DEEP, LOST)] {
+                    tick_at(&mut k, &r, tip).await;
+                    assert_eq!(r.run_of(&job).0, state, "{tip}");
+                }
+                assert_eq!(executed.load(Ordering::SeqCst), 0);
+            } else {
+                // The cell is back: the run continues.
+                tick_at(&mut k, &r, 1001).await;
+                assert_eq!((r.run_of(&job).0.as_str(), executed.load(Ordering::SeqCst)), (SUBMITTING, 1));
+            }
+        }
+
+        // A submitted settlement: not final and not dropped while the node is not synced.
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &data(5000), &refund());
+        let (mut k, _) = keeper(&r, |_, _| {}).await;
+        tick_at(&mut k, &r, 1000).await;
+        let tx = r.st.db.runs().unwrap()[0].result_tx.clone().unwrap();
+        set_r2(&r, R2State::Syncing);
+        for status in ["rejected", "unknown"] {
+            r.w.lock().unwrap().set_status(&tx, json!({"status": status}));
+            tick_at(&mut k, &r, 1100).await;
+            assert_eq!((r.run_of(&job).0.as_str(), step(&r, &job)), (SUBMITTING, Step::Sent));
+            assert_eq!(r.st.db.reserved_cells().unwrap().get(&job), Some(&tx));
+        }
+        // It is still followed.
+        r.w.lock().unwrap().commit(&tx, 1050);
+        tick_at(&mut k, &r, 1100).await;
+        assert_eq!(r.run_of(&job).0, COMMITTED);
+    }
+
+    #[tokio::test]
+    async fn own_settlement_found_as_spender_is_followed() {
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &data(5000), &refund());
+        let (mut k, executed) = keeper(&r, |_, _| {}).await;
+        tick_at(&mut k, &r, 1000).await;
+        let tx = r.st.db.runs().unwrap()[0].result_tx.clone().unwrap();
+        let id = r.st.db.runs().unwrap()[0].id;
+        // The node dropped it and its record is old, but another node committed it.
+        r.st.db.journal_end(&tx, journal::REJECTED, 1, None, None).unwrap();
+        r.st.db.set_step(id, Step::Spent, 1000, false, "test").unwrap();
+        r.w.lock().unwrap().mine();
+        for (tip, state) in [(1001, SUBMITTING), (1002, COMMITTED), (1000 + DEEP, SETTLED)] {
+            tick_at(&mut k, &r, tip).await;
+            assert_eq!(r.run_of(&job).0, state, "{tip}");
+        }
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+    }
+
+    /// A panic after the transaction may have been sent must not free its cells. A panic before that does.
+    #[tokio::test]
+    async fn a_panic_frees_only_cells_of_unsent_transactions() {
+        let r = ready().await;
+        let job = r.add_job(400 * CKB, &data(5000), &refund());
+        r.tick().await.unwrap();
+        let run = r.st.db.runs().unwrap().remove(0);
+        for sending in [true, false] {
+            let flag = AtomicBool::new(sending);
+            let work = async { panic!("test panic") };
+            in_task(&r.st, run.id, &job, 1000, &flag, work).await.unwrap();
+            assert_eq!(r.run_of(&job).0, if sending { SUBMITTING } else { FAILED });
+            assert_eq!(r.st.db.reserved_cells().unwrap().is_empty(), !sending);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p5_5_queue_loads_no_results() {
+        use crate::runtime::host::{MAX_DEBUG_LINES, MAX_DEBUG_LINE_BYTES, MAX_RESULT_BYTES};
+        const N: u64 = 1400;
+        let mut r = rig().await;
+        let file = r.tmp.path().join("large.db");
+        let name = |i: u64| format!("0x{i:064x}:0");
+        {
+            // 1,400 runs, each with the most that a service can return. They bypass the limits.
+            let db = Db::open(&file).unwrap();
+            let logs = serde_json::to_string(&vec!["x".repeat(MAX_DEBUG_LINE_BYTES); MAX_DEBUG_LINES]).unwrap();
+            let mut c = db.conn.lock().unwrap();
+            let tx = c.transaction().unwrap();
+            for i in 0..N {
+                tx.execute(
+                    "INSERT INTO job_runs (outpoint, code_hash, trigger, tip_shannons, max_cycles, tip_rate, state)
+                     VALUES (?1, '0xaa', 'ondemand', 0, 1, 0, 'Failed')",
+                    [name(i)],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO run_data (run_id, service, size, result, result_len, logs)
+                     VALUES (?1, '0xaa', 1, zeroblob(?2), ?2, ?3)",
+                    rusqlite::params![tx.last_insert_rowid(), 2 * MAX_RESULT_BYTES as i64, logs],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(std::fs::metadata(&file).unwrap().len() > N * 180_000);
+
+        let db = Db::open(&file).unwrap();
+        Arc::get_mut(&mut r.st).unwrap().db = db.clone();
+        // The bytes this thread reads from files, with an empty page cache at the start. (SQLite's own counters
+        // leave out large values, which do not go through its cache.) Only Linux has this count.
+        let read = |f: &mut dyn FnMut()| -> u64 {
+            let count = || -> u64 {
+                let io = std::fs::read_to_string("/proc/thread-self/io").unwrap_or_default();
+                let line = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+                line.map_or(0, |n| n.parse().unwrap())
+            };
+            db.conn.lock().unwrap().execute_batch("PRAGMA shrink_memory").unwrap();
+            let before = count();
+            f();
+            count() - before
+        };
+        let job = jobs::decode(&crate::chain::RawJob {
+            outpoint: name(0),
+            service_code_hash: "0xaa".into(),
+            capacity: 400 * CKB,
+            block: 1,
+            data: data(5000),
+        })
+        .unwrap();
+        let list: Vec<Job> = (0..N).map(|i| Job { outpoint: name(i), ..job.clone() }).collect();
+        let k = Keeper::new(r.chain().await);
+        let mut open = Vec::new();
+        let bytes = read(&mut || {
+            open = open_jobs(&r.st, &list).unwrap();
+        });
+        assert_eq!(open.len() as u64, N);
+        assert!(bytes < 2 * 1024 * 1024, "open_jobs read {bytes} bytes");
+        let picked = std::mem::take(&mut open);
+        let bytes = read(&mut || {
+            assert_eq!(k.queue(&r.st, picked[..50].to_vec(), 1).unwrap().len(), 50);
+        });
+        assert!(bytes < 2 * 1024 * 1024, "queue read {bytes} bytes");
+        // The jobs page: pages of small entries, by state, with the counts.
+        let mut seen = 0;
+        let bytes = read(&mut || {
+            let mut q = RunsQuery { states: Some("Failed".into()), ..Default::default() };
+            loop {
+                let page = runs_json(&r.st, &q).unwrap();
+                let jobs = page["jobs"].as_array().unwrap();
+                assert!(jobs.len() <= RUNS_PAGE as usize && page["counts"]["Failed"] == N);
+                assert!(jobs.iter().all(|j| j.get("result_hex").is_none() && j.get("logs").is_none()));
+                seen += jobs.len() as u64;
+                q.before = page["next"].as_i64();
+                if q.before.is_none() {
+                    break;
+                }
+            }
+        });
+        assert_eq!(seen, N);
+        assert!(bytes < 4 * 1024 * 1024, "the pages read {bytes} bytes");
+        // Control: reading the data is counted.
+        let bytes = read(&mut || {
+            for id in 1..=100 {
+                r.st.db.run(id).unwrap().unwrap();
+            }
+        });
+        assert!(bytes > 100 * 100_000 || !cfg!(target_os = "linux"), "{bytes}");
+
+        // On every system: none of them uses the table with the results and logs.
+        db.conn.lock().unwrap().execute_batch("ALTER TABLE run_data RENAME TO moved").unwrap();
+        assert!(r.st.db.run(1).is_err());
+        assert_eq!(open_jobs(&r.st, &list).unwrap().len() as u64, N);
+        k.queue(&r.st, vec![(None, Job { outpoint: "0xff:0".into(), ..job })], 1).unwrap();
+        runs_json(&r.st, &RunsQuery::default()).unwrap();
+        st_queries(&r.st);
+    }
+
+    /// The other run queries of a tick.
+    fn st_queries(st: &AppState) {
+        st.db.runs_in(&[QUEUED, SUBMITTING, COMMITTED]).unwrap();
+        st.db.batch_active(1).unwrap();
+        st.db.failing_services(1000).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_p1_17_result_not_copied_into_event() {
+        use crate::db::{RUN_LOGS_MAX, RUN_RESULT_MAX};
+        // The largest result the host accepts, from a real run.
+        let mut r = ready().await;
+        let size = crate::runtime::host::MAX_RESULT_BYTES as u32;
+        let marker = b"result-marker-result-marker";
+        let puts = [
+            (call_elf(&[(7031, &[Arg::N(VM_BUF), Arg::N(size)])], &[]), size as u64),
+            (call_elf(&[(7031, &[Arg::Data, Arg::N(marker.len() as u32)])], marker), marker.len() as u64),
+        ];
+        for (program, len) in puts {
+            let service = r.add_service(&program);
+            let job = r.add_job_for(&service, 400 * CKB, &data(5000), &refund());
+            let before = r.sent().len();
+            r.tick().await.unwrap();
+            assert_eq!((r.run_of(&job).0.as_str(), r.sent().len()), (SUBMITTING, before + 1));
+            let id = r.st.db.runs().unwrap()[0].id;
+            let events = r.st.db.events(id).unwrap();
+            let done = events.iter().find(|e| e.state == COMPLETED).unwrap();
+            assert!(done.note.as_ref().unwrap().ends_with(&format!("{len} result bytes")), "{done:?}");
+            for e in &events {
+                let note = e.note.clone().unwrap_or_default();
+                assert!(note.len() < 300 && !note.contains(&hex::encode(marker)), "{note}");
+            }
+            // It is in its own table, with at most 16 KiB.
+            let stored = r.st.db.run_data(id).unwrap().unwrap();
+            assert_eq!(stored.result.len() as u64, len.min(RUN_RESULT_MAX as u64));
+            assert_eq!(stored.result_len, len);
+            let shown = run_detail(&r.st, id).unwrap().unwrap();
+            assert_eq!(shown["result_bytes"], len);
+            assert!(shown["logs"].to_string().len() <= RUN_LOGS_MAX);
+            r.w.lock().unwrap().mine();
+        }
     }
 }

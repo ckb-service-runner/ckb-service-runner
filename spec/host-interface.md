@@ -137,6 +137,13 @@ form `CSR-RESULT:0x<hex>`; else the result is empty. This is how JavaScript serv
 (which cannot issue raw syscalls) return results; a debug line is cut at 1 KB, so the fallback
 carries at most 505 bytes.
 
+**Results and debug lines are stored as plain text** (unencrypted) in the runner's database and shown on its
+dashboard. `kv_mark_secret` and `delete_on_consume` do not cover them, so a service must never return or print a
+secret. The runner keeps at most the first 16 KiB of a result and 16 KiB of debug output per run, 8 MiB per
+service and 64 MiB in total. Above that the oldest are removed. The stored copies have no effect on the settlement.
+The transaction skeleton of a run (below 64 KiB) is stored in the same way until its settlement is final, so that
+the settlement can be built again without running the service again.
+
 ## Signing (7020)
 
 The host signs with the service key (`keys/service.key`): ECDSA secp256k1 over the SHA-256 digest of

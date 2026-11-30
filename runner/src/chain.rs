@@ -5,8 +5,10 @@
 //! operator only funds the wallet and signs the stake consent text in its own wallet.
 
 use crate::config::Config;
+use crate::db::Db;
 use crate::failure::Failure;
 use crate::jobs::Exclusion;
+use crate::journal;
 use crate::node::r2::expected_chain;
 use crate::node::rpc::{hex_u64, RpcClient, RpcError};
 use crate::presign;
@@ -894,6 +896,39 @@ pub struct Chain {
     runner_lock: Script,
     service_key: Option<secp256k1::SecretKey>,
     service_pubkey: Vec<u8>,
+    /// The database with the wallet journal. Without it nothing is sent from the wallet.
+    db: Option<Db>,
+}
+
+/// Why a transaction may not have been accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendError {
+    /// The node gave no usable answer. It may have accepted the transaction.
+    Unclear(String),
+    /// The node refused it.
+    Refused(String),
+}
+
+/// The node's `get_transaction` status: `pending`, `proposed`, `committed`, `rejected` or `unknown`.
+pub struct TxStatus {
+    pub status: String,
+    /// Number and hash of the block, if committed.
+    pub block: Option<(u64, String)>,
+    /// Why it was rejected.
+    pub reason: String,
+}
+
+/// The search for the transaction that spent a cell (`Chain::find_spender`), one page per call.
+#[derive(Default)]
+pub struct SpenderSearch {
+    cursor: Value,
+}
+
+impl SpenderSearch {
+    /// The last call did not read the last page.
+    pub fn has_more(&self) -> bool {
+        !self.cursor.is_null()
+    }
 }
 
 pub struct TipInfo {
@@ -984,7 +1019,25 @@ impl Chain {
             runner_lock: sighash_lock(&blake2b_256(&pk)[..20]),
             service_key: None,
             service_pubkey: pk,
+            db: None,
         })
+    }
+
+    /// The database with the wallet journal, needed for every transaction from the wallet.
+    pub fn with_db(mut self, db: Db) -> Chain {
+        self.db = Some(db);
+        self
+    }
+
+    fn journal(&self) -> Result<&Db, String> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| "the wallet journal is not available, nothing is sent".into())
+    }
+
+    /// The wallet cells that the transactions in the journal use.
+    fn reserved(&self) -> Result<std::collections::HashMap<String, String>, String> {
+        self.db.as_ref().map_or(Ok(Default::default()), Db::reserved_cells)
     }
 
     /// The service key signs the runner wallet inputs of every transaction CSR builds.
@@ -1100,6 +1153,14 @@ impl Chain {
         sum_capacity(self.runner_cells().await?.iter().map(|c| c.capacity))
     }
 
+    /// The part of the wallet that no transaction in the journal uses.
+    pub async fn spendable_capacity(&self) -> Result<u64, String> {
+        let cells = self.runner_cells().await?;
+        let taken = self.reserved()?;
+        let free = cells.iter().filter(|c| !taken.contains_key(&out_point_str(&c.out_point)));
+        sum_capacity(free.map(|c| c.capacity))
+    }
+
     /// Cell dep of the secp256k1_blake160 dep group.
     async fn secp_dep(&self) -> Result<CellDep, String> {
         secp_dep_of(&self.rpc, &self.network).await
@@ -1118,52 +1179,103 @@ impl Chain {
         )
     }
 
-    /// Builds and signs a runner wallet transaction: inputs `[runner wallet cells…, extra…]`, outputs
-    /// `[fixed…, wallet change]`. The wallet pays what the outputs need beyond the extra inputs, plus the fee,
-    /// and keeps at least 61 CKB. All amounts come from verified cells, and `presign::check` accepts the finished
-    /// transaction before it is signed. `stake_dep` becomes `cell_deps[0]`; `consent` goes into
-    /// `WitnessArgs.output_type` of witness 0 (output 0 is then the registry cell).
+    /// Builds, signs and broadcasts a runner wallet transaction; returns its hash. Inputs: `[runner wallet
+    /// cells…, extra…]`, outputs: `[fixed…, wallet change]`. The wallet pays what the outputs need beyond the
+    /// extra inputs, plus the fee, and keeps at least 61 CKB. All amounts come from verified cells, and
+    /// `presign::check` accepts the finished transaction before it is signed. `stake_dep` becomes
+    /// `cell_deps[0]`; `consent` goes into `WitnessArgs.output_type` of witness 0 (output 0 is then the
+    /// registry cell). The cells are chosen, and the signed transaction is stored, in one transaction of the
+    /// wallet journal. Only then it is broadcast.
+    #[allow(clippy::too_many_arguments)]
     async fn wallet_tx(
         &self,
+        kind: &'static str,
+        amount: Option<u64>,
         extra: Vec<presign::Input>,
         fixed: Vec<Out>,
         mut deps: Vec<CellDep>,
         stake_dep: Option<CellDep>,
         consent: Option<Vec<u8>>,
-    ) -> Result<TransactionView, String> {
+    ) -> Result<String, String> {
         let key = self
             .service_key
             .as_ref()
             .ok_or("the service key is not available")?;
+        let db = self.journal()?;
         deps.insert(0, self.secp_dep().await?);
         if let Some(stake) = stake_dep {
             // First, so only code deps precede it (`spec/registry.md`, stake rule 1).
             deps.insert(0, stake);
         }
+        let in_extra = sum_capacity(extra.iter().map(|i| i.cell.capacity()))?;
+        let out_fixed = sum_capacity(fixed.iter().map(|o| o.cap))?;
+        let change_min = occupied(&self.runner_lock, None, 0);
+        let need = sum_capacity([out_fixed, FEE_RESERVE, change_min])?.saturating_sub(in_extra);
+        let sent_block = self.tip_number().await?;
+        // Again if another process takes one of the cells before they are chosen.
+        for _ in 0..WALLET_TRIES {
+            let taken = self.reserved()?;
+            let mut free = self.runner_cells().await?;
+            let total = sum_capacity(free.iter().map(|c| c.capacity))?;
+            free.retain(|c| !taken.contains_key(&out_point_str(&c.out_point)));
+            let free_total = sum_capacity(free.iter().map(|c| c.capacity))?;
+            if free.is_empty() || free_total < need {
+                let short = self.wallet_short(free_total, need.max(change_min));
+                return Err(match total.saturating_sub(free_total) {
+                    0 => short,
+                    used => format!(
+                        "{short}. Another {} CKB are in cells used by transactions that are not final yet \
+                         (see `csr wallet status`)",
+                        used as f64 / CKB as f64
+                    ),
+                });
+            }
+            let mut cells: Vec<presign::Input> = Vec::new();
+            let mut have = 0u64;
+            for c in &free {
+                if !cells.is_empty() && have >= need {
+                    break;
+                }
+                let input = self.wallet_input(verified_claim(&self.rpc, c).await?)?;
+                have = have
+                    .checked_add(input.cell.capacity())
+                    .ok_or("capacity sum overflows")?;
+                cells.push(input);
+            }
+            let tx = db.wallet_transaction(kind, |taken| {
+                cells.retain(|i| !taken.contains_key(&out_point_str(i.cell.out_point())));
+                let have = sum_capacity(cells.iter().map(|i| i.cell.capacity()))?;
+                if cells.is_empty() || have < need {
+                    return Ok(None);
+                }
+                let tx = self.sign_wallet_tx(key, cells, &extra, &fixed, &deps, consent.as_ref())?;
+                let new = journal_entry(&tx, kind, None, amount, sent_block);
+                Ok(Some((tx, new)))
+            })?;
+            if let Some(tx) = tx {
+                return self.broadcast(&tx).await;
+            }
+        }
+        Err("other transactions keep using the cells of the runner wallet; try again later".into())
+    }
+
+    /// The signed transaction of `wallet_tx` that spends all of `picked`.
+    fn sign_wallet_tx(
+        &self,
+        key: &secp256k1::SecretKey,
+        picked: Vec<presign::Input>,
+        extra: &[presign::Input],
+        fixed: &[Out],
+        deps: &[CellDep],
+        consent: Option<&Vec<u8>>,
+    ) -> Result<TransactionView, String> {
         let owner = &self.runner_lock;
         let change_min = occupied(owner, None, 0);
         let in_extra = sum_capacity(extra.iter().map(|i| i.cell.capacity()))?;
         let out_fixed = sum_capacity(fixed.iter().map(|o| o.cap))?;
-        let need = sum_capacity([out_fixed, FEE_RESERVE, change_min])?.saturating_sub(in_extra);
-        let cells = self.runner_cells().await?;
-        let total = sum_capacity(cells.iter().map(|c| c.capacity))?;
-        let mut picked: Vec<presign::Input> = Vec::new();
-        let mut have = 0u64;
-        for c in cells {
-            if !picked.is_empty() && have >= need {
-                break;
-            }
-            let input = self.wallet_input(verified_claim(&self.rpc, &c).await?)?;
-            have = have
-                .checked_add(input.cell.capacity())
-                .ok_or("capacity sum overflows")?;
-            picked.push(input);
-        }
-        if picked.is_empty() || have < need {
-            return Err(self.wallet_short(total, need.max(change_min)));
-        }
+        let have = sum_capacity(picked.iter().map(|i| i.cell.capacity()))?;
         let group = picked.len();
-        let all: Vec<presign::Input> = picked.into_iter().chain(extra).collect();
+        let all: Vec<presign::Input> = picked.into_iter().chain(extra.iter().cloned()).collect();
         let inputs: Vec<CellInput> = all
             .iter()
             .map(|i| CellInput::new(i.cell.out_point().clone(), 0))
@@ -1171,7 +1283,7 @@ impl Chain {
         let mut witnesses = vec![Bytes::new(); inputs.len()];
         witnesses[0] = WitnessArgs::new_builder()
             .lock(Some(Bytes::from(vec![0u8; 65])).pack())
-            .output_type(consent.map(Bytes::from).pack())
+            .output_type(consent.cloned().map(Bytes::from).pack())
             .build()
             .as_bytes();
         let outputs = |change: u64| -> Vec<presign::Output> {
@@ -1180,7 +1292,7 @@ impl Chain {
         };
         let build = |change: u64| -> TransactionView {
             let mut b = TransactionBuilder::default()
-                .cell_deps(deps.clone())
+                .cell_deps(deps.to_vec())
                 .inputs(inputs.clone())
                 .witnesses(witnesses.iter().map(|w| w.pack()).collect::<Vec<_>>());
             for (o, d) in outputs(change) {
@@ -1198,7 +1310,8 @@ impl Chain {
             .saturating_add(1000);
         let change = gross.saturating_sub(fee);
         if change < change_min {
-            return Err(self.wallet_short(total, need.max(change_min).saturating_add(fee)));
+            let need = sum_capacity([out_fixed, change_min, fee])?.saturating_sub(in_extra);
+            return Err(self.wallet_short(have, need));
         }
         let checked = presign::check(build(change), all, &outputs(change), None)?;
         sign_wallet_inputs(&checked, group, key)
@@ -1234,15 +1347,19 @@ impl Chain {
         presign::Input::new(v, role)
     }
 
-    /// Broadcasts a transaction CSR built; the error carries the node's message.
+    /// Broadcasts a transaction that is stored in the journal; returns its hash.
     async fn broadcast(&self, tx: &TransactionView) -> Result<String, String> {
-        self.send(tx)
-            .await
-            .map_err(|m| format!("the node rejected the transaction: {m}"))
+        after_broadcast(self.journal()?, tx, self.send(tx).await)
     }
 
     /// Sends exactly `amount` shannons from the runner wallet to `to` (the fee comes from the wallet).
-    pub async fn wallet_send(&self, to: Script, amount: u64) -> Result<String, String> {
+    /// `kind` is the one in the journal.
+    pub async fn wallet_send(
+        &self,
+        kind: &'static str,
+        to: Script,
+        amount: u64,
+    ) -> Result<String, String> {
         let min = occupied(&to, None, 0).max(61 * CKB);
         if amount < min {
             return Err(format!(
@@ -1250,10 +1367,8 @@ impl Chain {
                 min / CKB
             ));
         }
-        let tx = self
-            .wallet_tx(vec![], vec![Out::plain(to, amount)], vec![], None, None)
-            .await?;
-        self.broadcast(&tx).await
+        self.wallet_tx(kind, Some(amount), vec![], vec![Out::plain(to, amount)], vec![], None, None)
+            .await
     }
 
     /// Tip block number, packed epoch and median time (ms) for trigger checks.
@@ -1612,8 +1727,10 @@ impl Chain {
             deps.push(self.dual.cell_dep());
         }
         let updated = existing.is_some();
-        let tx = self
+        let tx_hash = self
             .wallet_tx(
+                journal::REGISTER,
+                None,
                 existing.into_iter().collect(),
                 vec![registry],
                 deps,
@@ -1621,7 +1738,6 @@ impl Chain {
                 Some(sig),
             )
             .await?;
-        let tx_hash = self.broadcast(&tx).await?;
         Ok(json!({
             "tx_hash": tx_hash,
             "outpoint": format!("{tx_hash}:0"),
@@ -1692,10 +1808,9 @@ impl Chain {
             code_dep(config.out_point),
             self.dual.cell_dep(),
         ];
-        let tx = self
-            .wallet_tx(vec![input], vec![registry], deps, None, None)
+        let tx_hash = self
+            .wallet_tx(journal::REFRESH, None, vec![input], vec![registry], deps, None, None)
             .await?;
-        let tx_hash = self.broadcast(&tx).await?;
         Ok(json!({
             "tx_hash": tx_hash,
             "outpoint": format!("{tx_hash}:0"),
@@ -1724,8 +1839,9 @@ impl Chain {
             code_dep(self.registry.code_cell.clone()),
             code_dep(config.out_point),
         ];
-        let tx = self.wallet_tx(vec![input], vec![], deps, None, None).await?;
-        let tx_hash = self.broadcast(&tx).await?;
+        let tx_hash = self
+            .wallet_tx(journal::REMOVE, None, vec![input], vec![], deps, None, None)
+            .await?;
         Ok(json!({"tx_hash": tx_hash, "capacity_shannons": capacity}))
     }
 
@@ -1830,6 +1946,16 @@ impl Chain {
     /// Everything a run transaction needs besides the job: a runner wallet cell and the deps. The
     /// registration must pay its tips into the runner wallet (`payout_lock_hash = runner_lock_hash`).
     pub async fn run_context(&self) -> Result<RunContext, String> {
+        // First the registration, so that its error is the one that is shown.
+        let deps = self.run_deps().await?;
+        Ok(RunContext {
+            runner: self.free_wallet_cell().await?,
+            deps,
+        })
+    }
+
+    /// The cell deps of a run transaction, with the current registration and config cell.
+    async fn run_deps(&self) -> Result<Vec<CellDep>, String> {
         let (registry, reg) = self
             .registry_cell()
             .await?
@@ -1841,30 +1967,47 @@ impl Chain {
                     .into(),
             );
         }
-        let runner = self
-            .runner_cells()
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                format!(
-                    "the runner wallet is empty; send CKB to the runner address {}",
-                    self.runner_address()
-                )
-            })?;
         let (config, clock_ms) = self.config_cell().await?;
         attestation_usable(reg.expiry_ms, clock_ms)?;
-        let runner = self.wallet_input(verified_claim(&self.rpc, &runner).await?)?;
+        Ok(vec![
+            self.secp_dep().await?,
+            code_dep(self.job_lock.code_cell.clone()),
+            code_dep(self.job_type.code_cell.clone()),
+            code_dep(registry.out_point),
+            code_dep(config.out_point),
+        ])
+    }
+
+    /// `ctx` with the current registration and config cell.
+    pub async fn reload_deps(&self, ctx: &RunContext) -> Result<RunContext, String> {
         Ok(RunContext {
-            runner: runner.cell,
-            deps: vec![
-                self.secp_dep().await?,
-                code_dep(self.job_lock.code_cell.clone()),
-                code_dep(self.job_type.code_cell.clone()),
-                code_dep(registry.out_point),
-                code_dep(config.out_point),
-            ],
+            runner: ctx.runner.clone(),
+            deps: self.run_deps().await?,
         })
+    }
+
+    /// The first wallet cell, verified, that no transaction in the journal uses.
+    async fn free_wallet_cell(&self) -> Result<presign::VerifiedCell, String> {
+        let cells = self.runner_cells().await?;
+        let taken = self.reserved()?;
+        let free = |c: &Cell| !taken.contains_key(&out_point_str(&c.out_point));
+        let runner = match cells.iter().find(|c| free(c)) {
+            Some(c) => c.clone(),
+            None if cells.is_empty() => {
+                return Err(format!(
+                    "the runner wallet is empty; send CKB to the runner address {}",
+                    self.runner_address()
+                ))
+            }
+            None => {
+                return Err("all cells of the runner wallet are used by transactions that are not \
+                            final yet"
+                    .into())
+            }
+        };
+        Ok(self
+            .wallet_input(verified_claim(&self.rpc, &runner).await?)?
+            .cell)
     }
 
     /// Finds the script with lock hash `want` among the cells around the transaction that created
@@ -2150,35 +2293,110 @@ impl Chain {
         Ok(input)
     }
 
-    /// Broadcasts a run transaction; the error carries the node's message. It is temporary when the node
-    /// gave no answer.
-    pub async fn send(&self, tx: &TransactionView) -> Result<String, Failure> {
-        let t = json::TransactionView::from(tx.clone()).inner;
-        match self
-            .rpc
-            .call("send_transaction", json!([t, "passthrough"]))
-            .await
-        {
-            Ok(h) => Ok(h.as_str().unwrap_or_default().to_string()),
-            Err(RpcError::Rpc { message, .. }) => Err(message.into()),
-            Err(e) => Err(Failure::temporary(e.to_string())),
+    /// Broadcasts a transaction. A node that already has it counts as success.
+    pub async fn send(&self, tx: &TransactionView) -> Result<(), SendError> {
+        send_transaction(&self.rpc, tx.data()).await
+    }
+
+    /// Broadcasts a stored transaction again (molecule).
+    pub async fn send_raw(&self, raw: &[u8]) -> Result<(), SendError> {
+        match packed::Transaction::from_slice(raw) {
+            Ok(tx) => send_transaction(&self.rpc, tx).await,
+            Err(e) => Err(SendError::Unclear(format!("the stored transaction is damaged: {e}"))),
         }
     }
 
-    /// `(status, block number)` of a transaction: `pending`, `proposed`, `committed`,
-    /// `rejected` or `unknown`.
-    pub async fn tx_status(&self, tx_hash: &str) -> Result<(String, Option<u64>), String> {
+    /// The hash of the main chain's block `number`; `None` above the tip.
+    pub async fn block_hash(&self, number: u64) -> Result<Option<String>, Failure> {
+        let h = self.call("get_block_hash", json!([format!("0x{number:x}")])).await?;
+        Ok(h.as_str().map(str::to_string))
+    }
+
+    pub async fn tx_status(&self, tx_hash: &str) -> Result<TxStatus, Failure> {
         let r = self.call("get_transaction", json!([tx_hash])).await?;
-        let st = &r["tx_status"];
+        self.status_of(&r).await
+    }
+
+    /// The status in a `get_transaction` answer.
+    async fn status_of(&self, answer: &Value) -> Result<TxStatus, Failure> {
+        let st = &answer["tx_status"];
         let status = st["status"].as_str().unwrap_or("unknown").to_string();
-        let mut block = hex_u64(&st["block_number"]);
-        if status == "committed" && block.is_none() {
-            if let Some(bh) = st["block_hash"].as_str() {
-                let h = self.call("get_header", json!([bh])).await?;
-                block = hex_u64(&h["number"]);
+        let mut number = hex_u64(&st["block_number"]);
+        let hash = st["block_hash"].as_str().map(str::to_string);
+        if status == "committed" && number.is_none() {
+            if let Some(h) = &hash {
+                number = hex_u64(&self.call("get_header", json!([h])).await?["number"]);
             }
         }
-        Ok((status, block))
+        Ok(TxStatus {
+            block: number.zip(hash).filter(|_| status == "committed"),
+            reason: st["reason"].as_str().unwrap_or("").to_string(),
+            status,
+        })
+    }
+
+    /// The committed transaction that spent the cell, with its block. The indexer lists the transactions that
+    /// spent cells with the same type (or else lock) script since the cell was created, newest first. Each
+    /// call reads one page; `search` goes on in the next call, and starts again after the last page. The
+    /// inputs are read from the transaction whose hash is computed here.
+    pub async fn find_spender(
+        &self,
+        outpoint: &str,
+        search: &mut SpenderSearch,
+    ) -> Result<Option<(String, (u64, String))>, Failure> {
+        let (h, i) = parse_out_point(outpoint)?;
+        let point = out_point_from(&h, i)?;
+        let Some((created, _)) = self.tx_status(&h).await?.block else {
+            return Ok(None);
+        };
+        let cell = presign::verify(&self.rpc, &point).await?;
+        let (script, script_type) = match cell.type_() {
+            Some(t) => (t, "type"),
+            None => (cell.lock(), "lock"),
+        };
+        let key = json!({
+            "script": json::Script::from(script),
+            "script_type": script_type,
+            "script_search_mode": "exact",
+            "filter": {"block_range": [format!("0x{created:x}"), "0xffffffffffffffff"]},
+        });
+        let r = self
+            .call("get_transactions", json!([key, "desc", "0x40", search.cursor]))
+            .await?;
+        let page = r["objects"].as_array().ok_or("get_transactions: no objects")?;
+        let end = page.len() < 0x40;
+        let mut seen = std::collections::HashSet::new();
+        for t in page.iter().take(0x40).filter(|t| t["io_type"] == "input") {
+            let Some(hash) = t["tx_hash"].as_str().filter(|h| seen.insert(h.to_string())) else {
+                continue;
+            };
+            let answer = self.call("get_transaction", json!([hash])).await?;
+            let Some(tx) = presign::transaction_of(&answer) else {
+                continue;
+            };
+            let spends = |i: CellInput| i.previous_output().as_slice() == point.as_slice();
+            if hx(tx.calc_tx_hash().as_slice()) == hash && tx.raw().inputs().into_iter().any(spends) {
+                if let Some(block) = self.status_of(&answer).await?.block {
+                    return Ok(Some((hash.to_string(), block)));
+                }
+            }
+        }
+        search.cursor = if end { Value::Null } else { r["last_cursor"].clone() };
+        Ok(None)
+    }
+
+    /// The job cell at `outpoint` as `job_cells` lists it, from its verified content.
+    pub async fn verified_job(&self, outpoint: &str) -> Result<RawJob, Failure> {
+        let (h, i) = parse_out_point(outpoint)?;
+        let cell = presign::verify(&self.rpc, &out_point_from(&h, i)?).await?;
+        let service = cell.type_().ok_or("the job cell has no type script")?.args();
+        Ok(RawJob {
+            outpoint: outpoint.to_string(),
+            service_code_hash: hx(service.raw_data()),
+            capacity: cell.capacity(),
+            block: 0,
+            data: cell.data().to_vec(),
+        })
     }
 
     /// The verified inputs of a skeleton (all of them must be live). Rejects a skeleton that spends a
@@ -2284,6 +2502,9 @@ impl Chain {
     }
 }
 
+/// How often a wallet transaction chooses its cells again because other transactions took them.
+const WALLET_TRIES: usize = 5;
+
 /// Index of the job input in a run transaction, and of the recreated job or refund output (the job lock's
 /// same-index rule, F-CON-003): the runner wallet cell is input and output 0.
 pub const JOB_INDEX: usize = 1;
@@ -2294,6 +2515,15 @@ pub const JOB_INDEX: usize = 1;
 pub struct RunContext {
     pub runner: presign::VerifiedCell,
     deps: Vec<CellDep>,
+}
+
+impl RunContext {
+    /// Whether this wallet cell or cell dep is part of the context.
+    pub fn uses(&self, outpoint: &str) -> bool {
+        let deps = self.deps.iter().map(|d| d.out_point());
+        deps.chain([self.runner.out_point().clone()])
+            .any(|p| out_point_str(&p) == outpoint)
+    }
 }
 
 /// A job ready for its run transaction.
@@ -2360,6 +2590,67 @@ struct Draft {
 impl Draft {
     fn check(self, max_fee: u64) -> Result<presign::Checked, String> {
         presign::check(self.tx, self.inputs, &self.outputs, Some(max_fee))
+    }
+}
+
+/// A transaction as it is stored in the wallet journal.
+pub(crate) fn journal_entry(
+    tx: &TransactionView,
+    kind: &'static str,
+    job: Option<String>,
+    amount: Option<u64>,
+    sent_block: u64,
+) -> journal::New {
+    journal::New {
+        tx_hash: hx(tx.hash().as_slice()),
+        kind,
+        job,
+        amount,
+        inputs: tx.input_pts_iter().map(|p| out_point_str(&p)).collect(),
+        raw: tx.data().as_slice().to_vec(),
+        sent_block,
+    }
+}
+
+pub(crate) async fn send_transaction(rpc: &RpcClient, tx: packed::Transaction) -> Result<(), SendError> {
+    let t = json::Transaction::from(tx);
+    match rpc.call("send_transaction", json!([t, "passthrough"])).await {
+        Ok(_) => Ok(()),
+        Err(RpcError::Rpc { code, message }) => {
+            let m = message.to_ascii_lowercase();
+            if code == -1107 || m.contains("duplicated") {
+                Ok(())
+            } else if code == -32603 || m.contains("timeout") || m.contains("timed out") {
+                // An internal error: the transaction may have been accepted before it.
+                Err(SendError::Unclear(message))
+            } else {
+                Err(SendError::Refused(message))
+            }
+        }
+        Err(e) => Err(SendError::Unclear(e.to_string())),
+    }
+}
+
+/// Records the first broadcast of a stored transaction; returns its hash. Only a refusal frees its cells.
+pub(crate) fn after_broadcast(
+    db: &Db,
+    tx: &TransactionView,
+    sent: Result<(), SendError>,
+) -> Result<String, String> {
+    let hash = hx(tx.hash().as_slice());
+    match sent {
+        Ok(()) => Ok(hash),
+        Err(SendError::Refused(m)) => {
+            let m = presign::printable(&m);
+            db.journal_end(&hash, journal::REFUSED, 0, Some(&m), None)?;
+            Err(format!("the node rejected the transaction: {m}"))
+        }
+        Err(SendError::Unclear(m)) => Err(format!(
+            "the node gave no clear answer ({}). The transaction {hash} may have been sent. It stays \
+             recorded as pending, its cells stay reserved, and it is sent again if the node does not know \
+             it. Do not repeat the action; see `csr wallet status`",
+            presign::printable(&m)
+        )),
     }
 }
 
@@ -2999,6 +3290,7 @@ mod tests {
             runner_lock: sighash_lock(&blake2b_256(&pk)[..20]),
             service_key: Some(key),
             service_pubkey: pk,
+            db: None,
         }
     }
 
@@ -3227,7 +3519,7 @@ mod tests {
             assert_eq!(c.wallet_capacity().await.unwrap(), 5000 * CKB);
             let ctx = c.run_context().await.unwrap();
             assert_eq!(out_point_str(ctx.runner.out_point()), mine);
-            c.wallet_send(sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+            c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
             let tx = r.sent()[0].clone();
             let inputs: Vec<String> = tx["inputs"].as_array().unwrap().iter()
                 .map(|i| format!("{}:0", i["previous_output"]["tx_hash"].as_str().unwrap()))
@@ -3285,7 +3577,7 @@ mod tests {
         reg.endpoint = "https://198.51.100.9:8131".into();
         reg.prekeys = vec![1, 2, 3];
         reg.expiry_ms = CLOCK + 1000;
-        let op = r.add_registration(&reg);
+        r.add_registration(&reg);
         let att = attestation(&r, CLOCK + 7 * DAY, &r.monitor);
         let c = r.chain().await;
         c.register_refresh(&att).await.unwrap();
@@ -3300,6 +3592,16 @@ mod tests {
         let type_ = crate::testnode::script_json(&crate::testnode::registry_type());
         assert_eq!(tx["outputs"][0]["type"], type_);
 
+        // The cells of a refresh that is not committed are not used again, so the rest is a new setup.
+        let e = c.register_remove().await.unwrap_err();
+        assert!(e.contains("not final yet") || e.contains("still pending"), "{e}");
+        let mut r = crate::testnode::rig().await;
+        r.cfg.ranking.public_endpoint = "https://203.0.113.7:8131".into();
+        r.add_wallet(1000 * CKB);
+        reg.service_pubkey = r.registration().service_pubkey;
+        let op = r.add_registration(&reg);
+        let att = attestation(&r, CLOCK + 7 * DAY, &r.monitor);
+        let c = r.chain().await;
         // The listed data, lock and capacity must be the verified ones.
         let mut shown = reg.clone();
         shown.prekeys = vec![0; 500];
@@ -3318,9 +3620,9 @@ mod tests {
             assert!(e.contains("nothing is signed"), "{field}: {e}");
             *r.w.lock().unwrap().listed(&op) = honest.clone();
         }
-        assert_eq!(r.sent().len(), 1);
+        assert!(r.sent().is_empty());
         c.register_remove().await.unwrap();
-        assert_eq!(r.sent().len(), 2);
+        assert_eq!(r.sent().len(), 1);
     }
 
     #[tokio::test]

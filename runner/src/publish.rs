@@ -5,8 +5,11 @@
 use crate::catalog::{self, Manifest};
 use crate::chain::{self, Cell, CKB};
 use crate::config::Config;
+use crate::db::Db;
+use crate::journal;
 use crate::node::rpc::{RpcClient, RpcError};
 use crate::presign::{self, VerifiedCell};
+use std::collections::HashMap;
 use ckb_hash::blake2b_256;
 use ckb_jsonrpc_types as json;
 use ckb_types::{
@@ -44,6 +47,7 @@ pub struct PublishArgs {
     pub dry_run: bool,
 }
 
+#[derive(Clone)]
 struct Out {
     cap: u64,
     lock: Script,
@@ -115,57 +119,110 @@ async fn plain_cells(rpc: &RpcClient, lock: &Script) -> Result<Vec<Cell>, String
     Ok(out)
 }
 
-/// Builds, checks (`presign::check`) and signs the transaction. Inputs: `first` (the manifest cell for an
-/// update) then verified publisher cells as needed; outputs: `fixed` then the change. With `type_id`,
-/// `fixed[0]` is a new manifest whose Type ID comes from the first input.
-#[allow(clippy::too_many_arguments)]
-async fn assemble(
-    rpc: &RpcClient,
+/// What a publish transaction is made of. Inputs: `first` (the manifest cell for an update or a destroy), then
+/// verified publisher cells as needed; outputs: `fixed`, then the change. With `type_id`, `fixed[0]` is a new
+/// manifest whose Type ID comes from the first input.
+struct Draft {
     deps: Vec<CellDep>,
     first: Vec<presign::Input>,
-    mut fixed: Vec<Out>,
+    fixed: Vec<Out>,
     type_id: bool,
+    /// The publisher's plain cells.
     pool: Vec<Cell>,
+}
+
+fn short(have: u64, need: u64, change_min: u64) -> String {
+    format!(
+        "the publisher's lock holds {} CKB in free plain cells, but this transaction needs {} CKB \
+         (including the fee and {} CKB for the change cell)",
+        have as f64 / CKB as f64,
+        need as f64 / CKB as f64,
+        change_min / CKB
+    )
+}
+
+/// Chooses the cells, then builds, checks (`presign::check`) and signs the transaction. Cells that other
+/// transactions in the journal use are not chosen. With `store` this happens in one transaction of the
+/// journal, which also stores the result before it is sent.
+async fn assemble(
+    rpc: &RpcClient,
+    db: &Db,
+    draft: Draft,
+    owner: &Script,
+    key: &secp256k1::SecretKey,
+    store: bool,
+) -> Result<(TransactionView, u64), String> {
+    let change_min = chain::occupied(owner, None, 0);
+    let in_first = chain::sum_capacity(draft.first.iter().map(|i| i.cell.capacity()))?;
+    let out_fixed = chain::sum_capacity(draft.fixed.iter().map(|o| o.cap))?;
+    let need = chain::sum_capacity([out_fixed, chain::FEE_RESERVE, change_min])?
+        .saturating_sub(in_first);
+    let sent_block = tip(rpc).await?;
+    let name = |p: &packed::OutPoint| chain::out_point_str(p);
+    // Again if another process takes one of the cells before they are chosen.
+    for _ in 0..5 {
+        let taken = db.reserved_cells()?;
+        let mut cells: Vec<presign::Input> = Vec::new();
+        let mut have = 0u64;
+        for c in draft.pool.iter().filter(|c| !taken.contains_key(&name(&c.out_point))) {
+            if have >= need && !(cells.is_empty() && draft.first.is_empty()) {
+                break;
+            }
+            let cell = chain::verified_claim(rpc, c).await?;
+            have = have
+                .checked_add(cell.capacity())
+                .ok_or("capacity sum overflows")?;
+            cells.push(presign::Input::new(
+                cell,
+                presign::Role::plain("publisher cell", owner),
+            )?);
+        }
+        if have < need || (cells.is_empty() && draft.first.is_empty()) {
+            return Err(short(have, need, change_min));
+        }
+        let choose = |taken: &HashMap<String, String>| {
+            if cells.iter().any(|i| taken.contains_key(&name(i.cell.out_point()))) {
+                return Ok(None);
+            }
+            let (tx, fee) = sign(&draft, cells, owner, key)?;
+            let new = chain::journal_entry(&tx, journal::PUBLISH, None, None, sent_block);
+            Ok(Some(((tx, fee), new)))
+        };
+        let signed = if store {
+            db.wallet_transaction(journal::PUBLISH, choose)?
+        } else {
+            choose(&db.reserved_cells()?)?.map(|(signed, _)| signed)
+        };
+        if let Some(signed) = signed {
+            return Ok(signed);
+        }
+    }
+    Err("other transactions keep using the publisher's cells; try again later".into())
+}
+
+async fn tip(rpc: &RpcClient) -> Result<u64, String> {
+    let r = rpc.call("get_tip_block_number", json!([])).await;
+    let tip = r.map_err(|e| rpc_err("get_tip_block_number", e))?;
+    crate::node::rpc::hex_u64(&tip).ok_or_else(|| "bad tip number".to_string())
+}
+
+/// The checked and signed transaction that spends `draft.first` and all of `cells`, and its fee.
+fn sign(
+    draft: &Draft,
+    cells: Vec<presign::Input>,
     owner: &Script,
     key: &secp256k1::SecretKey,
 ) -> Result<(TransactionView, u64), String> {
     let change_min = chain::occupied(owner, None, 0);
-    let in_first = chain::sum_capacity(first.iter().map(|i| i.cell.capacity()))?;
-    let out_fixed = chain::sum_capacity(fixed.iter().map(|o| o.cap))?;
-    let need = chain::sum_capacity([out_fixed, chain::FEE_RESERVE, change_min])?
-        .saturating_sub(in_first);
-    let mut all = first;
-    let mut have = 0u64;
-    for c in pool {
-        if have >= need && !all.is_empty() {
-            break;
-        }
-        let cell = chain::verified_claim(rpc, &c).await?;
-        have = have
-            .checked_add(cell.capacity())
-            .ok_or("capacity sum overflows")?;
-        all.push(presign::Input::new(
-            cell,
-            presign::Role::plain("publisher cell", owner),
-        )?);
-    }
-    let short = |have: u64, need: u64| {
-        format!(
-            "the publisher's lock holds {} CKB in plain cells, but this transaction needs {} CKB \
-             (including the fee and {} CKB for the change cell)",
-            have as f64 / CKB as f64,
-            need as f64 / CKB as f64,
-            change_min / CKB
-        )
-    };
-    if have < need || all.is_empty() {
-        return Err(short(have, need));
-    }
+    let all: Vec<presign::Input> = draft.first.iter().cloned().chain(cells).collect();
+    let total = chain::sum_capacity(all.iter().map(|i| i.cell.capacity()))?;
+    let out_fixed = chain::sum_capacity(draft.fixed.iter().map(|o| o.cap))?;
+    let mut fixed = draft.fixed.clone();
     let inputs: Vec<CellInput> = all
         .iter()
         .map(|i| CellInput::new(i.cell.out_point().clone(), 0))
         .collect();
-    if type_id {
+    if draft.type_id {
         let mut h = ckb_hash::new_blake2b();
         h.update(inputs[0].as_slice());
         h.update(&0u64.to_le_bytes());
@@ -203,7 +260,7 @@ async fn assemble(
     };
     let build = |change: u64| -> TransactionView {
         let mut b = TransactionBuilder::default()
-            .cell_deps(deps.clone())
+            .cell_deps(draft.deps.clone())
             .inputs(inputs.clone())
             .witnesses(witnesses.iter().map(|w| w.pack()).collect::<Vec<_>>());
         for (o, d) in outputs(change) {
@@ -211,17 +268,17 @@ async fn assemble(
         }
         b.build()
     };
-    let gross = in_first
-        .checked_add(have)
-        .and_then(|v| v.checked_sub(out_fixed))
-        .ok_or("capacity sum overflows")?;
+    let gross = total
+        .checked_sub(out_fixed)
+        .ok_or("the cells hold less than the outputs need")?;
     // 2 shannons per byte plus 1,000
     let fee = (build(gross).data().as_slice().len() as u64)
         .saturating_mul(2)
         .saturating_add(1000);
     let change = gross.saturating_sub(fee);
     if change < change_min {
-        return Err(short(have, need.max(change_min).saturating_add(fee)));
+        let need = chain::sum_capacity([out_fixed, change_min, fee])?;
+        return Err(short(total, need, change_min));
     }
     let group = all.len();
     let checked = presign::check(build(change), all, &outputs(change), None)?;
@@ -300,7 +357,8 @@ fn encoded(m: &Manifest) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
+/// Like the runner wallet, it stores the transaction in the journal before it is sent.
+pub async fn run(cfg: &Config, db: &Db, a: &PublishArgs) -> Result<Value, String> {
     let (type_script, manifest_dep) = chain::manifest_deployment(cfg)?.ok_or(format!(
         "publishing is refused on {}: the manifest script is not deployed there yet",
         cfg.network
@@ -318,7 +376,7 @@ pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
         .build();
     let mut result = json!({"network": cfg.network, "dry_run": a.dry_run});
 
-    let (tx, fee) = match &a.mode {
+    let draft = match &a.mode {
         Mode::Create => {
             let code_op = a.code_outpoint.as_deref().ok_or("--code-outpoint is required")?;
             if a.name.is_none() || a.version.is_none() {
@@ -368,7 +426,7 @@ pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
                 data,
             };
             let pool: Vec<Cell> = plain_cells(&rpc, &owner).await?;
-            assemble(&rpc, deps, vec![], vec![manifest_out], true, pool, &owner, &key).await?
+            Draft { deps, first: vec![], fixed: vec![manifest_out], type_id: true, pool }
         }
         Mode::Update(id) | Mode::Destroy(id) => {
             // The manifest's type script: the deployment's script with the requested Type ID.
@@ -406,7 +464,7 @@ pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
             let deps = vec![manifest_dep, secp];
             let pool = plain_cells(&rpc, &owner).await?;
             if let Mode::Destroy(_) = a.mode {
-                assemble(&rpc, deps, vec![manifest], vec![], false, pool, &owner, &key).await?
+                Draft { deps, first: vec![manifest], fixed: vec![], type_id: false, pool }
             } else {
                 apply_text(&mut m, a)?;
                 if a.deprecate {
@@ -419,11 +477,12 @@ pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
                     type_: Some(ty),
                     data,
                 };
-                assemble(&rpc, deps, vec![manifest], vec![out], false, pool, &owner, &key).await?
+                Draft { deps, first: vec![manifest], fixed: vec![out], type_id: false, pool }
             }
         }
     };
 
+    let (tx, fee) = assemble(&rpc, db, draft, &owner, &key, !a.dry_run).await?;
     let out_type = tx.output(0).and_then(|o| o.type_().to_opt());
     if !matches!(a.mode, Mode::Destroy(_)) {
         let ty = out_type.ok_or("no manifest output")?;
@@ -438,15 +497,19 @@ pub async fn run(cfg: &Config, a: &PublishArgs) -> Result<Value, String> {
     if a.dry_run {
         result["outputs"] = outputs_json(&tx);
     }
-    check(&rpc, &tx).await?;
-    if !a.dry_run {
-        let t = json::TransactionView::from(tx.clone()).inner;
-        let sent = rpc
-            .call("send_transaction", json!([t, "passthrough"]))
-            .await
-            .map_err(|e| format!("the node rejected the transaction: {e}"))?;
-        result["tx_hash"] = sent;
+    let checked = check(&rpc, &tx).await;
+    if a.dry_run {
+        checked?;
+        return Ok(result);
     }
+    if let Err(e) = checked {
+        // It was not sent.
+        let hash = hx(tx.hash().as_slice());
+        db.journal_end(&hash, journal::REFUSED, 0, Some(&presign::printable(&e)), None)?;
+        return Err(e);
+    }
+    let sent = chain::send_transaction(&rpc, tx.data()).await;
+    chain::after_broadcast(db, &tx, sent)?;
     Ok(result)
 }
 
@@ -555,7 +618,7 @@ mod audit_presign_tests {
             out["type"] = script_json(&foreign);
             w.live.insert(s.manifest.clone(), json!({"status": "live", "cell": {"output": out}}));
         }
-        let e = run(&s.r.cfg, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap_err();
+        let e = run(&s.r.cfg, &s.r.st.db, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap_err();
         assert!(e.contains("nothing is signed"), "{e}");
         assert!(s.r.sent().is_empty());
         assert!(!s.r.w.lock().unwrap().calls.contains_key("test_tx_pool_accept"));
@@ -571,9 +634,9 @@ mod audit_presign_tests {
         // The dry run lists all outputs with their lock and type, and sends nothing.
         let mut dry = args(&s.r, Mode::Update(s.id.clone()));
         dry.dry_run = true;
-        let shown = run(&s.r.cfg, &dry).await.unwrap()["outputs"].clone();
+        let shown = run(&s.r.cfg, &s.r.st.db, &dry).await.unwrap()["outputs"].clone();
         assert!(s.r.sent().is_empty());
-        run(&s.r.cfg, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap();
+        run(&s.r.cfg, &s.r.st.db, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap();
         let tx = s.r.sent()[0].clone();
         let outs = tx["outputs"].as_array().unwrap();
         assert_eq!(outs.len(), 2);
@@ -593,16 +656,40 @@ mod audit_presign_tests {
         for destroy in [false, true] {
             let s = setup(Some(&foreign)).await;
             let mode = if destroy { Mode::Destroy(s.id.clone()) } else { Mode::Update(s.id.clone()) };
-            let e = run(&s.r.cfg, &args(&s.r, mode)).await.unwrap_err();
+            let e = run(&s.r.cfg, &s.r.st.db, &args(&s.r, mode)).await.unwrap_err();
             assert!(e.contains("type script"), "{e}");
             assert!(s.r.sent().is_empty());
         }
 
         // Destroying the real manifest returns everything to the owner.
         let s = setup(None).await;
-        run(&s.r.cfg, &args(&s.r, Mode::Destroy(s.id.clone()))).await.unwrap();
+        run(&s.r.cfg, &s.r.st.db, &args(&s.r, Mode::Destroy(s.id.clone()))).await.unwrap();
         let outs = s.r.sent()[0]["outputs"].as_array().unwrap().clone();
         assert_eq!((outs.len(), &outs[0]["lock"]), (1, &script_json(&s.owner)));
+    }
+
+    #[tokio::test]
+    async fn publish_uses_the_wallet_journal() {
+        let s = setup(None).await;
+        let db = s.r.st.db.clone();
+        // A dry run and a failed check leave nothing reserved.
+        let mut dry = args(&s.r, Mode::Update(s.id.clone()));
+        dry.dry_run = true;
+        run(&s.r.cfg, &db, &dry).await.unwrap();
+        assert!(db.journal_open().unwrap().is_empty());
+        s.r.w.lock().unwrap().refuse = Some("PoolIsFull".into());
+        assert!(run(&s.r.cfg, &db, &args(&s.r, Mode::Update(s.id.clone()))).await.is_err());
+        assert!(db.reserved_cells().unwrap().is_empty());
+        s.r.w.lock().unwrap().refuse = None;
+        // The second update must not replace the first one, which is not committed.
+        let first = run(&s.r.cfg, &db, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap();
+        let hash = first["tx_hash"].as_str().unwrap();
+        assert_eq!(db.reserved_cells().unwrap().get(&s.manifest).unwrap(), hash);
+        let mut other = args(&s.r, Mode::Update(s.id.clone()));
+        other.version = Some("1.0.2".into());
+        let e = run(&s.r.cfg, &db, &other).await.unwrap_err();
+        assert!(e.contains("not final yet") || e.contains("free plain cells"), "{e}");
+        assert_eq!(s.r.sent().len(), 1);
     }
 
     #[tokio::test]
@@ -631,7 +718,7 @@ mod audit_presign_tests {
         assert_ne!(hash_of(&from_node), TESTNET_DEP_GROUP);
         s.r.w.lock().unwrap().calls.clear();
 
-        run(&s.r.cfg, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap();
+        run(&s.r.cfg, &s.r.st.db, &args(&s.r, Mode::Update(s.id.clone()))).await.unwrap();
         let groups: Vec<Value> = s.r.sent()[0]["cell_deps"].as_array().unwrap().iter()
             .filter(|d| d["dep_type"] == "dep_group").cloned().collect();
         assert_eq!(groups.len(), 1);

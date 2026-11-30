@@ -500,8 +500,8 @@ expire later than the current one.
 every 30 minutes. When the cell is runner-owned and the attestation expires within 2 days (`RENEW_BEFORE_MS`,
 measured on the chain clock of the config cell, not the machine clock), it renews it as above. A failure is
 logged as a warning, shown on the dashboard (`renewal_error`) and retried after 30 minutes. The refresh spends a
-runner wallet cell, so, like a sweep, it is followed until committed (settings key `refresh_pending`); new job
-batches wait while it is pending, and it is given up after `SWEEP_PENDING_AFTER_BLOCKS` blocks. A registration
+runner wallet cell, so, like a sweep, it is stored in the wallet journal and followed (`docs/architecture.md`);
+new job batches wait until it is committed or definitely rejected, for at most 500 blocks. A registration
 owned by the operator (A7) cannot be renewed by the runner; only the owner's wallet can.
 
 *Remove* (`registry_runner_owned_destroy_ok`). Inputs `[runner wallet cell, registry cell]`, outputs `[wallet

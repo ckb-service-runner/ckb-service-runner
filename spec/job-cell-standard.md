@@ -258,17 +258,18 @@ on-chain rules above.
 | State | Meaning | Next |
 |---|---|---|
 | `Discovered` | run created for a selected job cell | `Queued` |
-| `Queued` | waits for the next batch | `Scheduled`, `Paused`, `Lost`, `Expired` |
+| `Queued` | waits for the next batch | `Scheduled`, `Paused`, `Lost`, `Expired`, `Failed` |
 | `Scheduled` | in the batch about to start | `Running`, `Paused` |
 | `Paused` | held (R2 or resource hold, or an unusable attestation); not started yet | `Queued`/`Scheduled` again, `Lost`, `Expired` |
 | `Running` | the service runs in the sandbox | `Completed`, `Failed` |
 | `Completed` | executed, transaction not yet sent | `Submitting`, `Failed` |
-| `Submitting` | transaction sent, waits for commit | `Settled`, `Rejected`, `Lost` |
-| `Settled` | transaction committed | final |
-| `Lost` | the job cell was spent by someone else | final |
+| `Submitting` | the settlement is stored and sent, built again, or the chain must show who spent the job cell (below) | `Committed`, `Rejected`, `Lost`, `Failed` |
+| `Committed` | the settlement is in a block (number and hash are stored) that is not deep enough; the tip is shown as unconfirmed | `Settled`, `Submitting` (the block left the chain) |
+| `Settled` | the block is `confirmations` deep and still on the main chain; the tip counts | final |
+| `Lost` | another transaction that spent the job cell is `confirmations` deep | final |
 | `Expired` | the job reached its expiry, or the margin before it, before it ran | final |
 | `Failed` | execution or transaction building failed, or a waiting job cannot be settled | final for this run |
-| `Rejected` | the node refused or dropped the transaction while the job cell is live | final for this run |
+| `Rejected` | the settlement was refused or dropped and cannot be built again, while the job cell is live | final for this run |
 
 **Before a run.** A job is run only if it can be settled. The runner checks, in this order:
 
@@ -305,16 +306,37 @@ not tried again by this runner: for example a service error, all cycles or the w
 or a transaction the node refuses. Those runs and sent transactions that are not committed count as failed runs
 of the service; the other temporary failures do not.
 
-**Give-up timers.** A submitted transaction that the node no longer knows is given up after 30 blocks; a
-transaction still pending is given up after 500 blocks. A runner wallet sweep that is still pending is
-given up after 500 blocks as well. A given-up run becomes `Rejected` while the job cell is live and `Lost`
-otherwise.
+**Final states.** `runtime.confirmations` (default 24, minimum 1) is the depth at which a transaction is final: the
+tip is at least that many blocks above its block, and the block hash is still the one on the main chain. Nothing is
+final while the runner's node is not Synced. Then no job cells are stored and no waiting runs change; submitted
+transactions are still followed. A job cell that is missing from the list does not make a run `Lost`. The runner
+searches the transaction that spent the cell and waits until it is final. If the cell is live, the run continues. If
+the spending transaction is an earlier settlement of this runner, the run follows that one.
+
+**Settlements.** The runner saves the skeleton of each run and the transaction that created its wallet input. It
+stores the signed settlement in the wallet journal (`docs/architecture.md`) before sending it. Then:
+
+- **No clear answer from the node**, or the node does not know the transaction later: the run waits, and the same
+  transaction is sent again, unless the service was revoked.
+- **The node names another cell than the job's** (wallet, config, registry or skeleton): the runner reloads it and
+  builds the settlement again, at once or at the next block. A settlement that was dropped, or whose block left the
+  chain and that the node does not have any more, is also built again. This happens at most **3 times** per run; after
+  a dropped parent it does not count. The service does **not** run again, and it stays the same attempt.
+- **The node names the job cell, or reports a conflict:** the chain decides, as described above. This does not hold
+  back the next batch. A job cell that is still live after 10 blocks gets a new settlement (it counts as one of the 3).
+- **Any other refusal** ends the run as `Rejected`.
+
+Within a batch, each settlement spends the wallet output of the one before it. The jobs closest to their expiry come
+last. A settlement that could not be built again for 30 blocks is given up, and so is one that cannot be sent again
+and that the node has not known for 30 blocks. After 500 blocks a pending one no longer holds back the next batch. It
+is still followed, and its cells stay reserved.
 
 **Restart.** When the runner starts, runs in `Running`, `Scheduled`, `Paused` or `Completed` go back to
-`Queued`; `Submitting` runs are followed on. A start is counted before the service runs and before its
-transaction is built, and it stays counted when the runner ends during that work. After **3 interrupted starts**
-of a job cell its run becomes `Failed` with the reason, and the job is not tried again. A requested stop of the
-runner does not count. Jobs that were active at the same moment are counted together.
+`Queued`; `Submitting` and `Committed` runs are followed on. A start is counted before the service runs and before
+its transaction is built, also when it is built again. It stays counted when the runner ends during that work. After
+**3 interrupted starts** of a job cell its run becomes `Failed` (or `Rejected`, if its settlement was being built
+again) with the reason, and the job is not tried again. A requested stop of the runner does not count. Jobs that were
+active at the same moment are counted together.
 
 **Isolation.** Each service's runs have their own sandbox thread, and building and sending each transaction is a
 task of its own. An unexpected failure there makes only that service's runs, or only that run, `Failed`.

@@ -94,45 +94,69 @@ pub fn write_marker(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Whether the keeper waits for a pending sweep or attestation refresh. After `SWEEP_PENDING_AFTER_BLOCKS`
+/// blocks it no longer does: the transaction is still followed, and the journal keeps its cells reserved.
+fn holds_jobs(db: &Db, tip: Option<u64>) -> bool {
+    use crate::journal::{REFRESH, SWEEP};
+    [SWEEP, REFRESH].iter().any(|kind| {
+        let entry = db.journal_pending(kind).and_then(|tx| match tx {
+            Some(tx) => db.journal_entry(&tx),
+            None => Ok(None),
+        });
+        match entry {
+            Ok(Some(e)) => !tip.is_some_and(|t| crate::keeper::sweep_given_up(e.sent_block, t)),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    })
+}
+
+/// Follows the transactions in the wallet journal at every new block, on every network and also while the
+/// runtime is off.
+#[derive(Default)]
+struct Follower {
+    tip: Option<u64>,
+}
+
+impl Follower {
+    async fn step(&mut self, state: &AppState, cfg: &Config) {
+        if !state.db.journal_active().unwrap_or(false) {
+            return;
+        }
+        let follow = async {
+            let chain = crate::chain::Chain::connect_wallet(cfg, &state.service_pubkey).await?;
+            let tip = chain.tip_number().await?;
+            if self.tip == Some(tip) {
+                return Ok(());
+            }
+            let r2 = state.node.read().unwrap().report.state;
+            let follow = crate::journal::Follow {
+                tip,
+                confirmations: cfg.runtime.confirmations,
+                synced: r2 == crate::node::r2::R2State::Synced,
+                resend: true,
+            };
+            crate::journal::follow(&state.db, &chain, follow).await?;
+            self.tip = Some(tip);
+            Ok::<_, String>(())
+        };
+        if let Err(e) = follow.await {
+            tracing::debug!("cannot follow the wallet transactions: {e}");
+        }
+    }
+}
+
 /// The automatic sweep of the runner wallet (`payout.sweep_*`).
 #[derive(Default)]
 struct Sweeper {
     /// When the last sweep check ran (the first one runs as soon as the node is reachable).
     checked: Option<Instant>,
-    /// The sweep transaction not committed yet.
-    pending: Option<String>,
-    /// The block at which the pending sweep was sent.
-    sent_block: u64,
     warned: bool,
     /// The "no sweep address" warning was checked for this start.
     sweep_warned: bool,
 }
 
-const SWEEP_KEY: &str = "sweep_pending";
-
 impl Sweeper {
-    /// Loads a sweep that was pending when the runner stopped (`"<hash>:<block>"`).
-    fn load(db: &Db) -> Sweeper {
-        let mut s = Sweeper::default();
-        if let Ok(Some(v)) = db.get_setting(SWEEP_KEY) {
-            if let Some((h, b)) = v.rsplit_once(':') {
-                if let Ok(b) = b.parse::<u64>() {
-                    s.pending = Some(h.to_string());
-                    s.sent_block = b;
-                }
-            }
-        }
-        s
-    }
-
-    /// Ends the pending sweep (committed, failed or given up).
-    fn clear(&mut self, db: &Db) {
-        self.pending = None;
-        if let Err(e) = db.put_setting(SWEEP_KEY, "") {
-            tracing::warn!("cannot clear the pending sweep: {e}");
-        }
-    }
-
     async fn step(&mut self, state: &Arc<AppState>, cfg: &Config) {
         let due = self
             .checked
@@ -154,11 +178,11 @@ impl Sweeper {
                 }
             }
         }
-        if self.pending.is_none() && (!due || cfg.payout.sweep_address().is_none()) {
+        if !due || cfg.payout.sweep_address().is_none() {
             return;
         }
         let chain = match crate::chain::Chain::connect_wallet(cfg, &state.service_pubkey).await {
-            Ok(c) => c.with_service_key(state.service_key),
+            Ok(c) => c.with_service_key(state.service_key).with_db(state.db.clone()),
             Err(e) => {
                 if !self.warned {
                     tracing::warn!("runner wallet sweep unavailable: {e}");
@@ -167,62 +191,14 @@ impl Sweeper {
                 return;
             }
         };
-        if let Some(tx) = self.pending.clone() {
-            let tip = chain.tip_info().await.ok().map(|t| t.number);
-            match chain.tx_status(&tx).await {
-                Ok((s, _)) if s == "committed" => {
-                    tracing::info!("runner wallet: sweep {tx} committed");
-                    self.clear(&state.db);
-                }
-                Ok((s, _)) if s == "pending" || s == "proposed" => {
-                    if tip.is_some_and(|t| crate::keeper::sweep_given_up(self.sent_block, t)) {
-                        tracing::warn!("runner wallet: sweep {tx} is still {s}, giving it up");
-                        self.clear(&state.db);
-                    } else {
-                        return;
-                    }
-                }
-                Ok((s, _)) => {
-                    tracing::warn!("runner wallet: sweep {tx} was not committed ({s})");
-                    self.clear(&state.db);
-                }
-                Err(_) => {
-                    if tip.is_some_and(|t| crate::keeper::sweep_given_up(self.sent_block, t)) {
-                        tracing::warn!("runner wallet: sweep {tx} cannot be followed, giving it up");
-                        self.clear(&state.db);
-                    } else {
-                        return;
-                    }
-                }
-            }
-        }
-        if !due {
-            return;
-        }
-        // One runner transaction at a time: not while keeper transactions are pending.
-        let busy = state
-            .db
-            .runs_in(&[crate::keeper::SUBMITTING])
-            .map(|r| !r.is_empty())
-            .unwrap_or(true);
-        if busy {
-            return;
-        }
         self.checked = Some(Instant::now());
         let _wallet = state.wallet_tx.lock().await;
-        match crate::wallet::sweep(&chain, cfg, &state.net_dir).await {
-            Ok(v) if v["swept"] == true => {
-                self.pending = v["tx_hash"].as_str().map(str::to_string);
-                if let Some(h) = &self.pending {
-                    self.sent_block = chain.tip_info().await.map(|t| t.number).unwrap_or(0);
-                    let value = format!("{h}:{}", self.sent_block);
-                    if let Err(e) = state.db.put_setting(SWEEP_KEY, &value) {
-                        tracing::warn!("cannot store the pending sweep: {e}");
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("runner wallet sweep failed: {e}"),
+        // One runner transaction at a time: not while keeper transactions, a sweep or a refresh are pending.
+        if crate::wallet::busy_reason(&state.db).is_some() {
+            return;
+        }
+        if let Err(e) = crate::wallet::sweep(&chain, cfg).await {
+            tracing::warn!("runner wallet sweep failed: {e}");
         }
     }
 }
@@ -275,7 +251,6 @@ struct Renewer {
 
 impl Renewer {
     async fn step(&mut self, state: &AppState, cfg: &Config) {
-        crate::renew::follow_pending(state, cfg).await;
         let every = period(RENEW_INTERVAL);
         if self.checked.is_some_and(|t| t.elapsed() < every) {
             return;
@@ -290,7 +265,7 @@ impl Renewer {
             return;
         }
         let chain = match crate::chain::Chain::connect(cfg, &state.service_pubkey).await {
-            Ok(c) => c.with_service_key(state.service_key),
+            Ok(c) => c.with_service_key(state.service_key).with_db(state.db.clone()),
             Err(_) => return,
         };
         let due = match chain.renewal_state().await {
@@ -307,7 +282,12 @@ impl Renewer {
             return;
         }
         let _wallet = state.wallet_tx.lock().await;
-        match crate::renew::renew(&chain, cfg, &state.service_key, &state.service_pubkey, &state.db).await {
+        // Checked again: a transaction may have been sent before the lock was free.
+        if crate::wallet::busy_reason(&state.db).is_some() {
+            self.checked = None;
+            return;
+        }
+        match crate::renew::renew(&chain, cfg, &state.service_key, &state.service_pubkey).await {
             Ok(v) => {
                 let _ = state.db.put_setting(crate::renew::RENEWAL_ERROR, "");
                 tracing::info!(
@@ -537,7 +517,8 @@ pub async fn run(
             let mut keeper: Option<crate::keeper::Keeper> = None;
             let mut last_tip = None;
             let mut warned = false;
-            let mut sweeper = Sweeper::load(&state.db);
+            let mut follower = Follower::default();
+            let mut sweeper = Sweeper::default();
             let mut last_prune: Option<Instant> = None;
             let mut renewer = Renewer::default();
             loop {
@@ -551,16 +532,21 @@ pub async fn run(
                         Ok(n) => tracing::debug!("pruned {n} old job run(s)"),
                         Err(e) => tracing::warn!("cannot prune old job runs: {e}"),
                     }
+                    if let Err(e) = state.db.prune_journal(now()) {
+                        tracing::warn!("cannot prune the wallet journal: {e}");
+                    }
                 }
                 let cfg = state.config.read().unwrap().clone();
+                follower.step(&state, &cfg).await;
                 sweeper.step(&state, &cfg).await;
                 renewer.step(&state, &cfg).await;
                 // Never start keeper transactions while a sweep is pending: both spend the wallet.
                 // Submitted transactions are still followed.
                 // The same holds for a pending attestation refresh.
-                if sweeper.pending.is_some() || crate::wallet::refresh_pending(&state.db) {
+                let tip = state.node.read().unwrap().report.tip;
+                if holds_jobs(&state.db, tip) {
                     if let Some(k) = keeper.as_mut() {
-                        if let Err(e) = k.follow(&state).await {
+                        if let Err(e) = k.follow(&state, &cfg).await {
                             tracing::warn!("job tracking: {e}");
                         }
                     }
@@ -570,7 +556,7 @@ pub async fn run(
                 let (rt, reason) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
                 let submitting = state
                     .db
-                    .runs_in(&[crate::keeper::SUBMITTING])
+                    .runs_in(&[crate::keeper::SUBMITTING, crate::keeper::COMMITTED])
                     .map(|r| !r.is_empty())
                     .unwrap_or(false);
                 // Off / mainnet-gated: nothing runs; only transactions already submitted are followed.
@@ -581,7 +567,7 @@ pub async fn run(
                     match crate::chain::Chain::connect(&cfg, &state.service_pubkey).await {
                         Ok(c) => {
                             keeper = Some(crate::keeper::Keeper::new(
-                                c.with_service_key(state.service_key),
+                                c.with_service_key(state.service_key).with_db(state.db.clone()),
                             ))
                         }
                         Err(e) => {
@@ -815,22 +801,36 @@ mod tests {
 
     #[test]
     fn pending_sweep_survives_a_restart() {
-        let db = Db::open_memory();
-        assert!(Sweeper::load(&db).pending.is_none());
-        db.put_setting(SWEEP_KEY, "0xabc:1234").unwrap();
-        let mut s = Sweeper::load(&db);
-        assert_eq!(s.pending.as_deref(), Some("0xabc"));
-        assert_eq!(s.sent_block, 1234);
-        s.clear(&db);
-        assert!(s.pending.is_none());
-        assert!(Sweeper::load(&db).pending.is_none());
+        let tmp = crate::test_tmp();
+        let file = tmp.path().join("csr.db");
+        let db = Db::open(&file).unwrap();
+        assert!(!crate::wallet::sweep_pending(&db));
+        // The marker of an earlier version moves into the journal at the next start.
+        db.put_setting("sweep_pending", "0xabc:1234").unwrap();
+        db.put_setting("refresh_pending", "0xdef:1235").unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = Db::open(&file).unwrap();
+            assert!(crate::wallet::sweep_pending(&db) && crate::wallet::refresh_pending(&db));
+            let sweep = db.journal_entry("0xabc").unwrap().unwrap();
+            assert_eq!((sweep.sent_block, sweep.state.as_str()), (1234, crate::journal::SENT));
+            assert_eq!(db.get_setting("sweep_pending").unwrap(), None);
+        }
+        let db = Db::open(&file).unwrap();
+        // It holds back the jobs for 500 blocks. After that it stays pending, but the jobs go on.
+        db.journal_end("0xdef", crate::journal::REJECTED, 1300, None, None).unwrap();
+        assert!(holds_jobs(&db, None) && holds_jobs(&db, Some(1733)) && !holds_jobs(&db, Some(1734)));
+        assert!(crate::wallet::sweep_pending(&db));
+        db.journal_end("0xabc", crate::journal::REJECTED, 1300, None, None).unwrap();
+        assert!(!crate::wallet::sweep_pending(&Db::open(&file).unwrap()));
     }
 
     #[test]
     fn garbage_sweep_setting_is_ignored() {
-        let db = Db::open_memory();
-        db.put_setting(SWEEP_KEY, "nonsense").unwrap();
-        assert!(Sweeper::load(&db).pending.is_none());
+        let tmp = crate::test_tmp();
+        let file = tmp.path().join("csr.db");
+        Db::open(&file).unwrap().put_setting("sweep_pending", "nonsense").unwrap();
+        assert!(!crate::wallet::sweep_pending(&Db::open(&file).unwrap()));
     }
 }
 
@@ -855,7 +855,7 @@ mod audit_presign_tests {
     }
 
     async fn sweep(r: &Rig) -> usize {
-        super::Sweeper::load(&r.st.db).step(&r.st, &r.cfg).await;
+        super::Sweeper::default().step(&r.st, &r.cfg).await;
         r.sent().len()
     }
 

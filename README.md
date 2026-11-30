@@ -132,7 +132,7 @@ Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a pa
 JSON API (`web/routes.rs`): `GET /healthz`, `GET /api/status`, `/api/node`, `/api/network`, `/api/resources`, `/api/resources/history`, `/api/logs`,
 `/api/session`, `POST /api/login`, `GET|PUT /api/settings`, `GET /api/services`, `POST /api/services/{hash}/{verb}`, `GET /api/runner-cell`,
 `/api/wallet`, `POST /api/wallet/send`, `GET /api/registry`, `POST /api/registry/consent-message`, `/api/registry/create`, `/api/registry/remove`,
-`GET /api/jobs`, `/api/jobs/{id}`, `/api/earnings`, `/api/events`. The Network page is fed by the monitor's public API (`spec/monitor-public-api.md`, cached 5 min; stale data is flagged).
+`GET /api/jobs` (pages of at most 100 runs without results and logs: `?states=A,B&before=<id>&limit=<n>`, with `counts` by state and `next`), `/api/jobs/{id}`, `/api/earnings` (confirmed and unconfirmed tips), `/api/events`. The Network page is fed by the monitor's public API (`spec/monitor-public-api.md`, cached 5 min; stale data is flagged).
 
 ## Ranking (ping responder)
 

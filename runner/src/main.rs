@@ -9,6 +9,7 @@ mod db;
 mod failure;
 mod identity;
 mod jobs;
+mod journal;
 mod keeper;
 mod logs;
 mod monitor;
@@ -515,11 +516,23 @@ where
             } else {
                 chain::Chain::connect(&cfg, &id.service_pubkey).await?
             }
-            .with_service_key(id.service_key);
+            .with_service_key(id.service_key)
+            .with_db(db::Db::open(&net_dir.join("csr.db"))?);
             f(c, cfg, (id, net_dir)).await
         })
     })();
     print_result(r, json)
+}
+
+/// Before a command that sends from the wallet: frees the cells of transactions that have ended, also when no
+/// daemon runs.
+async fn follow_wallet(
+    c: &chain::Chain,
+    cfg: &config::Config,
+    net_dir: &std::path::Path,
+) -> Result<(), String> {
+    let db = db::Db::open(&net_dir.join("csr.db"))?;
+    wallet::follow(c, cfg, &db, true).await
 }
 
 /// Prints a command result (one JSON line, or `key: value` lines); errors go to stderr.
@@ -802,13 +815,19 @@ fn main() -> ExitCode {
         } => chain_cmd(&cli, *json, |c| async move { c.runner_cell_status().await }),
         Command::Wallet { action } => match action {
             WalletAction::Status { json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
-                wallet::status(&c, &cfg, &dir).await
+                let db = db::Db::open(&dir.join("csr.db"))?;
+                if let Err(e) = wallet::follow(&c, &cfg, &db, false).await {
+                    eprintln!("cannot update the pending transactions: {e}");
+                }
+                wallet::status(&c, &cfg, &db, &dir).await
             }),
-            WalletAction::Send { to, ckb, json } => wallet_cmd(&cli, *json, |c, _, _| async move {
+            WalletAction::Send { to, ckb, json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
+                follow_wallet(&c, &cfg, &dir).await?;
                 wallet::send(&c, to, ckb).await
             }),
             WalletAction::Sweep { json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
-                wallet::sweep(&c, &cfg, &dir).await
+                follow_wallet(&c, &cfg, &dir).await?;
+                wallet::sweep(&c, &cfg).await
             }),
         },
         Command::Register { action }
@@ -863,6 +882,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
                 node_cmd(&cli, *json, |c, cfg, (id, net_dir)| async move {
+                    follow_wallet(&c, &cfg, &net_dir).await?;
                     let att = match attestation {
                         Some(f) => chain::read_json(f)?,
                         None => {
@@ -880,11 +900,14 @@ fn main() -> ExitCode {
                 })
             }
             RegisterAction::Refresh { json } => node_cmd(&cli, *json, |c, cfg, (id, net_dir)| async move {
-                let db = db::Db::open(&net_dir.join("csr.db"))?;
-                renew::renew(&c, &cfg, &id.service_key, &id.service_pubkey, &db).await
+                follow_wallet(&c, &cfg, &net_dir).await?;
+                renew::renew(&c, &cfg, &id.service_key, &id.service_pubkey).await
             }),
             RegisterAction::Remove { json } => {
-                chain_cmd(&cli, *json, |c| async move { c.register_remove().await })
+                node_cmd(&cli, *json, |c, cfg, (_, net_dir)| async move {
+                    follow_wallet(&c, &cfg, &net_dir).await?;
+                    c.register_remove().await
+                })
             }
             RegisterAction::ListOld { json } => {
                 chain_cmd(&cli, *json, |c| async move { c.old_registrations().await })
@@ -989,7 +1012,11 @@ fn main() -> ExitCode {
                     key: key.clone(),
                     dry_run: *dry_run,
                 };
-                runtime().block_on(publish::run(&cfg, &a))
+                let net_dir = data_root(&cli).join(&cfg.network);
+                std::fs::create_dir_all(&net_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", net_dir.display()))?;
+                let db = db::Db::open(&net_dir.join("csr.db"))?;
+                runtime().block_on(publish::run(&cfg, &db, &a))
             })();
             match r {
                 Ok(v) => {
@@ -1016,7 +1043,12 @@ fn main() -> ExitCode {
                     let c = chain::Chain::connect(&cfg, &id.service_pubkey).await?;
                     jobs::plan_now(&c, &db, &cfg).await
                 })?;
-                jobs::store(&db, &plan)?;
+                // As in the keeper: what a node that is not synced lists is shown, but not stored.
+                let client = node::rpc::RpcClient::new(&cfg.node.rpc_url);
+                let polled = runtime().block_on(node::poll(&client, &cfg.network));
+                if polled.report.state == node::r2::R2State::Synced {
+                    jobs::store(&db, &plan)?;
+                }
                 let j = plan.to_json();
                 if *json {
                     println!("{j}");

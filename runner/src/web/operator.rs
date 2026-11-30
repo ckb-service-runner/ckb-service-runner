@@ -28,7 +28,7 @@ async fn chain(s: &AppState) -> Result<Chain, String> {
     let cfg = s.config.read().unwrap().clone();
     Chain::connect(&cfg, &s.service_pubkey)
         .await
-        .map(|c| c.with_service_key(s.service_key))
+        .map(|c| c.with_service_key(s.service_key).with_db(s.db.clone()))
 }
 
 /// The wallet connection: needs no CSR deployment.
@@ -36,27 +36,17 @@ async fn wallet_chain(s: &AppState) -> Result<Chain, String> {
     let cfg = s.config.read().unwrap().clone();
     Chain::connect_wallet(&cfg, &s.service_pubkey)
         .await
-        .map(|c| c.with_service_key(s.service_key))
+        .map(|c| c.with_service_key(s.service_key).with_db(s.db.clone()))
 }
 
 /// 409 while a keeper or sweep transaction of the runner is pending (they spend the same wallet).
 /// Call after taking `wallet_tx`.
 fn busy(s: &AppState) -> Option<Response> {
-    let submitting = s
-        .db
-        .runs_in(&[crate::keeper::SUBMITTING])
-        .map(|r| r.len())
-        .unwrap_or(0);
-    let sweep = s
-        .db
-        .get_setting("sweep_pending")
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.is_empty());
     let reason = if crate::wallet::refresh_pending(&s.db) {
         Some("an attestation refresh is pending".to_string())
     } else {
-        crate::wallet::wallet_busy(submitting, sweep)
+        let sweep = crate::wallet::sweep_pending(&s.db);
+        crate::wallet::wallet_busy(s.db.settlements_pending().unwrap_or(1), sweep)
     };
     reason.map(|detail| {
         (
@@ -93,7 +83,7 @@ pub async fn runner_cell(State(s): St) -> Response {
 pub async fn wallet_status(State(s): St) -> Response {
     let cfg = s.config.read().unwrap().clone();
     match wallet_chain(&s).await {
-        Ok(c) => reply(crate::wallet::status(&c, &cfg, &s.net_dir).await),
+        Ok(c) => reply(crate::wallet::status(&c, &cfg, &s.db, &s.net_dir).await),
         Err(e) => fail(StatusCode::BAD_GATEWAY, e),
     }
 }
@@ -258,7 +248,7 @@ pub async fn register_refresh(State(s): St) -> Response {
         );
     }
     let cfg = s.config.read().unwrap().clone();
-    let r = crate::renew::renew(&c, &cfg, &s.service_key, &s.service_pubkey, &s.db).await;
+    let r = crate::renew::renew(&c, &cfg, &s.service_key, &s.service_pubkey).await;
     match &r {
         Ok(v) => {
             let _ = s.db.put_setting(crate::renew::RENEWAL_ERROR, "");

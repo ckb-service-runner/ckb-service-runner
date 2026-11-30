@@ -125,6 +125,29 @@ services and sends the run transaction: inputs `[runner wallet cell, job cell, s
 the runner wallet; the fee comes from the job cell. The **runner wallet** is the set of plain cells of the service
 key's lock. It pays the registration and the fees and receives the tips; surplus is swept to `sweep_address`.
 
+### Wallet journal
+
+Every transaction that CSR signs (settlements, sweeps, sends, registration and `csr service publish`) is in the table
+`wallet_journal` of `csr.db`. The daemon and the CLI share this database, and SQLite's write transactions are the lock
+between them. For the wallet commands and for publishing, the cells are chosen, and the signed transaction and its
+inputs are stored, in one such transaction. A settlement and its run are stored the same way, after checking that no
+input is taken. Only then is anything sent. `wallet_reserved` holds the inputs; a reserved cell is never chosen.
+
+| State | Meaning | Inputs |
+|---|---|---|
+| `sent` | stored; sent, or the node's answer was unclear | reserved |
+| `committed` | in a block (number and hash are stored) | spent, and still reserved in case the block leaves the chain |
+| `confirmed` | `runtime.confirmations` blocks deep | free |
+| `refused` | refused when it was first sent, or not sent | free |
+| `rejected`, `replaced` | accepted or unclear at first, then definitely rejected, or replaced by another transaction | free |
+
+The daemon follows the journal at each block, on every network and also while the runtime is off. CLI commands that
+send from the runner wallet do it first, and `csr wallet status` updates the states as well. A transaction that a
+synced node does not know is sent again: wallet transactions by the daemon and by the sending commands, settlements
+only by the keeper. Nothing is rejected or confirmed while the node is not Synced. Rejected and replaced ones are
+checked for `runtime.confirmations` more blocks, in case they are committed after all. `csr wallet status` and the
+dashboard show them for 30 days. If a command reports "no clear answer", do not repeat it: the transaction is pending.
+
 ## Service catalog
 
 Services are found on chain, not announced. A developer publishes a **manifest cell** (type `csr-service-manifest`,

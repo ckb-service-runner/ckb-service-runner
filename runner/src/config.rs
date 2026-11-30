@@ -104,6 +104,8 @@ pub struct RuntimeCfg {
     pub expiry_margin: u64,
     /// The tip rate of a job counts at least this many cycles.
     pub min_job_cycles: u64,
+    /// A transaction is final when its block is this deep and still on the main chain (blocks).
+    pub confirmations: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -246,6 +248,7 @@ impl Default for RuntimeCfg {
             min_ckb_per_mcycle: 0.0,
             expiry_margin: 30,
             min_job_cycles: 1_000_000,
+            confirmations: 24,
         }
     }
 }
@@ -513,6 +516,7 @@ impl Config {
         }
         range("runtime.expiry_margin", self.runtime.expiry_margin, 10, 100_000)?;
         range("runtime.min_job_cycles", self.runtime.min_job_cycles, 1, 1_000_000_000_000)?;
+        range("runtime.confirmations", self.runtime.confirmations, 1, 1000)?;
 
         let l = &self.limits;
         range(
@@ -729,6 +733,9 @@ mod tests {
         assert!(Config::parse("[runtime]\nexpiry_margin = 9").is_err());
         assert!(Config::parse("[runtime]\nexpiry_margin = 10\nmin_job_cycles = 1").is_ok());
         assert!(Config::parse("[runtime]\nmin_job_cycles = 0").is_err());
+        assert_eq!(Config::default().runtime.confirmations, 24);
+        assert!(Config::parse("[runtime]\nconfirmations = 0").is_err());
+        assert!(Config::parse("[runtime]\nconfirmations = 1").is_ok());
         assert!(Config::parse("[storage]\nper_service_quota_mb = 999").is_err());
     }
 

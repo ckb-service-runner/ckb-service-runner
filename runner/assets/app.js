@@ -463,8 +463,8 @@
     function loadWallet() {
       var werr = null;
       Promise.all([api('/api/wallet').catch(function (x) { werr = x.message; return {}; }), api('/api/registry').catch(function () { return null; }),
-        api('/api/earnings').catch(function () { return null; }), api('/api/jobs').catch(function () { return null; })]).then(function (r) {
-        var w = r[0], reg = r[1], e = r[2], jobs = (r[3] && r[3].jobs) || [];
+        api('/api/earnings').catch(function () { return null; }), api('/api/jobs?limit=1').catch(function () { return null; })]).then(function (r) {
+        var w = r[0], reg = r[1], e = r[2], counts = (r[3] && r[3].counts) || {};
         cw.textContent = '';
         if (reg && reg.locked) {
           head(cw, 'Wallet & registration', 'MAINNET 1.x', 'warn');
@@ -486,6 +486,7 @@
         cw.appendChild(bal);
         if (werr) cw.appendChild(el('p', 'msg err', 'Wallet unavailable: ' + werr));
         if (w.sweep_warning) cw.appendChild(el('p', 'msg err', w.sweep_warning));
+        (w.lost_warnings || []).forEach(function (t) { cw.appendChild(el('p', 'msg err', t)); });
         var rows = [];
         if (reg && reg.registered) {
           var st = reg.stake;
@@ -519,13 +520,13 @@
         cr.textContent = '';
         var rt = (s.runtime && s.runtime.state) || 'off';
         head(cr, 'Service runtime', rt.toUpperCase(), rt);
-        function count(states) { return jobs.filter(function (j) { return states.indexOf(j.state) >= 0; }).length; }
+        function count(states) { return states.reduce(function (n, s) { return n + (counts[s] || 0); }, 0); }
         var tl = el('div', 'tiles sep three');
-        tl.appendChild(tile('Running', String(count(['Running', 'Submitting', 'Completed'])), '', 'sm'));
+        tl.appendChild(tile('Running', String(count(['Running', 'Submitting', 'Completed', 'Committed'])), '', 'sm'));
         tl.appendChild(tile('Waiting', String(count(['Discovered', 'Queued', 'Scheduled', 'Paused'])), '', 'sm'));
         tl.appendChild(tile('Settled', String(count(['Settled'])), '', 'sm'));
         cr.appendChild(tl);
-        kv(cr, [['Tips earned', e ? ckbShort(e.tips_shannons) + ' CKB' : '–', 'mono'], ['Settlements', e ? String(e.settlements.length) : '–'],
+        kv(cr, [['Tips earned', e ? ckbShort(e.tips_shannons) + ' CKB' : '–', 'mono'], ['Not confirmed yet', e ? ckbShort(e.unconfirmed_shannons) + ' CKB' : '–', 'mono'], ['Settlements', e ? String(e.settlements.length) : '–'],
           ['Reason', (s.runtime && s.runtime.reason) || 'running']]);
         var locked = s.network === 'mainnet' && !s.mainnet_runtime_unlocked;
         var tg = el('label', 'runtime-toggle' + (locked ? ' disabled' : ''));
@@ -805,6 +806,7 @@
     ['runtime.min_ckb_per_mcycle', 'Min CKB per Mcycle', 'number'],
     ['runtime.expiry_margin', 'Skip jobs that expire within (blocks)', 'int'],
     ['runtime.min_job_cycles', 'Cycles counted at least in the tip rate', 'int'],
+    ['runtime.confirmations', 'Blocks until a transaction is final', 'int'],
     ['limits.max_concurrent_jobs', 'Max concurrent jobs', 'int'],
     ['limits.max_cycles_per_job', 'Max cycles per job', 'int'],
     ['limits.max_job_wall_seconds', 'Max job wall seconds', 'int'],
@@ -1259,10 +1261,13 @@
         if (werr) { info.appendChild(el('p', 'msg err', 'Wallet unavailable: ' + werr)); }
         else dl(info, [
           ['Balance', ckb(w.capacity_shannons)],
+          ['Free to use now', ckb(w.spendable_shannons)],
+          ['Pending transactions', String((w.pending || []).filter(function (x) { return x.state === 'sent'; }).length)],
           ['Sweep to', w.sweep_address || 'not set (payout.sweep_address)'],
           ['Sweep', w.sweep_amount_ckb + ' CKB when the wallet reaches ' + w.sweep_threshold_ckb + ' CKB'],
           ['Last sweep', ls ? ckb(ls.amount_shannons) + ' – ' + new Date(ls.at_ms).toLocaleString() : 'never'],
         ]);
+        (w.lost_warnings || []).forEach(function (t) { info.appendChild(el('p', 'msg err', t)); });
         if (r[1].locked) return;
         reg.textContent = r[1].registered ? 'Update stake' : 'Register';
         rinfo.textContent = '';
@@ -1308,7 +1313,7 @@
 
   var JOB_TABS = [
     ['Pending', ['Discovered', 'Queued', 'Scheduled']],
-    ['Active', ['Running', 'Paused', 'Completed', 'Submitting']],
+    ['Active', ['Running', 'Paused', 'Completed', 'Submitting', 'Committed']],
     ['Closed', ['Settled']],
     ['Failed', ['Failed', 'Rejected', 'Expired', 'Lost']],
   ];
@@ -1336,10 +1341,19 @@
     var open = null;
     JOB_TABS.forEach(function (t, i) {
       var b = el('button', 'btn', t[0]); b.type = 'button';
-      b.addEventListener('click', function () { cur = i; load(); });
+      b.addEventListener('click', function () { cur = i; before = null; newer = []; load(); });
       tabs.appendChild(b);
     });
-    c.appendChild(tabs); c.appendChild(table);
+    // Page by page: `before` of the shown page, and of the newer ones.
+    var before = null, newer = [];
+    var pager = el('div', 'row');
+    var prev = el('button', 'btn', 'Newer'), next = el('button', 'btn', 'Older');
+    prev.type = next.type = 'button'; prev.hidden = next.hidden = true;
+    var older = null;
+    prev.addEventListener('click', function () { before = newer.pop() || null; load(); });
+    next.addEventListener('click', function () { newer.push(before); before = older; load(); });
+    pager.appendChild(prev); pager.appendChild(next);
+    c.appendChild(tabs); c.appendChild(table); c.appendChild(pager);
     root.appendChild(c);
     lockedTop(root);
     root.appendChild(detail);
@@ -1367,7 +1381,9 @@
         dl(d, [
           ['Outpoint', j.outpoint], ['Service', j.code_hash], ['Kind', j.kind], ['Trigger', j.trigger],
           ['Tip', ckb(j.tip_shannons)], ['Tip rate (CKB/M cycles)', j.tip_rate], ['Cycles used', j.cycles == null ? '–' : j.cycles],
-          ['State', j.state], ['Result tx', j.result_tx || '–'], ['Result', j.result_hex || '–'], ['Error', j.error || '–'],
+          ['State', j.state], ['Waits for', j.waits_for || '–'], ['Result tx', j.result_tx || '–'],
+          ['Result', j.data_removed ? 'no longer stored' : (j.result_hex || '–')],
+          ['Result size', j.result_bytes == null ? '–' : j.result_bytes + ' bytes (the first 16384 are stored)'], ['Error', j.error || '–'],
           ['Limits', 'cycles ' + j.limits.max_cycles + ', memory ' + j.limits.max_memory_mb + ' MiB, wall ' + j.limits.max_wall_seconds + ' s'],
         ]);
         d.appendChild(el('h2', '', 'Timeline'));
@@ -1385,11 +1401,14 @@
     }
     function load() {
       Array.prototype.forEach.call(tabs.children, function (b, i) { b.className = 'btn' + (i === cur ? ' primary' : ''); });
-      api('/api/jobs').then(function (j) {
+      var tab = cur, from = before;
+      api('/api/jobs?states=' + JOB_TABS[cur][1].join(',') + (before == null ? '' : '&before=' + before)).then(function (j) {
+        if (tab !== cur || from !== before) return;
+        older = j.next;
+        prev.hidden = !newer.length; next.hidden = older == null;
         showNotRun(j.not_run || []);
         table.textContent = '';
-        var states = JOB_TABS[cur][1];
-        var list = j.jobs.filter(function (x) { return states.indexOf(x.state) >= 0; });
+        var list = j.jobs;
         if (!list.length) { table.appendChild(el('p', 'msg', 'No jobs.')); return; }
         var t = el('table'), h = el('tr');
         ['ID', 'Service', 'Kind', 'Trigger', 'Tip', 'Tip rate', 'Cycles', 'Result tx', 'Status'].forEach(function (x) { h.appendChild(el('th', '', x)); });
@@ -1427,7 +1446,7 @@
       }).catch(function () {});
       api('/api/earnings').then(function (e) {
         info.textContent = '';
-        dl(info, [['Runner wallet', ckb((e.wallet || {}).capacity_shannons)], ['Tips earned (verified on chain)', ckb(e.tips_shannons)], ['Fees paid', ckb(e.fees_shannons)]]);
+        dl(info, [['Runner wallet', ckb((e.wallet || {}).capacity_shannons)], ['Tips earned (confirmed)', ckb(e.tips_shannons)], ['Tips not confirmed yet', ckb(e.unconfirmed_shannons)], ['Fees paid', ckb(e.fees_shannons)]]);
         var days = {};
         e.settlements.forEach(function (x) {
           var d = new Date((x.t || 0) * 1000).toISOString().slice(0, 10);
