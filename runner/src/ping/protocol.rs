@@ -55,7 +55,7 @@ pub enum ChallengeStatus {
 
 /// `ClockSkew` when |now - issued_at| > FRESHNESS_SECS; otherwise answer, with the block known when height <= tip.
 pub fn challenge_status(tip: u64, height: u64, issued_at: i64, now: i64) -> ChallengeStatus {
-    if (now - issued_at).abs() > FRESHNESS_SECS {
+    if now.abs_diff(issued_at) > FRESHNESS_SECS as u64 {
         ChallengeStatus::ClockSkew
     } else {
         ChallengeStatus::Answer {
@@ -202,6 +202,20 @@ mod tests {
         assert!(verify(&public(&k), "msg", &high));
         // our own signature is low-S: s <= n/2, i.e. the first byte of s is < 0x80 or equal to n/2 prefix
         assert!(sig[66..68] <= *"7f");
+    }
+
+    #[test]
+    fn audit_p4_9_extreme_issued_at_rejected() {
+        let now = 1_800_000_000i64;
+        for far in [i64::MIN, i64::MAX, now.wrapping_sub(i64::MIN), -1, i64::MIN + 1] {
+            assert_eq!(challenge_status(1000, 900, far, now), ChallengeStatus::ClockSkew, "{far}");
+            assert_eq!(challenge_status(1000, 900, now, far), ChallengeStatus::ClockSkew, "{far}");
+        }
+        let ok = ChallengeStatus::Answer { block_known: true };
+        assert_eq!(challenge_status(1000, 900, now - 60, now), ok);
+        assert_eq!(challenge_status(1000, 900, now + 60, now), ok);
+        assert_eq!(challenge_status(1000, 900, now - 61, now), ChallengeStatus::ClockSkew);
+        assert_eq!(challenge_status(1000, 900, now + 61, now), ChallengeStatus::ClockSkew);
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod registry;
 mod renew;
 mod resources;
 mod run;
+mod server;
 mod runtime;
 mod service;
 mod storage;

@@ -674,14 +674,15 @@ pub async fn run(
     let app = web::router(state.clone());
     let mut srv_stop = stop_rx.clone();
     let h = tasks.spawn(async move {
-        if let Err(e) = axum::serve(
+        if let Err(e) = crate::server::serve_with_limits(
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-            .with_graceful_shutdown(async move {
+            app,
+            crate::server::ServerLimits::dashboard(),
+            async move {
                 let _ = srv_stop.changed().await;
-            })
-            .await
+            },
+        )
+        .await
         {
             tracing::error!("dashboard server failed: {e}");
         }
@@ -703,15 +704,15 @@ pub async fn run(
                 .await
                 .map_err(|e| format!("cannot listen on {pbind}: {e}"))?;
             tracing::info!("ping responder listening on {pbind}");
-            let app = ping::inbound::router(ping::inbound::Responder::new(state.clone()))
-                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let responder = ping::inbound::Responder::new(state.clone());
+            let limits = crate::server::ServerLimits::ping(responder.trusted());
+            let app = ping::inbound::router(responder);
             let mut st = stop_rx.clone();
             let h = tasks.spawn(async move {
-                let _ = axum::serve(l, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = st.changed().await;
-                    })
-                    .await;
+                let _ = crate::server::serve_with_limits(l, app, limits, async move {
+                    let _ = st.changed().await;
+                })
+                .await;
             });
             names.insert(h.id(), "ping responder");
         }

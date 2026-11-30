@@ -78,17 +78,28 @@ Every rejection has a JSON body `{"error": "<code>"}`.
 | Status | `error` | Reason |
 |---|---|---|
 | 400 | `bad_request` | malformed JSON / unknown fields / invalid nonce format |
-| 400 | `clock_skew` | `abs(now - issued_at) > 60` s; CSR logs a warning (at most once per 10 minutes) and shows it on the Network page |
+| 400 | `clock_skew` | `abs(now - issued_at) > 60` s (computed without overflow); CSR logs a warning (at most once per 10 minutes) and shows it on the Network page |
 | 403 | `bad_monitor_signature` | `monitor_sig` is invalid for every configured monitor key (after S normalisation) |
 | 404 / 405 | – | other route / method |
 | 409 | `replay` | nonce already answered within the last 10 minutes |
 | 413 | `too_large` | body larger than 4096 bytes |
-| 429 | `rate_limited` | more than 10 requests per minute from one client IP |
+| 403 | `inbound_off` | `ranking.join` is off or `ping_mode` is `outbound` (checked for each request) |
+| 429 | `rate_limited` | too many requests with a wrong signature from one client address, or too many valid challenges for one monitor key; the connection is closed after a 429 |
+| 408 | `request_timeout` | the request body did not arrive in time |
 | 503 | `node_unavailable` | the node tip, node info or `get_block_hash` is unavailable |
 
 A height above the node's tip is **not** a rejection: the answer carries an empty `block_hash_at_height`.
 
-**Rate limit:** 10 requests per rolling 60 s per client IP, counting every request regardless of outcome; the 11th gets `429`.
+**Order of checks and limits.** Size, format and time are checked first, then the signature. Rejected requests are
+not stored. A request with a **wrong signature** is charged to a small token bucket of the client address (burst 10,
+one more every 6 s; IPv6 addresses by /64; a fixed-size record, at most 4096 addresses, and a record is only dropped
+once it is full again, so a flood cannot reset its own limit). Malformed requests cost no allowance. **Valid**
+challenges are counted per monitor key (after the signature and replay checks: burst 30, one more every 2 s), so junk
+from a shared address (for example a reverse proxy) cannot block the monitor. After a `429` the connection is closed.
+The listener closes a connection whose headers or body do not arrive within 5 s, and allows 64 connections in total
+and 4 per address. Behind a reverse proxy, list the proxy in `ranking.trusted_proxies` (default empty): for a
+connection from such an address the client address is the last `X-Forwarded-For` entry that is not itself a trusted
+proxy, and the per-address connection limit does not apply to the proxy. `https://` needs such a proxy.
 A failed attempt (503) does not burn the nonce; a successful answer does, for 10 minutes.
 
 ## 5. Outbound flow (CSR → monitor)
@@ -184,7 +195,10 @@ A monitor without this endpoint answers 404; CSR treats that as "not supported y
 {"p2p_address": "/ip4/203.0.113.7/tcp/8115/p2p/Qm…", "…": "…"}
 ```
 
-A multiaddr `/ip4|ip6|dns4|dns6/<host>/tcp/<port>/p2p/<peer_id>`. CSR splits it into the peer ID and the
+A multiaddr `/ip4|ip6/<host>/tcp/<port>/p2p/<peer_id>`. Only **public IP addresses** are accepted: loopback, private,
+link-local, shared (100.64.0.0/10), multicast, unspecified, documentation, benchmarking and other reserved ranges are
+refused, IPv4 inside IPv6 is checked as IPv4, and DNS names (`dns4`, `dns6`) are refused, because a name could point
+elsewhere when the node resolves it. CSR splits it into the peer ID and the
 address without `/p2p/…` and, at start and every 6 h (`ranking.join` true), calls the node RPC
 `add_node(peer_id, address)` unless `get_peers` already lists that peer, so that a runner behind NAT
 connects out to the monitor's node and the monitor can check it among its own peers. A missing or

@@ -63,6 +63,9 @@ pub struct RankingCfg {
     /// Public URL of the ping listener (`https://host:port` or `http://host:port`, at most 128 bytes),
     /// written into the registry cell (`endpoint`) so that the monitor can call the runner; empty = none.
     pub public_endpoint: String,
+    /// Addresses of reverse proxies in front of the ping listener (empty = none). Only for connections from
+    /// these addresses the client address is taken from `X-Forwarded-For`.
+    pub trusted_proxies: Vec<String>,
 }
 
 fn check_monitor(name: &str, m: &MonitorCfg) -> Result<(), String> {
@@ -240,6 +243,7 @@ impl Default for RankingCfg {
             ping_mode: "inbound".into(),
             ping_bind: "0.0.0.0:8131".into(),
             public_endpoint: String::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -498,6 +502,14 @@ impl Config {
         for p in &self.dashboard.trusted_proxies {
             if p.parse::<std::net::IpAddr>().is_err() {
                 return Err(format!("dashboard.trusted_proxies: \"{}\" is not an IP address", p.chars().take(64).collect::<String>()));
+            }
+        }
+        if self.ranking.trusted_proxies.len() > 16 {
+            return Err("ranking.trusted_proxies has at most 16 entries".into());
+        }
+        for p in &self.ranking.trusted_proxies {
+            if p.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("ranking.trusted_proxies: \"{}\" is not an IP address", p.chars().take(64).collect::<String>()));
             }
         }
         one_of(

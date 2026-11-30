@@ -56,14 +56,15 @@ fn identity_proof_matches_the_shared_vector() {
 #[test]
 fn monitor_p2p_address_is_split() {
     assert_eq!(
-        parse_monitor_p2p("/ip4/203.0.113.7/tcp/8115/p2p/QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS"),
-        Some(("QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS".to_string(), "/ip4/203.0.113.7/tcp/8115".to_string()))
+        parse_monitor_p2p("/ip4/93.184.216.34/tcp/8115/p2p/QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS"),
+        Some(("QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS".to_string(), "/ip4/93.184.216.34/tcp/8115".to_string()))
     );
+    // DNS names are refused: only public IP addresses are passed to the node.
     assert_eq!(
-        parse_monitor_p2p("/dns4/node.example/tcp/8115/p2p/QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS").map(|x| x.1),
-        Some("/dns4/node.example/tcp/8115".to_string())
+        parse_monitor_p2p("/dns4/node.example/tcp/8115/p2p/QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS"),
+        None
     );
-    assert_eq!(parse_monitor_p2p("/ip4/203.0.113.7/tcp/8115"), None);
+    assert_eq!(parse_monitor_p2p("/ip4/93.184.216.34/tcp/8115"), None);
     assert_eq!(parse_monitor_p2p("http://x"), None);
     assert_eq!(parse_monitor_p2p(""), None);
 }

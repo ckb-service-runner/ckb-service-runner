@@ -206,7 +206,7 @@ async fn fetch(
         .await?
         .ok_or_else(|| "monitor has no /v1/network".to_string())?;
     let mut network: NetworkStats =
-        serde_json::from_value(net).map_err(|e| format!("bad /v1/network reply: {e}"))?;
+        serde_json::from_value(net).map_err(|_| "bad /v1/network reply: unexpected content".to_string())?;
     let parsed = match get(&http, &format!("{base}/v1/locations"), crate::network::MONITOR_LIMIT).await {
         Ok(Some(v)) => parse_locations(&v),
         _ => None,
@@ -219,8 +219,8 @@ async fn fetch(
             None => None,
             Some(v) => match serde_json::from_value::<NodeStats>(v) {
                 Ok(n) => Some(n),
-                Err(e) => {
-                    tracing::warn!("ignoring unparsable /v1/nodes reply: {e}");
+                Err(_) => {
+                    tracing::warn!("ignoring unparsable /v1/nodes reply");
                     None
                 }
             },
@@ -264,7 +264,7 @@ async fn refresh(state: &AppState) {
             cache.last_failure = None;
         }
         Err(e) => {
-            tracing::warn!("network stats refresh failed: {e}");
+            tracing::warn!("network stats refresh failed: {}", crate::logs::clean(&e, 300));
             cache.last_error = Some(e);
             cache.last_failure = Some((Instant::now(), key));
         }
@@ -378,7 +378,7 @@ pub async fn add_node_loop(state: std::sync::Arc<AppState>, mut stop: watch::Rec
         let mut wait = ADD_NODE_INTERVAL;
         for base in bases {
             if let Err(e) = add_monitor_node(&state, &http, &rpc, &own_id, &mut warned_addr, &base).await {
-                tracing::warn!("add_node ({base}): {e}");
+                tracing::warn!("add_node ({}): {}", crate::logs::clean(&base, 200), crate::logs::clean(&e, 300));
                 wait = ADD_NODE_RETRY;
             }
         }
@@ -405,7 +405,7 @@ async fn add_monitor_node(
     };
     let Some((peer_id, address)) = crate::identity::parse_monitor_p2p(addr) else {
         if !*warned_addr {
-            tracing::warn!("monitor {base} publishes an unusable p2p_address: {:?}", addr.chars().take(200).collect::<String>());
+            tracing::warn!("monitor {} publishes an unusable p2p_address: {:?}", crate::logs::clean(base, 200), crate::logs::clean(addr, 200));
             *warned_addr = true;
         }
         return Ok(());
@@ -447,6 +447,58 @@ async fn add_monitor_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ping::test_support::*;
+
+    #[tokio::test]
+    async fn audit_p4_6_add_node_public_addresses_only() {
+        let id = crate::identity::parse_p2p_key(&[7u8; 32]).unwrap().peer_id();
+        for (target, allowed) in [
+            ("/ip4/127.0.0.1/tcp/22", false),
+            ("/ip4/192.168.1.1/tcp/80", false),
+            ("/ip4/169.254.169.254/tcp/80", false),
+            ("/ip6/::1/tcp/6379", false),
+            ("/dns4/router.lan/tcp/443", false),
+            ("/ip6/::ffff:127.0.0.1/tcp/22", false),
+            ("/ip4/93.184.216.34/tcp/8115", true),
+            ("/ip6/2606:4700::1111/tcp/8115", true),
+        ] {
+            let full = format!("{target}/p2p/{id}");
+            let url = mock_monitor(move |_, _| (200, json!({"p2p_address": full})));
+            let calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let (c, ts) = (calls.clone(), crate::run::now() as u64 * 1000);
+            let node = mock(move |m, p| match m {
+                "add_node" => {
+                    c.lock().unwrap().push(p[1].to_string());
+                    Some(Value::Null)
+                }
+                _ => static_node(m, ts),
+            })
+            .await;
+            let tmp = crate::test_tmp();
+            let s = runner(tmp.path(), "outbound", &[(url, monitor_key(7).1)], &node).await;
+            let (_stop, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(add_node_loop(s, rx));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(calls.lock().unwrap().len(), allowed as usize, "{target}");
+        }
+        // Reserved ranges.
+        for a in [
+            "0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.1.1", "172.16.0.1",
+            "192.0.0.1", "192.0.2.1", "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.7", "224.0.0.1",
+            "240.0.0.1", "255.255.255.255",
+        ] {
+            assert!(!crate::identity::is_public_ip(a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "::", "::1", "fe80::1", "fc00::1", "ff02::1", "2001:db8::1", "2002::1", "::ffff:10.0.0.1", "::ffff:192.168.1.1",
+            "64:ff9b::1", "2001::1",
+        ] {
+            assert!(!crate::identity::is_public_ip(a.parse().unwrap()), "{a}");
+        }
+        for a in ["8.8.8.8", "100.63.0.1", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(crate::identity::is_public_ip(a.parse().unwrap()), "{a}");
+        }
+    }
 
     #[test]
     fn gate_is_parsed_from_the_summary() {

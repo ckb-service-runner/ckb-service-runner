@@ -417,7 +417,46 @@ pub fn identity_proof(
     })
 }
 
-/// "/ip4/…/tcp/8115/p2p/Qm…" (or /ip6, /dns4, /dns6) → (peer_id, address without /p2p/…)
+/// Whether `ip` is a public address the node may be asked to connect to: not loopback, private, link-local,
+/// shared (100.64.0.0/10), multicast, unspecified, documentation, benchmarking or otherwise reserved.
+/// IPv4 inside IPv6 is checked as IPv4.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..32).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // Only global unicast (2000::/3), without the special ranges inside it.
+            (s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x0200) // protocol assignments, Teredo, ORCHID
+                && !(s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                && s[0] != 0x2002 // 6to4
+                && (s[0] & 0xfff0) != 0x3ff0 // 3fff::/20 documentation
+        }
+    }
+}
+
+/// "/ip4/…/tcp/8115/p2p/Qm…" (or /ip6) → (peer_id, address without /p2p/…). Only public IP addresses are
+/// accepted; DNS names are refused (they could point somewhere else when the node resolves them).
 pub fn parse_monitor_p2p(multiaddr: &str) -> Option<(String, String)> {
     let (addr, peer_id) = multiaddr.trim().rsplit_once("/p2p/")?;
     let parts: Vec<&str> = addr.split('/').collect();
@@ -427,9 +466,8 @@ pub fn parse_monitor_p2p(multiaddr: &str) -> Option<(String, String)> {
     };
     let ok = empty.is_empty()
         && match proto {
-            "ip4" => host.parse::<std::net::Ipv4Addr>().is_ok(),
-            "ip6" => host.parse::<std::net::Ipv6Addr>().is_ok(),
-            "dns4" | "dns6" => !host.is_empty(),
+            "ip4" => host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| is_public_ip(a.into())),
+            "ip6" => host.parse::<std::net::Ipv6Addr>().is_ok_and(|a| is_public_ip(a.into())),
             _ => false,
         }
         && tcp == "tcp"
@@ -550,7 +588,7 @@ mod tests {
     #[test]
     fn monitor_p2p_rejects_bad_hosts() {
         let id = "QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS";
-        assert!(parse_monitor_p2p(&format!("/ip6/2001:db8::1/tcp/8115/p2p/{id}")).is_some());
+        assert!(parse_monitor_p2p(&format!("/ip6/2606:4700::1111/tcp/8115/p2p/{id}")).is_some());
         assert!(parse_monitor_p2p(&format!("/ip4/999.1.1.1/tcp/8115/p2p/{id}")).is_none());
         assert!(parse_monitor_p2p(&format!("/ip4/1.2.3.4/udp/8115/p2p/{id}")).is_none());
         assert!(parse_monitor_p2p("/ip4/1.2.3.4/tcp/8115/p2p/Qmshort").is_none());

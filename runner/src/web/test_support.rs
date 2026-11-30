@@ -20,11 +20,11 @@ pub fn serve(dir: &std::path::Path, ip: &str, edit: impl FnOnce(&mut Config)) ->
     cfg.save(&dir.join("csr.toml")).unwrap();
     let state = crate::testnode::make_state(dir, cfg);
     state.bound_addr.set(l.local_addr().unwrap()).unwrap();
-    let app = crate::web::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let app = crate::web::router(state.clone());
     std::thread::spawn(move || {
         crate::runtime().block_on(async move {
             let l = tokio::net::TcpListener::from_std(l).unwrap();
-            axum::serve(l, app).await.unwrap()
+            crate::server::serve_with_limits(l, app, crate::server::ServerLimits { total: 4000, per_addr: 4000, ..crate::server::ServerLimits::dashboard() }, std::future::pending()).await.unwrap()
         })
     });
     Some((state, bind))

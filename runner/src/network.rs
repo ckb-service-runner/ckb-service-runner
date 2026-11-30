@@ -109,7 +109,7 @@ pub async fn read_json_limited<T: serde::de::DeserializeOwned>(
     limit: usize,
 ) -> Result<T, String> {
     let body = read_body_limited(resp, limit).await?;
-    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON answer: {e}"))
+    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON answer (line {}, column {})", e.line(), e.column()))
 }
 
 /// Switched on by the release that deploys mainnet (decision D5 B).

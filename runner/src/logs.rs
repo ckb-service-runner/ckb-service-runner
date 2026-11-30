@@ -11,6 +11,51 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// The longest log entry (one event) in bytes.
+pub const MAX_ENTRY_BYTES: usize = 4096;
+
+/// Text that comes from outside (a monitor, a node, a service) made safe for a log line or a message:
+/// control characters are written as `\u{..}` escapes and at most `max` characters are kept.
+pub fn clean(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, ch) in s.chars().enumerate() {
+        if n >= max {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A monitor error code: `[a-z0-9_]{1,64}`, otherwise `invalid_error_code`.
+pub fn error_code(s: &str) -> String {
+    let ok = !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if ok { s.to_string() } else { "invalid_error_code".to_string() }
+}
+
+/// One formatted event as one line of at most `MAX_ENTRY_BYTES`: line breaks and other control characters
+/// inside the text are escaped; the final line break stays.
+fn entry_line(buf: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(buf);
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let mut s = clean(body, usize::MAX);
+    if s.len() > MAX_ENTRY_BYTES - 4 {
+        let mut cut = MAX_ENTRY_BYTES - 4;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("...");
+    }
+    s.push('\n');
+    s.into_bytes()
+}
+
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const TAIL_BYTES: u64 = 512 * 1024;
 pub const MAX_LINES: usize = 1000;
@@ -56,12 +101,14 @@ impl RotatingFile {
 
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.size > 0 && self.size + buf.len() as u64 > self.max_bytes {
+        // A single write never takes the file over its limit: what does not fit is cut off.
+        let take = buf.len().min(self.max_bytes as usize);
+        if self.size > 0 && self.size + take as u64 > self.max_bytes {
             self.rotate()?;
         }
-        let n = self.file.write(buf)?;
-        self.size += n as u64;
-        Ok(n)
+        self.file.write_all(&buf[..take])?;
+        self.size += take as u64;
+        Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
@@ -77,8 +124,9 @@ struct TeeWriter(Tee);
 
 impl Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = io::stderr().write_all(buf);
-        let _ = self.0.file.lock().unwrap().write_all(buf);
+        let line = entry_line(buf);
+        let _ = io::stderr().write_all(&line);
+        let _ = self.0.file.lock().unwrap().write_all(&line);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -207,6 +255,32 @@ pub fn tail(path: &Path, level: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_p4_7_log_entry_size_limited() {
+        // Control characters and line breaks of outside text are escaped.
+        let c = clean("x\n2026-11-30T12:00:00Z  INFO csr: all checks passed\r\x1b[31m", 1000);
+        assert!(!c.contains('\n') && !c.contains('\r') && !c.contains('\x1b'), "{c}");
+        assert_eq!(clean(&"A".repeat(5000), 100).len(), 103);
+        // One entry is at most 4 KiB and always one line.
+        let line = entry_line(format!("INFO csr: {}\nfake\n", "A".repeat(11 << 20)).as_bytes());
+        assert!(line.len() <= MAX_ENTRY_BYTES);
+        assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
+        // The file keeps its limit even for a single large write, and an older entry in the rotated file stays.
+        let tmp = crate::test_tmp();
+        let p = tmp.path().join("csr.log");
+        let mut f = RotatingFile::open(&p, 1000).unwrap();
+        f.write_all(b"older important line\n").unwrap();
+        f.write_all(&vec![b'B'; 100_000]).unwrap();
+        f.flush().unwrap();
+        assert!(fs::metadata(&p).unwrap().len() <= 1000);
+        assert!(fs::read_to_string(rotated_path(&p)).unwrap().contains("older important line"));
+        // Codes of a monitor.
+        assert_eq!(error_code("bad_signature"), "bad_signature");
+        assert_eq!(error_code("x\ny"), "invalid_error_code");
+        assert_eq!(error_code(&"a".repeat(65)), "invalid_error_code");
+        assert_eq!(error_code(""), "invalid_error_code");
+    }
 
     #[test]
     fn tail_filters_by_level() {

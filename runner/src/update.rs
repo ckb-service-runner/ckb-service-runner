@@ -28,6 +28,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_RELEASE_JSON: usize = 1 << 20;
 const MAX_ASSET: usize = 64 << 20;
+/// `SHA256SUMS` and its signature are small; both are downloaded and checked before the program.
+const MAX_SUMS: usize = 64 << 10;
+const MAX_SIG: usize = 1024;
 const MAX_REDIRECTS: usize = 5;
 pub const CACHE_TTL: Duration = Duration::from_secs(3600);
 /// Cache of a check asked for by hand: short, but repeated clicks do not hit GitHub's rate limit.
@@ -160,17 +163,14 @@ pub fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client: {e}"))
 }
 
-/// GETs `url` (which must pass `download_host_allowed`) and reads at most `max` bytes.
-async fn fetch(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> {
+/// GETs `url` (which must pass `download_host_allowed`); the answer must be a success.
+async fn get_ok(http: &reqwest::Client, url: &str, max: usize) -> Result<reqwest::Response, String> {
     if !download_host_allowed(url) {
         return Err(format!("refusing to download from {url}"));
     }
-    let mut r = http
+    let r = http
         .get(url)
-        .header(
-            "Accept",
-            "application/vnd.github+json, application/octet-stream",
-        )
+        .header("Accept", "application/vnd.github+json, application/octet-stream")
         .send()
         .await
         .map_err(|e| format!("{url}: {e}"))?;
@@ -180,14 +180,55 @@ async fn fetch(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>,
     if r.content_length().is_some_and(|n| n > max as u64) {
         return Err(format!("{url}: larger than {max} bytes"));
     }
+    Ok(r)
+}
+
+/// Reads at most `max` bytes of an answer.
+async fn read_limited(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(|e| format!("{url}: {e}"))? {
-        if body.len() + chunk.len() > max {
-            return Err(format!("{url}: larger than {max} bytes"));
+    while let Some(chunk) = r.chunk().await.map_err(|e| format!("download: {e}"))? {
+        if body.len().checked_add(chunk.len()).is_none_or(|n| n > max) {
+            return Err(format!("download: larger than {max} bytes"));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// GETs `url` and reads at most `max` bytes.
+async fn fetch(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> {
+    read_limited(get_ok(http, url, max).await?, max).await
+}
+
+/// Streams an answer of at most `max` bytes into a new private file at `path` and returns the SHA-256 of
+/// what was written. The file is removed again on any error.
+async fn stream_to_file(mut r: reqwest::Response, path: &Path, max: usize) -> Result<[u8; 32], String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0usize;
+    let res: Result<(), String> = async {
+        while let Some(chunk) = r.chunk().await.map_err(|e| format!("download: {e}"))? {
+            total = total.checked_add(chunk.len()).filter(|n| *n <= max).ok_or_else(|| format!("download: larger than {max} bytes"))?;
+            hasher.update(&chunk);
+            f.write_all(&chunk).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        f.flush().map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+    .await;
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// The latest release as GitHub reports it.
@@ -351,12 +392,29 @@ async fn stage_release(rel: &Release, dir: &Path) -> Result<Value, String> {
             .ok_or_else(|| format!("release {} has no asset {name}", rel.tag))
     };
     let http = http_client(DOWNLOAD_TIMEOUT)?;
-    let binary = fetch(&http, &url_of(&asset)?, MAX_ASSET).await?;
-    let sums = fetch(&http, &url_of("SHA256SUMS")?, MAX_ASSET).await?;
-    let sig_raw = fetch(&http, &url_of("SHA256SUMS.sig")?, MAX_ASSET).await?;
+    // The two small files first; the signature is checked before the program is downloaded.
+    let sums = fetch(&http, &url_of("SHA256SUMS")?, MAX_SUMS).await?;
+    let sig_raw = fetch(&http, &url_of("SHA256SUMS.sig")?, MAX_SIG).await?;
     let sig = parse_sig(&sig_raw)?;
-    check_staged(&binary, &asset, &sums, &sig, &RELEASE_PUBKEY)?;
-    write_staged(dir, &version, &asset, &binary, &sums, &sig_raw)?;
+    if RELEASE_PUBKEY == [0u8; 32] {
+        return Err(NO_KEY.into());
+    }
+    if !verify_release(&sums, &sig, &RELEASE_PUBKEY) {
+        return Err("SHA256SUMS: the signature does not match the release key".into());
+    }
+    let sums_text = std::str::from_utf8(&sums).map_err(|_| "SHA256SUMS is not UTF-8".to_string())?;
+    let want = sha256_for(sums_text, &asset).ok_or_else(|| format!("SHA256SUMS lists no {asset}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let part = dir.join("csr.new.part");
+    let _ = std::fs::remove_file(&part);
+    let got = stream_to_file(get_ok(&http, &url_of(&asset)?, MAX_ASSET).await?, &part, MAX_ASSET).await?;
+    if got != want {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{asset}: SHA-256 does not match SHA256SUMS"));
+    }
+    finish_staged(dir, &version, &asset, &part, &sums, &sig_raw).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
     tracing::info!("update {version} staged in {}", dir.display());
     Ok(json!({
         "staged": true,
@@ -383,6 +441,22 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = mode;
     std::fs::rename(&tmp, path).map_err(err)
+}
+
+/// Moves the checked program from its private temporary file into place and writes the other staged files.
+fn finish_staged(dir: &Path, version: &str, asset: &str, part: &Path, sums: &[u8], sig: &[u8]) -> Result<(), String> {
+    let _ = std::fs::remove_file(dir.join("ready.json"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot write {}: {e}", part.display()))?;
+    }
+    std::fs::rename(part, dir.join("csr.new")).map_err(|e| format!("cannot write csr.new: {e}"))?;
+    write_file(&dir.join("SHA256SUMS"), sums, 0o644)?;
+    write_file(&dir.join("SHA256SUMS.sig"), sig, 0o644)?;
+    let ready = json!({"version": version, "asset": asset}).to_string();
+    write_file(&dir.join("ready.json"), ready.as_bytes(), 0o644)
 }
 
 /// Writes the staged files; `ready.json` last, as it triggers the installer.
@@ -461,6 +535,54 @@ pub async fn background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve_bytes(n: usize) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4096];
+                    let _ = c.read(&mut b).await;
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").await;
+                    let _ = c.write_all(&vec![b'x'; n]).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn audit_p4_11_sums_and_signature_small_limits() {
+        assert_eq!((MAX_SUMS, MAX_SIG), (64 * 1024, 1024));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |u: String| {
+            let http = http.clone();
+            async move { http.get(u).send().await.unwrap() }
+        };
+        // SHA256SUMS: exactly 64 KiB passes, one byte more does not; the signature has 1 KiB.
+        let ok = read_limited(get(serve_bytes(MAX_SUMS).await).await, MAX_SUMS).await.unwrap();
+        assert_eq!(ok.len(), MAX_SUMS);
+        assert!(read_limited(get(serve_bytes(MAX_SUMS + 1).await).await, MAX_SUMS).await.is_err());
+        assert!(read_limited(get(serve_bytes(MAX_SIG + 1).await).await, MAX_SIG).await.is_err());
+        // A bad signature stops before any program is requested: a wrong signature never verifies.
+        assert!(!verify_release(b"sums", &[1; 64], &RELEASE_PUBKEY));
+        // The program is streamed to a private file with a size limit and hashed on the way.
+        let tmp = crate::test_tmp();
+        let part = tmp.path().join("csr.new.part");
+        let h = stream_to_file(get(serve_bytes(100_000).await).await, &part, 200_000).await.unwrap();
+        assert_eq!(h, <[u8; 32]>::from(Sha256::digest(vec![b'x'; 100_000])));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&part).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_file(&part).unwrap();
+        assert!(stream_to_file(get(serve_bytes(100_000).await).await, &part, 50_000).await.is_err());
+        assert!(!part.exists(), "a partial file is removed");
+    }
 
     #[test]
     fn sig_file_formats() {

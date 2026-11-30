@@ -261,9 +261,10 @@ pub async fn request(
         .await
         .unwrap_or(Value::Null);
     if status.as_u16() != 200 {
-        let err = body.get("error").and_then(Value::as_str).unwrap_or("");
-        let reason = body.get("reason").and_then(Value::as_str);
-        return Err(explain_error(status.as_u16(), err, reason));
+        // Codes of the monitor are checked before they are shown.
+        let err = body.get("error").and_then(Value::as_str).map(crate::logs::error_code).unwrap_or_default();
+        let reason = body.get("reason").and_then(Value::as_str).map(crate::logs::error_code);
+        return Err(explain_error(status.as_u16(), &err, reason.as_deref()));
     }
 
     check(

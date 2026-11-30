@@ -126,7 +126,43 @@ fn comparable(mut v: Value) -> String {
     v.to_string()
 }
 
+/// Event streams open now: per session and in total (a stream keeps its connection open for a long time).
+const STREAMS_PER_SESSION: usize = 4;
+const STREAMS_TOTAL: usize = 32;
+static STREAMS: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> = std::sync::Mutex::new(None);
+
+struct StreamSlot(String);
+
+impl StreamSlot {
+    fn take(session: &str) -> Option<StreamSlot> {
+        let mut g = STREAMS.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        let total: usize = m.values().sum();
+        let n = m.get(session).copied().unwrap_or(0);
+        if total >= STREAMS_TOTAL || n >= STREAMS_PER_SESSION {
+            return None;
+        }
+        *m.entry(session.to_string()).or_insert(0) += 1;
+        Some(StreamSlot(session.to_string()))
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut g = STREAMS.lock().unwrap();
+        if let Some(m) = g.as_mut() {
+            if let Some(n) = m.get_mut(&self.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
 struct Sse1 {
+    _slot: StreamSlot,
     s: Arc<AppState>,
     /// The session id of the request (when a password is set).
     id: Option<String>,
@@ -137,14 +173,18 @@ struct Sse1 {
 /// The status stream (server-sent events on a plain `fetch`, so that the page can send its token). It needs the
 /// token like every other request, and the session is checked again before each event: the stream ends when
 /// the session has ended.
-pub async fn events(State(s): St, headers: HeaderMap) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub async fn events(State(s): St, headers: HeaderMap) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let id = if s.password_required() {
         let name = super::auth::cookie_name(&s.config.read().unwrap().network);
         super::auth::cookie_value(&headers, name)
     } else {
         None
     };
+    let Some(slot) = StreamSlot::take(id.as_deref().unwrap_or("")) else {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    };
     let st = Sse1 {
+        _slot: slot,
         s,
         id,
         last: None,
@@ -175,7 +215,7 @@ pub async fn events(State(s): St, headers: HeaderMap) -> Sse<impl Stream<Item = 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]
