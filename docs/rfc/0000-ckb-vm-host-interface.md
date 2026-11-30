@@ -58,8 +58,8 @@ Calls that write a buffer follow CKB's partial loading: `len_ptr` points to a u6
 | 7003 | `chain_read(kind, key, addr, len_ptr, offset)` | reads from the node; job runs only, 2 in local mode |
 | 7004 | `cells_query(script, script_len, script_type, addr, len_ptr, offset)` | indexer query; job runs only, 2 in local mode |
 | 7010 | `kv_get(key, key_len, addr, len_ptr, offset)` | 0, or 1 missing; 12 for an empty key or one over 256 B |
-| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key |
-| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing |
+| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key; 13 a `delete_on_consume` rule for this key was applied before the key existed |
+| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing; also drops the key's rules and consumed marker |
 | 7013 | `kv_mark_secret(key, key_len)` | entry is excluded from any export or backup; 0 / 1 missing |
 | 7014 | `delete_on_consume(key, key_len, outpoint)` | `outpoint` is 36 bytes (tx hash ‖ index u32 LE); the entry is deleted when that out point is consumed, even if the service is disabled; the key need not exist yet |
 | 7020 | `sign(msg32, sig_out64)` | see below |

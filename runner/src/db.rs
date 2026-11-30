@@ -133,6 +133,25 @@ impl ServiceRow {
     }
 }
 
+/// Who watches a cell (`consumed.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Watch {
+    /// A job that waits for the cell.
+    Job = 0,
+    /// A `delete_on_consume` rule.
+    Rule = 1,
+}
+
+/// The committed transaction that spent a watched cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spend {
+    pub tx_hash: String,
+    pub block: u64,
+    pub block_hash: String,
+    /// It was `runtime.confirmations` deep.
+    pub is_final: bool,
+}
+
 /// One manifest cell of the on-chain catalog (`catalog.rs`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogRow {
@@ -437,9 +456,16 @@ impl Db {
                  reason TEXT,
                  seen_block INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS watched_cells (
-                 outpoint TEXT PRIMARY KEY,
-                 dead_block INTEGER NOT NULL
+             -- Earlier versions kept spent cells here without their spending transaction.
+             DROP TABLE IF EXISTS watched_cells;
+             CREATE TABLE IF NOT EXISTS cell_spends (
+                 watch INTEGER NOT NULL,
+                 outpoint TEXT NOT NULL,
+                 tx_hash TEXT NOT NULL,
+                 block INTEGER NOT NULL,
+                 block_hash TEXT NOT NULL,
+                 final INTEGER NOT NULL,
+                 PRIMARY KEY (watch, outpoint)
              );
              CREATE TABLE IF NOT EXISTS job_runs (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -859,55 +885,73 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Watched cells seen consumed: `0x<tx hash>:<index>` to the block it was found dead.
-    pub fn watched_dead_blocks(&self) -> Result<std::collections::HashMap<String, u64>, String> {
+    /// The stored spends of watched cells (or of one), by `0x<tx hash>:<index>`.
+    fn spends(
+        &self,
+        watch: Watch,
+        outpoint: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Spend>, String> {
         let c = self.conn.lock().unwrap();
         let mut st = c
-            .prepare("SELECT outpoint, dead_block FROM watched_cells")
+            .prepare(
+                "SELECT outpoint, tx_hash, block, block_hash, final FROM cell_spends
+                 WHERE watch = ?1 AND (?2 IS NULL OR outpoint = ?2)",
+            )
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+            .query_map(params![watch as i64, outpoint], |r| {
+                let spend = Spend {
+                    tx_hash: r.get(1)?,
+                    block: r.get::<_, i64>(2)? as u64,
+                    block_hash: r.get(3)?,
+                    is_final: r.get(4)?,
+                };
+                Ok((r.get::<_, String>(0)?, spend))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
-    /// The watched cells seen consumed, as raw out points.
+    /// The stored spend of a watched cell.
+    pub fn spend(&self, watch: Watch, outpoint: &str) -> Result<Option<Spend>, String> {
+        Ok(self.spends(watch, Some(outpoint))?.remove(outpoint))
+    }
+
+    /// Stores how a watched cell was spent; `None` if it was not.
+    pub fn set_spend(&self, watch: Watch, outpoint: &str, spend: Option<&Spend>) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        match spend {
+            Some(s) => c.execute(
+                "INSERT OR REPLACE INTO cell_spends (watch, outpoint, tx_hash, block, block_hash, final)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![watch as i64, outpoint, s.tx_hash, s.block as i64, s.block_hash, s.is_final],
+            ),
+            None => c.execute(
+                "DELETE FROM cell_spends WHERE watch = ?1 AND outpoint = ?2",
+                params![watch as i64, outpoint],
+            ),
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// The cells watched by jobs whose spend is final, as raw out points.
     pub fn watched_dead(&self) -> Result<std::collections::HashSet<[u8; 36]>, String> {
-        Ok(self
-            .watched_dead_blocks()?
-            .keys()
-            .filter_map(|k| crate::jobs::outpoint_bytes(k))
-            .collect())
+        let spends = self.spends(Watch::Job, None)?.into_iter().filter(|(_, s)| s.is_final);
+        Ok(spends.filter_map(|(k, _)| crate::jobs::outpoint_bytes(&k)).collect())
     }
 
-    pub fn mark_watched_dead(&self, outpoint: &str, block: u64) -> Result<(), String> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR IGNORE INTO watched_cells (outpoint, dead_block) VALUES (?1, ?2)",
-                params![outpoint, block as i64],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    /// Removes rows no job cell watches any more that were found dead before `before_block`.
-    pub fn forget_watched(
+    /// Removes the spends of cells that are not in `keep` and were spent before `before_block`.
+    pub fn forget_spends(
         &self,
+        watch: Watch,
         keep: &std::collections::HashSet<String>,
         before_block: u64,
     ) -> Result<(), String> {
-        let stale: Vec<String> = self
-            .watched_dead_blocks()?
-            .into_iter()
-            .filter(|(k, b)| !keep.contains(k) && *b < before_block)
-            .map(|(k, _)| k)
-            .collect();
-        let c = self.conn.lock().unwrap();
-        for k in stale {
-            c.execute("DELETE FROM watched_cells WHERE outpoint = ?1", params![k])
-                .map_err(|e| e.to_string())?;
+        for (k, s) in self.spends(watch, None)? {
+            if !keep.contains(&k) && s.block < before_block {
+                self.set_spend(watch, &k, None)?;
+            }
         }
         Ok(())
     }

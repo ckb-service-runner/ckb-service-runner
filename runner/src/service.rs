@@ -53,6 +53,13 @@ pub fn storage_root(cfg: &Config, data_root: &Path) -> std::path::PathBuf {
     data_root.join(&cfg.network).join(&cfg.storage.path)
 }
 
+/// `storage::start` for commands. It takes the locks, so `csr run` can be running at the same time.
+fn start_storage(root: &Path) {
+    for e in storage::start(root) {
+        eprintln!("storage: {e}");
+    }
+}
+
 /// `csr storage simulate-consumed`: applies the `delete_on_consume` rules for an outpoint.
 pub fn simulate_consumed(cfg: &Config, data_root: &Path, outpoint: &str) -> Result<usize, String> {
     let (hash, index) = outpoint
@@ -70,6 +77,7 @@ pub fn simulate_consumed(cfg: &Config, data_root: &Path, outpoint: &str) -> Resu
     let identity = Identity::load_or_create(&net_dir)?;
     let root = storage_root(cfg, data_root);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    start_storage(&root);
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -108,6 +116,7 @@ pub fn run_local(
         service.manifest.args,
         payload,
     );
+    start_storage(&storage_root(cfg, data_root));
     let store = Store::new(
         &storage_root(cfg, data_root),
         &hex::encode(code_hash),

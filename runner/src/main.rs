@@ -5,6 +5,7 @@ mod catalog;
 mod chain;
 mod config;
 mod consent;
+mod consumed;
 mod db;
 mod failure;
 mod identity;

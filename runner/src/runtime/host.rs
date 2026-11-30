@@ -48,6 +48,8 @@ pub const SVC_NOT_SUPPORTED: u64 = 2;
 pub const SVC_QUOTA_EXCEEDED: u64 = 10;
 pub const SVC_TOO_LARGE: u64 = 11;
 pub const SVC_INVALID_ARGUMENT: u64 = 12;
+/// `kv_put`: a `delete_on_consume` rule for this key was applied before the key existed.
+pub const SVC_CONSUMED: u64 = 13;
 
 /// Tags carried in `Error::External` to stop a run with a specific status.
 pub const STOP_RESULT_TOO_LARGE: &str = "csr:result_too_large";
@@ -494,14 +496,15 @@ impl Host {
                 if !charge_write(m, &mut st.storage_writes)? {
                     return Ok(SVC_QUOTA_EXCEEDED);
                 }
-                // The old value is read too.
-                charge(m, store.value_len(&key))?;
+                // The old value and the rules file are read too.
+                charge(m, store.value_len(&key).saturating_add(store.rules_len()))?;
                 let val = read_mem(m, a2, a3)?;
                 match store.put(&key, &val).map_err(storage_error)? {
                     Put::Ok => SVC_OK,
                     Put::QuotaExceeded => SVC_QUOTA_EXCEEDED,
                     Put::TooLarge => SVC_TOO_LARGE,
                     Put::InvalidArgument => SVC_INVALID_ARGUMENT,
+                    Put::Consumed => SVC_CONSUMED,
                 }
             }
             // kv_delete(key, key_len)

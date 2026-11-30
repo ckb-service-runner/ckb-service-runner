@@ -1090,7 +1090,12 @@
           var cu = CSRSvc.explorerTxUrl(links().explorer, s.outpoint || (item && item.code_cell));
           if (cu) { var cd = el('div', 'note'); cd.appendChild(extLink('Code cell in explorer', cu)); ch.appendChild(cd); }
           r.appendChild(ch);
-          var st = el('td'); st.appendChild(pill(s.status)); r.appendChild(st);
+          var st = el('td'); st.appendChild(pill(s.status));
+          if (s.storage_error) {
+            st.appendChild(chip('Storage error', 'warn'));
+            st.appendChild(el('div', 'note', 'The deletion rules cannot be read (' + s.storage_error + '). They are not applied, and no jobs of this service are run. Stop CSR, then restore rules.bin of this service from a backup, or move it away and accept that its rules are lost.'));
+          }
+          r.appendChild(st);
           [s.storage_bytes + ' B', s.jobs, s.earned_shannons].forEach(function (x) { r.appendChild(el('td', '', String(x))); });
           var a = el('td');
           var dr = el('tr', 'svc-detail'); dr.hidden = true;
@@ -1325,6 +1330,7 @@
     payload_too_large: 'Payload too large', underfunded: 'Underfunded', trigger_not_due: 'Trigger not due yet',
     above_max_cycles: 'Above the cycle limit', below_min_rate: 'Below the minimum tip rate',
     service_failing: 'Skipped: too many failed runs of this service', waiting_for_cell: 'Waits for a cell to be spent',
+    storage_unreadable: 'The deletion rules of this service cannot be read (see Services)',
     not_verified: 'The job cell could not be verified', refund_lock_unknown: 'Refund lock not found',
     fee_above_limit: 'Its fee limit is too low', check_failed: 'The node gave no answer, checked again later',
     runner_not_ready: 'This runner cannot settle jobs now (registration, attestation or wallet)'

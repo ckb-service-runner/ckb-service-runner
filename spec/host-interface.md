@@ -16,7 +16,7 @@ small the buffer or the `offset` part is. The charge comes before the work when 
 | Call | Charged in addition to 500 cycles and the key or arguments read |
 |---|---|
 | `kv_get` | the full stored value, before it is read (copying it is included) |
-| `kv_put` | 100,000 (`STORAGE_WRITE_CYCLES`), the old value, the key and the new value |
+| `kv_put` | 100,000 (`STORAGE_WRITE_CYCLES`), the old value, the size of the service's rules file, the key and the new value |
 | `kv_mark_secret` | 100,000, and twice the stored value (read and written) |
 | `kv_delete`, `delete_on_consume` | 100,000, and the size of the service's rules file |
 | `load_cell_by_field` (data hash) | the full cell data at the first load; the hash is computed once per cell |
@@ -50,6 +50,7 @@ Read a large value with one call, not in many small parts: each `kv_get` or `cha
 | 10 | quota exceeded, or no storage writes left in this run |
 | 11 | too large |
 | 12 | invalid argument |
+| 13 | consumed: a `delete_on_consume` rule for this key was applied before the key existed (`kv_put` only) |
 
 Buffer-out calls follow CKB's partial loading: `len_ptr` points to a u64 holding the buffer size on
 entry and the full data length on return; at most `size` bytes starting at `offset` are written.
@@ -63,10 +64,10 @@ entry and the full data length on return; at most `size` bytes starting at `offs
 | 7003 | `chain_read(kind, key, addr, len_ptr, offset)` | reads from the node (job runs only; 2 in local mode), see below |
 | 7004 | `cells_query(script, script_len, script_type, addr, len_ptr, offset)` | indexer query (job runs only; 2 in local mode), see below |
 | 7010 | `kv_get(key, key_len, addr, len_ptr, offset)` | 0, or 1 missing; 12 for an empty key or one over 256 B |
-| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key |
-| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing |
+| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key; 13 consumed (see [Deletion rules](#deletion-rules)) |
+| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing; also drops the rules and the consumed marker of the key |
 | 7013 | `kv_mark_secret(key, key_len)` | entry is excluded from any export/backup; 0 / 1 missing |
-| 7014 | `delete_on_consume(key, key_len, outpoint)` | `outpoint` = 36 bytes (tx hash ‖ index u32 LE); the entry is deleted when that outpoint is consumed, even if the service is disabled. The key need not exist yet |
+| 7014 | `delete_on_consume(key, key_len, outpoint)` | `outpoint` = 36 bytes (tx hash ‖ index u32 LE); the entry is deleted when that outpoint is consumed, even if the service is disabled. The key need not exist yet, but store it first (see [Deletion rules](#deletion-rules)) |
 | 7020 | `sign(msg32, sig_out64)` | see below |
 | 7030 | `tx_skeleton_put(addr, len)` | stores the transaction skeleton (see below); the last call wins |
 | 7031 | `result_put(addr, len)` | result bytes; more than **65,536** bytes stops the run with `result_too_large` |
@@ -161,13 +162,52 @@ format version 2: the service key is `HMAC-SHA256(storage.key, "csr-storage-serv
 entry is a file named `HMAC-SHA256(service key, "csr-storage-name-v2" ‖ key)` holding
 `nonce(12) ‖ ChaCha20-Poly1305(secret flag ‖ key_len u16 LE ‖ key ‖ value)` sealed with the service key
 (random nonce per write, AAD `"v2:" ‖ code_hash hex ‖ ":" ‖ file name`, atomic temp-file + rename), so an
-entry cannot be copied into another service. `csr run` migrates version 1 data at start. Quotas
-(`storage.per_service_quota_mb`, `storage.total_quota_mb`) count plaintext key + value bytes and the
-rules. `delete_on_consume` rules are kept encrypted in `rules.bin` (at most 256 rules per service; more
-return `SVC_QUOTA_EXCEEDED`, as does a rule that no longer fits the quota; rules count in the quota; deleting a key drops its rules); `csr run` checks the out points of all rules with `get_live_cell` on every new block and deletes the
-entries of consumed cells (`dead`, or `unknown` with a committed creating transaction), also for disabled services; node errors keep the rules. `csr storage simulate-consumed
---outpoint 0x<64 hex>:<index>` stays as a manual tool that applies them. Deletions are appended as `time service outpoint` (never content) to
-`service_data/deletions.log`.
+entry cannot be copied into another service. `csr run` migrates version 1 data at start.
+
+**Quotas.** `storage.per_service_quota_mb` and `storage.total_quota_mb` count each file, also `rules.bin`, as its size
+**rounded up to 4 KiB**. A service can have at most **10,000** entries, all services together **100,000**. A
+`kv_put` or rule that needs more than that returns 10. A service above a limit can still read and delete, and
+replace an entry without using more space. The used space is kept in `service_data/index.json`; `csr run`,
+`csr service run-local` and `csr storage simulate-consumed` build it again from the files when they start, and
+remove temporary files that an interrupted write left behind.
+
+**Locks.** Each change holds the lock of its service (a mutex and an OS lock on `storage.lock` in the service's
+folder) from the first read to the last write, so several processes can use the storage at the same time. The lock
+of the index (`service_data/index.lock`) is only taken after it. The lock files are never renamed or deleted: do
+not remove them while CSR runs. On Unix the folder is synced after renames and deletions.
+
+### Deletion rules
+
+`delete_on_consume` rules are kept encrypted in `rules.bin`. A service can have at most **256** rules and consumed
+markers together; one more rule returns 10. Deleting a key with `kv_delete` drops its rules and its marker. Rules
+do not expire, and they also apply to disabled services.
+
+**Safe order:** first `kv_put`, then `delete_on_consume`, both in the **same run**. If a rule is applied while its
+key does not exist, the runner stores a **consumed marker** for the key. After that, `kv_put` to this key returns 13
+and stores nothing, until the service calls `kv_delete` for the key. The key then has no rule: register it again
+after storing a new value. A key whose entry was deleted by a rule gets no marker and can be written again.
+
+**When a rule is applied.** For each new block, `csr run` checks at most 64 out points; services, and the out points
+of each service, take turns. An out point that stays unknown is checked less often (up to 100 blocks apart). One
+that cannot exist, because its transaction has no such output, is checked once per start. An entry is deleted only
+if all of this is true, and it is all checked again directly before the deletion:
+
+1. The node is Synced on the right chain, according to the R2 guard and to the connection used for the check.
+2. The cell is not live, and the transaction that spent it is known. The runner computes its hash itself and finds
+   the out point in its inputs. `dead` or `unknown` alone is not enough. The search needs the node's indexer.
+3. That transaction is `runtime.confirmations` (default 24) blocks deep, and its block is on the main chain.
+
+The block is stored when the spend is first seen. If the cell is live again, or the transaction is in another block,
+the count starts again. Any error keeps the rule. So a secret stays on the disk for at least this many blocks after
+the spend. The hashes of the block headers are not checked: the runner still relies on its own node for the blocks.
+
+**Unreadable rules.** If `rules.bin` of a service cannot be read, its rules are not applied, its values cannot be
+changed, and its jobs are not run (`storage_unreadable`); the Services page and the log show the error. Other
+services are not affected, and CSR never replaces the file. The operator decides: stop CSR, then either restore
+`rules.bin` from a backup, or move it away and accept that its rules and markers are lost.
+
+`csr storage simulate-consumed --outpoint 0x<64 hex>:<index>` applies the rules of an out point at once, without
+asking the node. Deletions are appended as `time service outpoint` (never content) to `service_data/deletions.log`.
 
 ## Limits
 

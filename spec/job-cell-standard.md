@@ -285,8 +285,10 @@ on-chain rules above.
    of the creating transaction, or of the transactions of earlier runs, with at most 16 transactions read. This
    holds for every run, not only the last one. After tip and `max_fee_shannons` the capacity still covers the
    output the run leaves (the recreated job or the refund cell). The fee is at most `max_fee_shannons`.
-7. The watched cell, if any, is consumed. Only jobs that pass all the other checks are watched, with at most 32
-   requests for watched cells per block, taking turns.
+7. The watched cell, if any, is consumed: the transaction that spent it is verified and final (`runtime.confirmations`,
+   below). Only jobs that pass all the other checks are watched, with at most 32 cells checked per block, taking
+   turns. A cell that stays unknown is checked less often, up to 100 blocks apart.
+8. The service's `delete_on_consume` rules can be read (`host-interface.md`).
 
 The expiry margin is checked again directly before each run starts; a job that is too late becomes `Expired`. Found
 refund locks are stored for up to 30 days (at most 1,024). The result of a trial settlement is kept in memory: 10

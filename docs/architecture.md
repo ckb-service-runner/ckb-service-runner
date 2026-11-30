@@ -95,7 +95,7 @@ Deliberately absent: outbound network, file system, processes, wall clock. Cycle
 limits come from the config.
 
 Job trigger `OnCellConsumed`: not a chain trigger. It is an `OnDemand` job whose payload starts with the
-`CSRW` watch header; the keeper checks the watched cells with `get_live_cell` on every new block and selects
+`CSRW` watch header; the keeper follows the spends of the watched cells (`consumed.rs`) on every new block and selects
 the job only after the cell was seen consumed (`spec/job-cell-standard.md`, section 2).
 
 This interface is the main candidate for an RFC.
@@ -108,12 +108,14 @@ This interface is the main candidate for an RFC.
 - layout (storage format version 2): `<root>/<code_hash hex>/<HMAC(service key, name tag ‖ key)>.e`;
   the service key is derived from the runner key and the code hash, and the service is part of the
   AAD, so an entry cannot be moved to another service; version 1 data is migrated at `csr run` start
-- `delete_on_consume` rules live in `rules.bin` (max 256 per service) and count in the quota
-- per-service and total quotas; over quota returns an error
-- event-driven deletion runs even when the service is stopped: `csr run` checks the out points of
-  all `delete_on_consume` rules with `get_live_cell` on every new block and deletes the entries of
-  consumed cells, for every service including disabled ones; deletions are logged (time and cell,
-  never content). `csr storage simulate-consumed` stays as a manual tool
+- one lock per service, between threads and processes, for every change; files are written with unique temporary names
+- `delete_on_consume` rules and consumed markers live in `rules.bin` (max 256 per service together); if it cannot be
+  read, only that service stops
+- per-service and total quotas (4 KiB steps, number of entries), kept in an index; over quota returns an error
+- event-driven deletion runs even when the service is stopped (`consumed.rs`): on every new block `csr run` checks
+  some of the out points of all `delete_on_consume` rules, also of disabled services. It deletes an entry only when
+  the node is Synced and the spending transaction is verified and `runtime.confirmations` deep. Deletions are logged
+  (time and cell, never content). `csr storage simulate-consumed` stays as a manual tool
 - entries marked secret are excluded from backups and exports
 
 Known limit: deletion is enforced by honest software, not by maths.

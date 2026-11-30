@@ -204,6 +204,13 @@ pub struct World {
     /// As `refuse`, if this returns a message for the transaction.
     #[allow(clippy::type_complexity)]
     pub refuse_if: Option<Box<dyn Fn(&Value) -> Option<String> + Send>>,
+    /// The node is in initial block download.
+    pub ibd: bool,
+    /// `get_transaction` calls by transaction hash.
+    pub tx_calls: HashMap<String, usize>,
+    /// Answers instead of the node, if it returns an answer for this method and the number of its calls.
+    #[allow(clippy::type_complexity)]
+    pub instead: Option<Box<dyn Fn(&str, usize) -> Option<Value> + Send>>,
     /// Main chain block hashes that differ from `block_hash`.
     pub blocks: HashMap<u64, String>,
 }
@@ -231,6 +238,9 @@ impl World {
             down: Default::default(),
             refuse: None,
             refuse_if: None,
+            ibd: false,
+            tx_calls: HashMap::new(),
+            instead: None,
             blocks: HashMap::new(),
         }
     }
@@ -379,10 +389,17 @@ impl World {
     }
 
     fn answer(&mut self, m: &str, p: &Value) -> Result<Value, String> {
-        *self.calls.entry(m.to_string()).or_default() += 1;
+        let count = self.calls.entry(m.to_string()).or_default();
+        *count += 1;
+        if let Some(a) = self.instead.as_ref().and_then(|f| f(m, *count)) {
+            return Ok(a);
+        }
+        if m == "get_transaction" {
+            *self.tx_calls.entry(p[0].as_str().unwrap().to_string()).or_default() += 1;
+        }
         let hex = |n: u64| json!(format!("0x{n:x}"));
         Ok(match m {
-            "get_blockchain_info" => json!({"chain": self.chain, "is_initial_block_download": false}),
+            "get_blockchain_info" => json!({"chain": self.chain, "is_initial_block_download": self.ibd}),
             "get_tip_header" => json!({"number": hex(self.tip), "hash": hx([0xab; 32]),
                                        "epoch": "0x7080018000001", "timestamp": hex(CLOCK)}),
             "get_tip_block_number" => hex(self.tip),

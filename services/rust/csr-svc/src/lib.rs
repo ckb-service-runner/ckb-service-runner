@@ -77,7 +77,8 @@ pub fn kv_get(key: &[u8], buf: &mut [u8]) -> (u64, u64) {
     (r, len)
 }
 
-/// `kv_put`; returns the host status (0 ok, 10 quota exceeded, 11 too large).
+/// `kv_put`; returns the host status (0 ok, 10 quota exceeded, 11 too large, 13 consumed: a
+/// `delete_on_consume` rule for this key was applied before the key existed).
 pub fn kv_put(key: &[u8], val: &[u8]) -> u64 {
     unsafe {
         syscall(
@@ -97,7 +98,7 @@ pub fn kv_mark_secret(key: &[u8]) -> u64 {
     unsafe { syscall(KV_MARK_SECRET, [key.as_ptr() as u64, key.len() as u64, 0, 0, 0, 0]) }
 }
 
-/// `delete_on_consume(key, outpoint)` with a 36-byte outpoint.
+/// `delete_on_consume(key, outpoint)` with a 36-byte outpoint. Call it after `kv_put`, in the same run.
 pub fn delete_on_consume(key: &[u8], outpoint: &[u8; 36]) -> u64 {
     unsafe {
         syscall(

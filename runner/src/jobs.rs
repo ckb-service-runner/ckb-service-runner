@@ -261,6 +261,8 @@ pub enum Exclusion {
     BelowMinRate,
     ServiceFailing,
     WaitingForCell,
+    // Found by the keeper: the `delete_on_consume` rules of the service cannot be read.
+    StorageUnreadable,
     // Found by the trial settlement (`keeper.rs`).
     NotVerified,
     RefundLockUnknown,
@@ -283,6 +285,7 @@ impl Exclusion {
             Exclusion::BelowMinRate => "below_min_rate",
             Exclusion::ServiceFailing => "service_failing",
             Exclusion::WaitingForCell => "waiting_for_cell",
+            Exclusion::StorageUnreadable => "storage_unreadable",
             Exclusion::NotVerified => "not_verified",
             Exclusion::RefundLockUnknown => "refund_lock_unknown",
             Exclusion::FeeAboveLimit => "fee_above_limit",

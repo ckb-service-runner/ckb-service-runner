@@ -123,7 +123,19 @@ fn storage_root(s: &AppState) -> std::path::PathBuf {
 }
 
 async fn services(State(s): St) -> Response {
-    match crate::registry::list(&s.db, &storage_root(&s)) {
+    let root = storage_root(&s);
+    let state = s.clone();
+    // Reads files, so not on the async threads.
+    let list = tokio::task::spawn_blocking(move || {
+        let mut list = crate::registry::list(&state.db, &root)?;
+        for item in &mut list {
+            let id = item["service_id"].as_str().unwrap_or_default().trim_start_matches("0x");
+            let error = crate::storage::rules_error(&root, id, &state.storage_key);
+            item["storage_error"] = json!(error.map(|e| crate::presign::printable(&e)));
+        }
+        Ok::<_, String>(list)
+    });
+    match list.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(l) => Json(Value::Array(l)).into_response(),
         Err(e) => {
             tracing::warn!("listing services failed: {e}");

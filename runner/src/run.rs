@@ -203,46 +203,6 @@ impl Sweeper {
     }
 }
 
-/// One check of the `delete_on_consume` rules: consumed out points (`chain::cell_consumed`) are applied;
-/// live cells, cells of unknown transactions, RPC errors and missing methods keep the rules.
-async fn watch_consumed(client: &RpcClient, root: &Path, key: &[u8; 32]) -> Result<(), String> {
-    let ops = crate::storage::rule_outpoints(root, key)?;
-    if ops.is_empty() {
-        return Ok(());
-    }
-    let mut answers = std::collections::HashMap::new();
-    for op in ops {
-        let tx_hash = format!("0x{}", hex::encode(&op[..32]));
-        let index = u32::from_le_bytes(op[32..].try_into().unwrap());
-        let answer = match crate::chain::cell_consumed(client, &tx_hash, index).await {
-            Ok(consumed) => Ok(!consumed),
-            Err(_) => Err("get_live_cell failed".to_string()),
-        };
-        answers.insert(op, answer);
-    }
-    let mut log = Vec::new();
-    let res = crate::storage::apply_consumed(
-        root,
-        key,
-        &mut |o: &[u8; 36]| answers.get(o).cloned().unwrap_or(Ok(true)),
-        &mut log,
-    );
-    if !log.is_empty() {
-        for line in String::from_utf8_lossy(&log).lines() {
-            tracing::info!("{line}");
-        }
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("deletions.log"))
-        {
-            let _ = f.write_all(&log);
-        }
-    }
-    res.map(|_| ())
-}
-
 /// The background renewal: every 30 minutes, two days before the expiry.
 #[derive(Default)]
 struct Renewer {
@@ -399,10 +359,14 @@ pub async fn run(
         );
     }
 
-    // Storage format version 2: convert old entries before anything reads or deletes them.
+    // Before anything reads or deletes entries: remove leftover temporary files, count the used space, and
+    // convert old entries to storage format version 2.
     {
         let root = crate::service::storage_root(&state.config.read().unwrap(), &data_root);
         let key = state.storage_key;
+        for e in crate::storage::start(&root) {
+            tracing::warn!("storage: {e}");
+        }
         let n = crate::storage::migrate_v1(&root, &key)
             .map_err(|e| format!("storage migration failed: {e}"))?;
         tracing::info!("storage: migrated {n} version 1 entries");
@@ -666,8 +630,8 @@ pub async fn run(
         names.insert(h.id(), "catalog scan");
     }
 
-    // Consumed-cell watch: on every new block check the out points of all delete_on_consume rules
-    // (all services, also disabled ones, independent of the runtime) and apply the consumed ones.
+    // Consumed-cell watch: on every new block check out points of the delete_on_consume rules (all services,
+    // also disabled ones, independent of the runtime) and apply those whose spend is final.
     {
         let state = state.clone();
         let mut stop = stop_rx.clone();
@@ -676,6 +640,7 @@ pub async fn run(
             let mut tick = interval_at(TokioInstant::now() + Duration::from_millis(750), p);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut last_tip: Option<u64> = None;
+            let mut rules = crate::consumed::RuleWatch::new();
             loop {
                 tokio::select! {
                     _ = tick.tick() => {},
@@ -694,8 +659,7 @@ pub async fn run(
                     continue;
                 }
                 last_tip = Some(tip);
-                let root = state.net_dir.join(&cfg.storage.path);
-                if let Err(e) = watch_consumed(&client, &root, &state.storage_key).await {
+                if let Err(e) = rules.round(&state, &cfg, &client).await {
                     tracing::warn!("delete_on_consume check failed: {e}");
                 }
             }

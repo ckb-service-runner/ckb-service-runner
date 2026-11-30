@@ -918,10 +918,10 @@ pub struct TxStatus {
     pub reason: String,
 }
 
-/// The search for the transaction that spent a cell (`Chain::find_spender`), one page per call.
+/// The search for the transaction that spent a cell (`consumed::Round::find_spender`), one page per call.
 #[derive(Default)]
 pub struct SpenderSearch {
-    cursor: Value,
+    pub(crate) cursor: Value,
 }
 
 impl SpenderSearch {
@@ -2335,54 +2335,20 @@ impl Chain {
         })
     }
 
-    /// The committed transaction that spent the cell, with its block. The indexer lists the transactions that
-    /// spent cells with the same type (or else lock) script since the cell was created, newest first. Each
-    /// call reads one page; `search` goes on in the next call, and starts again after the last page. The
-    /// inputs are read from the transaction whose hash is computed here.
+    /// The requests of one round of checks of spent cells.
+    pub fn round(&self) -> crate::consumed::Round<'_> {
+        crate::consumed::Round::new(&self.rpc)
+    }
+
+    /// The committed transaction that spent the cell (see `Round::find_spender`).
     pub async fn find_spender(
         &self,
         outpoint: &str,
         search: &mut SpenderSearch,
-    ) -> Result<Option<(String, (u64, String))>, Failure> {
+    ) -> Result<Option<String>, Failure> {
         let (h, i) = parse_out_point(outpoint)?;
-        let point = out_point_from(&h, i)?;
-        let Some((created, _)) = self.tx_status(&h).await?.block else {
-            return Ok(None);
-        };
-        let cell = presign::verify(&self.rpc, &point).await?;
-        let (script, script_type) = match cell.type_() {
-            Some(t) => (t, "type"),
-            None => (cell.lock(), "lock"),
-        };
-        let key = json!({
-            "script": json::Script::from(script),
-            "script_type": script_type,
-            "script_search_mode": "exact",
-            "filter": {"block_range": [format!("0x{created:x}"), "0xffffffffffffffff"]},
-        });
-        let r = self
-            .call("get_transactions", json!([key, "desc", "0x40", search.cursor]))
-            .await?;
-        let page = r["objects"].as_array().ok_or("get_transactions: no objects")?;
-        let end = page.len() < 0x40;
-        let mut seen = std::collections::HashSet::new();
-        for t in page.iter().take(0x40).filter(|t| t["io_type"] == "input") {
-            let Some(hash) = t["tx_hash"].as_str().filter(|h| seen.insert(h.to_string())) else {
-                continue;
-            };
-            let answer = self.call("get_transaction", json!([hash])).await?;
-            let Some(tx) = presign::transaction_of(&answer) else {
-                continue;
-            };
-            let spends = |i: CellInput| i.previous_output().as_slice() == point.as_slice();
-            if hx(tx.calc_tx_hash().as_slice()) == hash && tx.raw().inputs().into_iter().any(spends) {
-                if let Some(block) = self.status_of(&answer).await?.block {
-                    return Ok(Some((hash.to_string(), block)));
-                }
-            }
-        }
-        search.cursor = if end { Value::Null } else { r["last_cursor"].clone() };
-        Ok(None)
+        let spend = self.round().find_spender(&out_point_from(&h, i)?, search).await?;
+        Ok(spend.map(|s| s.tx_hash))
     }
 
     /// The job cell at `outpoint` as `job_cells` lists it, from its verified content.

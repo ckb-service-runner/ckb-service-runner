@@ -108,7 +108,7 @@ test('spec 03: a skeleton spending a runner-owned cell fails before signing; a n
 // ---------------------------------------------------------------- spec 04: delete-on-consume
 test('spec 04: spending a real cell deletes its entry, also with the service disabled', async () => {
   await deploy();
-  const r = await runner('mc-doc', undefined, (c) => { c.runtime.enabled = true; return c; });
+  const r = await runner('mc-doc', undefined, (c) => { c.runtime.enabled = true; c.runtime.confirmations = 1; return c; });
   const add = await runCsr([...r.args, 'service', 'add-local', '--manifest', path.join(ROOT, 'services', 'manifests', 'dottest.toml')]);
   assert.equal(add.code, 0, add.stderr);
   const dot = JSON.parse(add.stdout).code_hash;

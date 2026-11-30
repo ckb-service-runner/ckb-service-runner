@@ -16,8 +16,9 @@
 use crate::app::AppState;
 use crate::chain::{Chain, RunContext, RunJob, SendError, SpenderSearch};
 use crate::config::Config;
+use crate::consumed::{guard_synced as synced, SpendWatch};
+use crate::db::{Db, JobRun, RunRef, Settlement, Spend, Step, Watch, MAX_INTERRUPTED_STARTS};
 use crate::failure::Failure;
-use crate::db::{Db, JobRun, RunRef, Settlement, Step, MAX_INTERRUPTED_STARTS};
 use crate::jobs::{self, Exclusion, Job, Plan, Trigger};
 use crate::journal;
 use crate::runtime::host::{ChainAccess, ChainError, HostState, MAX_QUERY_RESULTS};
@@ -270,12 +271,6 @@ struct Search {
     wait: u64,
 }
 
-/// Whether the node is Synced now. Otherwise its answers do not decide anything.
-fn synced(st: &AppState) -> bool {
-    let node = st.node.read().unwrap_or_else(|e| e.into_inner());
-    node.report.state == crate::node::r2::R2State::Synced
-}
-
 /// Ends a run whose settlement cannot be made. The job itself may be fine, so it may be tried again.
 fn reject(db: &Db, id: i64, tip: u64, note: &str) -> Result<(), String> {
     tracing::warn!("run {id}: {note}");
@@ -408,6 +403,7 @@ pub struct Keeper {
     watch_block: u64,
     watch_count: usize,
     watch_last: String,
+    spends: SpendWatch,
     /// The service of the first run of the last batch.
     last_service: String,
     /// The searches for spent job cells, by run.
@@ -448,6 +444,7 @@ impl Keeper {
             watch_block: 0,
             watch_count: 0,
             watch_last: String::new(),
+            spends: SpendWatch::new(Watch::Job),
             last_service: String::new(),
             searches: HashMap::new(),
             #[cfg(test)]
@@ -493,6 +490,7 @@ impl Keeper {
         let failing = st.db.failing_services(tip.number)?;
         let allow = jobs::allowlist(&st.db, cfg)?;
         let mut plan = jobs::select(cfg, &allow, &tip, &dead, &failing, decoded);
+        plan.exclude(&unreadable_rules(st, cfg, &plan).await?);
         let now = Instant::now();
         self.verdicts
             .retain(|op, v| v.until > now && data.contains_key(op));
@@ -538,7 +536,7 @@ impl Keeper {
         let mut reasons = HashMap::new();
         let end = now + CHECKS_TIMEOUT;
         let consumed = self
-            .watch(st, &ctx, &waiting, &data, tip.number, end, &mut reasons)
+            .watch(st, &ctx, &waiting, &data, tip.number, cfg.runtime.confirmations, end, &mut reasons)
             .await?;
         if !consumed.is_empty() {
             plan.cells_consumed(&consumed);
@@ -660,10 +658,10 @@ impl Keeper {
         Some(outcome)
     }
 
-    /// Checks the cells watched by `waiting` (`chain::cell_consumed`), but only for jobs that can be settled:
-    /// each cell once, at most `WATCH_CHECKS` per block, taking turns. Consumed cells are remembered. Live
-    /// cells and RPC errors mean "not yet". Returns the cells found consumed; `reasons` gets the jobs that
-    /// cannot be settled.
+    /// Checks the cells watched by `waiting` (`SpendWatch`), but only for jobs that can be settled: each cell
+    /// once, at most `WATCH_CHECKS` per block, taking turns. Cells whose spend is final are remembered;
+    /// anything else means "not yet". Returns the cells found consumed; `reasons` gets the jobs that cannot
+    /// be settled.
     #[allow(clippy::too_many_arguments)]
     async fn watch(
         &mut self,
@@ -672,6 +670,7 @@ impl Keeper {
         waiting: &[Job],
         data: &HashMap<String, Vec<u8>>,
         tip: u64,
+        confirmations: u64,
         end: Instant,
         reasons: &mut HashMap<String, Exclusion>,
     ) -> Result<HashSet<[u8; 36]>, String> {
@@ -689,17 +688,28 @@ impl Keeper {
         if self.watch_block != tip {
             (self.watch_block, self.watch_count) = (tip, 0);
         }
+        if self.spends.len() > MAX_VERDICTS {
+            self.spends.retain(|_| false);
+        }
         let mut consumed = HashSet::new();
-        let (before, after): (Vec<String>, Vec<String>) =
-            cells.into_iter().partition(|c| *c <= self.watch_last);
+        let (before, after): (Vec<String>, Vec<String>) = cells
+            .into_iter()
+            .filter(|c| self.spends.is_due(c, tip))
+            .partition(|c| *c <= self.watch_last);
+        let chain = self.chain.clone();
+        let mut round = chain.round();
         for cell in after.into_iter().chain(before) {
-            if self.watch_count >= WATCH_CHECKS || Instant::now() >= end {
+            if self.watch_count >= WATCH_CHECKS || !round.can_check() || Instant::now() >= end {
                 break;
             }
             self.watch_count += 1;
-            if self.chain.is_dead(&cell).await.unwrap_or(false) {
-                st.db.mark_watched_dead(&cell, tip)?;
-                consumed.extend(jobs::outpoint_bytes(&cell));
+            let check = self.spends.check(&st.db, &mut round, &cell, tip, confirmations);
+            let spend = tokio::time::timeout(CHECK_TIMEOUT, check).await;
+            if let Ok(Ok(Some(spend))) = spend {
+                if synced(st) {
+                    st.db.set_spend(Watch::Job, &cell, Some(&Spend { is_final: true, ..spend }))?;
+                    consumed.extend(jobs::outpoint_bytes(&cell));
+                }
             }
             self.watch_last = cell;
         }
@@ -991,6 +1001,11 @@ impl Keeper {
                 }
                 if stop.load(Ordering::SeqCst) {
                     return Err(Failure::temporary("stopped before the run started").into());
+                }
+                let id_hex = hex::encode(hash);
+                if let Some(e) = crate::storage::rules_error(&storage_root, &id_hex, &st.storage_key) {
+                    let why = format!("the delete_on_consume rules of the service cannot be read: {e}");
+                    return Err(Failure::temporary(why).into());
                 }
                 let mut vtx = loaded.vtx(job.payload.clone());
                 vtx.input.capacity = job.capacity;
@@ -1336,7 +1351,7 @@ impl Keeper {
             if s.found.is_none() {
                 let found = self.chain.find_spender(&r.outpoint, &mut s.pages).await;
                 match found {
-                    Ok(f) => s.found = f.map(|(hash, _)| hash),
+                    Ok(f) => s.found = f,
                     Err(e) => {
                         tracing::debug!("job {}: {}", r.outpoint, crate::presign::printable(&e));
                     }
@@ -1427,6 +1442,29 @@ fn pause<'a>(
     Ok(())
 }
 
+/// The jobs (by job cell) of services whose `delete_on_consume` rules cannot be read.
+async fn unreadable_rules(
+    st: &AppState,
+    cfg: &Config,
+    plan: &Plan,
+) -> Result<HashMap<String, Exclusion>, String> {
+    let waiting = plan.excluded.iter().filter(|(_, r)| *r == Exclusion::WaitingForCell).map(|(j, _)| j);
+    let jobs = || plan.selected.iter().chain(waiting.clone());
+    let services: HashSet<String> = jobs().map(|j| j.code_hash.clone()).collect();
+    let root = st.net_dir.join(&cfg.storage.path);
+    let key = zeroize::Zeroizing::new(st.storage_key);
+    let bad: HashSet<String> = tokio::task::spawn_blocking(move || {
+        let unreadable = |s: &String| {
+            crate::storage::rules_error(&root, s.trim_start_matches("0x"), &key).is_some()
+        };
+        services.into_iter().filter(unreadable).collect()
+    })
+    .await
+    .map_err(|e| format!("storage task: {e}"))?;
+    let excluded = jobs().filter(|j| bad.contains(&j.code_hash));
+    Ok(excluded.map(|j| (j.outpoint.clone(), Exclusion::StorageUnreadable)).collect())
+}
+
 /// The watched cells known to be consumed. Forgets old ones that no job cell in `seen` watches any more.
 fn known_dead(st: &AppState, seen: &[Job], tip: u64) -> Result<HashSet<[u8; 36]>, String> {
     let keep = seen
@@ -1435,7 +1473,7 @@ fn known_dead(st: &AppState, seen: &[Job], tip: u64) -> Result<HashSet<[u8; 36]>
         .filter_map(|j| jobs::watch_outpoint(&j.payload))
         .map(|op| jobs::outpoint_str(&op))
         .collect();
-    st.db.forget_watched(&keep, tip.saturating_sub(1000))?;
+    st.db.forget_spends(Watch::Job, &keep, tip.saturating_sub(1000))?;
     st.db.watched_dead()
 }
 
@@ -3017,17 +3055,19 @@ mod audit_selection_tests {
 
         // 50 cells watched by jobs that can be run, one of them twice: at most 32 checks per block, in turns.
         let r = ready().await;
-        {
-            let mut w = r.w.lock().unwrap();
-            for n in 0..50 {
-                w.live.insert(watched(n), serde_json::json!({"status": "live", "cell": null}));
-            }
-        }
+        let mut cells: Vec<String> = (0..50)
+            .map(|_| r.w.lock().unwrap().add(output(100 * CKB, &key(0x66).1, None), &[]))
+            .collect();
+        cells.sort();
+        let watching = |op: &str| {
+            let payload = jobs::watch_payload(&jobs::outpoint_bytes(op).unwrap(), b"");
+            job_data_with(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1, &payload)
+        };
         let mut last = String::new();
-        for n in 0..50 {
-            last = r.add_job(400 * CKB, &data(n, MAX_FEE), &refund());
+        for op in &cells {
+            last = r.add_job(400 * CKB, &watching(op), &refund());
         }
-        r.add_job(400 * CKB, &data(0, MAX_FEE), &refund());
+        r.add_job(400 * CKB, &watching(&cells[0]), &refund());
         let mut k = Runner::new(&r).await;
         let mut before = 0;
         for _ in 0..10 {
@@ -3042,13 +3082,45 @@ mod audit_selection_tests {
         assert_eq!(asked(&r) - before, WATCH_CHECKS);
         assert_eq!(k.executed(), 0);
 
-        // A cell is consumed: within two blocks its job is run, and only that one.
+        // The node says that a cell was spent, but there is no transaction that spends it: its job waits.
         let spent = serde_json::json!({"status": "dead", "cell": null});
-        r.w.lock().unwrap().live.insert(watched(49), spent);
-        r.w.lock().unwrap().tip += 1;
-        k.blocks(&r, 2).await;
+        r.w.lock().unwrap().live.insert(cells[48].clone(), spent);
+        k.blocks(&r, 40).await;
+        assert_eq!(k.executed(), 0);
+
+        // A cell is spent: its job is run when that is 24 blocks deep (and its turn has come), and only that one.
+        let block = r.w.lock().unwrap().tip;
+        r.w.lock().unwrap().spend(&cells[49], block);
+        k.blocks(&r, 23).await;
+        assert!(r.w.lock().unwrap().tip < block + 24);
+        assert_eq!(k.executed(), 0);
+        k.blocks(&r, 4).await;
         assert_eq!(k.executed(), 1);
         assert_eq!(r.run_of(&last).0, SUBMITTING, "{}", r.run_of(&last).1);
+    }
+
+    #[tokio::test]
+    async fn a_service_with_unreadable_rules_is_not_run() {
+        let mut r = ready().await;
+        let other = r.add_service(&crate::testnode::call_elf(&[(7002, &[crate::testnode::Arg::N(VM_BUF)])], &[]));
+        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(400 * CKB, &data, &refund());
+        let healthy = r.add_job_for(&other, 400 * CKB, &data, &refund());
+        let root = r.st.net_dir.join(&r.cfg.storage.path);
+        let dir = root.join(r.service.trim_start_matches("0x"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.bin"), b"damaged").unwrap();
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 3).await;
+        assert_eq!(k.executed(), 1);
+        assert_eq!(r.run_of(&healthy).0, SUBMITTING);
+        assert_eq!(reason(&r, &job).as_deref(), Some("storage_unreadable"));
+        assert_eq!(std::fs::read(dir.join("rules.bin")).unwrap(), b"damaged");
+        // The operator decides: the jobs go on (when the first batch has ended).
+        std::fs::remove_file(dir.join("rules.bin")).unwrap();
+        r.w.lock().unwrap().mine();
+        k.blocks(&r, 3).await;
+        assert_eq!(k.executed(), 2);
     }
 
     #[tokio::test]

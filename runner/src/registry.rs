@@ -290,7 +290,7 @@ fn entry(row: &ServiceRow, storage_root: &Path, totals: &HashMap<String, (u64, u
         "name": row.name,
         "language": row.language,
         "status": row.status,
-        "storage_bytes": storage::service_usage(storage_root, row.code_hash.trim_start_matches("0x")),
+        "storage_bytes": storage::service_usage(storage_root, row.id().trim_start_matches("0x")),
         "jobs": jobs,
         "earned_shannons": earned,
     })

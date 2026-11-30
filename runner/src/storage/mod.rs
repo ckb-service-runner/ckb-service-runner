@@ -6,12 +6,18 @@
 //! u16 LE ‖ key ‖ value)` sealed with the service key and `"v2:" ‖ code_hash hex ‖ ":" ‖ file name`
 //! as associated data, so an entry cannot be moved to another service. File names are keyed
 //! hashes, so they reveal nothing about keys. `migrate_v1` converts version 1 data.
-//! Quotas count plaintext key + value bytes, which equal the file size minus a fixed overhead.
+//! Quotas count each file as its size rounded up to 4 KiB, and the number of entries (`disk.rs`). Every
+//! change holds the service's lock from the first read to the last write; `get` needs no lock, because files
+//! are only replaced as a whole.
+
+mod disk;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
+use disk::{dir_name, service_dirs, Limits, Lock, Usage};
+pub use disk::start;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fs;
@@ -24,6 +30,7 @@ const NONCE_LEN: usize = 12;
 /// nonce + tag + secret flag + key length.
 const FILE_OVERHEAD: u64 = (NONCE_LEN + 16 + 1 + 2) as u64;
 const RULES_FILE: &str = "rules.bin";
+/// The most `delete_on_consume` rules and consumed markers of one service together.
 pub const MAX_RULES_PER_SERVICE: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,12 +39,67 @@ pub enum Put {
     QuotaExceeded,
     TooLarge,
     InvalidArgument,
+    /// A rule for this key was applied before the key existed.
+    Consumed,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 struct Rule {
     outpoint: String,
     key: String,
+}
+
+/// The content of `rules.bin`. Each applied rule becomes at most one marker, so a marker always fits.
+#[derive(Clone, Default, PartialEq, Debug, Serialize)]
+struct Rules {
+    rules: Vec<Rule>,
+    /// Keys (hex) that had no entry when one of their rules was applied. They cannot be written any more.
+    consumed: std::collections::BTreeSet<String>,
+}
+
+impl Rules {
+    fn parse(plain: &[u8]) -> Result<Rules, String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            /// Without markers, as in all versions up to 0.7.0.
+            List(Vec<Rule>),
+            Full { rules: Vec<Rule>, consumed: std::collections::BTreeSet<String> },
+        }
+        let bad = |_| "corrupt rules".to_string();
+        let r = match serde_json::from_slice(plain).map_err(bad)? {
+            Stored::List(rules) => Rules { rules, ..Rules::default() },
+            Stored::Full { rules, consumed } => Rules { rules, consumed },
+        };
+        for rule in &r.rules {
+            rule.outpoint()?;
+            hex::decode(&rule.key).map_err(|_| "corrupt rule")?;
+        }
+        Ok(r)
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.consumed.is_empty() {
+            serde_json::to_vec(&self.rules)
+        } else {
+            serde_json::to_vec(self)
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Drops the rules of a key (hex); true if there were any.
+    fn drop_key(&mut self, key: &str) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| r.key != key);
+        self.rules.len() != before
+    }
+}
+
+impl Rule {
+    fn outpoint(&self) -> Result<[u8; 36], String> {
+        let bytes = hex::decode(&self.outpoint).ok().and_then(|b| b.try_into().ok());
+        bytes.ok_or_else(|| "corrupt rule".to_string())
+    }
 }
 
 pub struct Store {
@@ -84,18 +146,6 @@ fn open(key: &[u8; 32], aad: &str, data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "storage entry failed authentication".to_string())
 }
 
-/// Writes through a temp file + rename.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    let r = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    r.map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
     for p in parts {
@@ -126,32 +176,15 @@ fn aad_v2(code_hash: &str, name: &str) -> String {
     format!("v2:{code_hash}:{name}")
 }
 
-/// Plaintext bytes (key + value, or rules) stored in one service directory.
-fn dir_usage(dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(dir) else { return 0 };
-    rd.flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.ends_with(".e") || n == RULES_FILE
-        })
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len().saturating_sub(FILE_OVERHEAD))
-        .sum()
-}
-
-fn service_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    rd.flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.path())
-        .collect()
-}
-
-/// Plaintext bytes stored for a service (0 when it has no data).
+/// The space a service uses, as the quotas count it (0 when it has no data).
 pub fn service_usage(root: &Path, code_hash_hex: &str) -> u64 {
-    dir_usage(&root.join(code_hash_hex))
+    disk::usage(&root.join(code_hash_hex)).bytes
+}
+
+/// Why the rules of a service cannot be read. Its jobs are not run until the operator has decided: restore
+/// `rules.bin` from a backup, or move it away and accept that its rules are lost. CSR never replaces it.
+pub fn rules_error(root: &Path, code_hash_hex: &str, key: &[u8; 32]) -> Option<String> {
+    Store::new(root, code_hash_hex, *key, 0, 0).load_rules().err()
 }
 
 impl Store {
@@ -216,19 +249,6 @@ impl Store {
             .unwrap_or(0)
     }
 
-    fn write_entry(&self, key: &[u8], secret: bool, value: &[u8]) -> Result<(), String> {
-        let dir = self.dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let name = self.file_name(key);
-        let mut p = Vec::with_capacity(3 + key.len() + value.len());
-        p.push(u8::from(secret));
-        p.extend_from_slice(&(key.len() as u16).to_le_bytes());
-        p.extend_from_slice(key);
-        p.extend_from_slice(value);
-        let aad = aad_v2(&self.code_hash, &name);
-        write_atomic(&dir.join(&name), &seal(&self.skey(), &aad, &p)?)
-    }
-
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Ok(self.read_entry(key)?.map(|(_, v)| v))
     }
@@ -240,43 +260,36 @@ impl Store {
         if key.len() > MAX_KEY_BYTES || value.len() > MAX_VALUE_BYTES {
             return Ok(Put::TooLarge);
         }
-        let existing = self.read_entry(key)?;
-        let old = existing
-            .as_ref()
-            .map(|(_, v)| (key.len() + v.len()) as u64)
-            .unwrap_or(0);
-        let new = (key.len() + value.len()) as u64;
-        let own = dir_usage(&self.dir());
-        let total: u64 = service_dirs(&self.root).iter().map(|d| dir_usage(d)).sum();
-        if own - old.min(own) + new > self.per_service_quota
-            || total - old.min(total) + new > self.total_quota
-        {
-            return Ok(Put::QuotaExceeded);
+        let s = self.lock()?;
+        if self.load_rules()?.consumed.contains(&hex::encode(key)) {
+            return Ok(Put::Consumed);
         }
-        let secret = existing.map(|(s, _)| s).unwrap_or(false);
-        self.write_entry(key, secret, value)?;
-        Ok(Put::Ok)
+        let secret = self.read_entry(key)?.is_some_and(|(s, _)| s);
+        s.write_entry(key, secret, value, Some(self.limits()))
     }
 
+    /// Deletes the entry, its rules and its consumed marker. True if there was an entry.
     pub fn delete(&self, key: &[u8]) -> Result<bool, String> {
-        let found = match fs::remove_file(self.dir().join(self.file_name(key))) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(format!("cannot delete storage entry: {e}")),
+        let Some(s) = self.lock_existing()? else {
+            return Ok(false);
         };
+        let mut rules = self.load_rules()?;
+        let found = s.remove(&self.file_name(key))?;
         let hk = hex::encode(key);
-        let rules = self.load_rules()?;
-        if rules.iter().any(|r| r.key == hk) {
-            let rest: Vec<Rule> = rules.into_iter().filter(|r| r.key != hk).collect();
-            self.save_rules(&rest)?;
+        let dropped = rules.drop_key(&hk);
+        if rules.consumed.remove(&hk) || dropped {
+            s.save_rules(&rules, None)?;
         }
         Ok(found)
     }
 
     pub fn mark_secret(&self, key: &[u8]) -> Result<bool, String> {
+        let Some(s) = self.lock_existing()? else {
+            return Ok(false);
+        };
         match self.read_entry(key)? {
             Some((_, v)) => {
-                self.write_entry(key, true, &v)?;
+                s.write_entry(key, true, &v, None)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -284,38 +297,153 @@ impl Store {
     }
 
     /// Registers a rule: the entry for `key` is deleted when `outpoint` (36 bytes) is consumed.
-    /// At most `MAX_RULES_PER_SERVICE` rules per service; `rules.bin` counts in the quotas.
+    /// At most `MAX_RULES_PER_SERVICE` rules and markers per service; `rules.bin` counts in the quotas.
     pub fn delete_on_consume(&self, key: &[u8], outpoint: &[u8; 36]) -> Result<Put, String> {
+        let s = self.lock()?;
         let mut rules = self.load_rules()?;
         let rule = Rule {
             outpoint: hex::encode(outpoint),
             key: hex::encode(key),
         };
-        if rules.contains(&rule) {
+        if rules.rules.contains(&rule) {
             return Ok(Put::Ok);
         }
-        if rules.len() >= MAX_RULES_PER_SERVICE {
+        if rules.rules.len().saturating_add(rules.consumed.len()) >= MAX_RULES_PER_SERVICE {
             return Ok(Put::QuotaExceeded);
         }
-        let old = serde_json::to_vec(&rules).map_err(|e| e.to_string())?.len() as u64;
-        rules.push(rule);
-        let new = serde_json::to_vec(&rules).map_err(|e| e.to_string())?.len() as u64;
-        let grow = new - old.min(new);
-        let own = dir_usage(&self.dir());
-        let total: u64 = service_dirs(&self.root).iter().map(|d| dir_usage(d)).sum();
-        if own + grow > self.per_service_quota || total + grow > self.total_quota {
+        rules.rules.push(rule);
+        s.save_rules(&rules, Some(self.limits()))
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            service_bytes: self.per_service_quota,
+            total_bytes: self.total_quota,
+        }
+    }
+
+    fn load_rules(&self) -> Result<Rules, String> {
+        match fs::read(self.dir().join(RULES_FILE)) {
+            Ok(d) => Rules::parse(&open(&self.skey(), &rules_aad(&self.code_hash), &d)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Rules::default()),
+            Err(e) => Err(format!("cannot read rules: {e}")),
+        }
+    }
+
+    /// Locks the service, creating its folder if needed.
+    fn lock(&self) -> Result<Locked<'_>, String> {
+        disk::create_dir(&self.dir())?;
+        Ok(Locked { store: self, _lock: Lock::service(&self.dir())? })
+    }
+
+    /// As `lock`, but `None` if the service has no folder (and so no data).
+    fn lock_existing(&self) -> Result<Option<Locked<'_>>, String> {
+        if !self.dir().is_dir() {
+            return Ok(None);
+        }
+        self.lock().map(Some)
+    }
+}
+
+/// A service whose lock is held. All changes of its files go through this; nothing here takes that lock.
+struct Locked<'a> {
+    store: &'a Store,
+    _lock: Lock,
+}
+
+impl Locked<'_> {
+    /// Writes a file. More space is reserved first, within the limits if given.
+    fn write(&self, name: &str, data: &[u8], limits: Option<Limits>) -> Result<Put, String> {
+        let dir = self.store.dir();
+        let path = dir.join(name);
+        let old = disk::file_cost(&path);
+        let (was, now) = (old.unwrap_or(0), disk::cost(data.len() as u64));
+        let more = Usage {
+            bytes: now.saturating_sub(was),
+            entries: u64::from(old.is_none() && name.ends_with(".e")),
+        };
+        if more != Usage::default() && !disk::reserve(&dir, more, limits)? {
             return Ok(Put::QuotaExceeded);
         }
-        self.save_rules(&rules)?;
+        if let Err(e) = disk::write_atomic(&path, data) {
+            disk::recount(&dir);
+            return Err(e);
+        }
+        if was > now {
+            disk::release(&dir, Usage { bytes: was.saturating_sub(now), entries: 0 });
+        }
         Ok(Put::Ok)
     }
 
-    fn load_rules(&self) -> Result<Vec<Rule>, String> {
-        load_rules(&self.dir(), &self.skey(), &self.code_hash)
+    /// Deletes a file; false if there is none.
+    fn remove(&self, name: &str) -> Result<bool, String> {
+        let dir = self.store.dir();
+        let path = dir.join(name);
+        let bytes = disk::file_cost(&path).unwrap_or(0);
+        let removed = disk::remove(&path);
+        match removed {
+            Ok(true) => {
+                disk::release(&dir, Usage { bytes, entries: u64::from(name.ends_with(".e")) });
+            }
+            Ok(false) => {}
+            Err(_) => disk::recount(&dir),
+        }
+        removed
     }
 
-    fn save_rules(&self, rules: &[Rule]) -> Result<(), String> {
-        save_rules(&self.dir(), &self.skey(), &self.code_hash, rules)
+    fn write_entry(
+        &self,
+        key: &[u8],
+        secret: bool,
+        value: &[u8],
+        limits: Option<Limits>,
+    ) -> Result<Put, String> {
+        let name = self.store.file_name(key);
+        let mut p = Vec::with_capacity(3 + key.len() + value.len());
+        p.push(u8::from(secret));
+        p.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        p.extend_from_slice(key);
+        p.extend_from_slice(value);
+        let aad = aad_v2(&self.store.code_hash, &name);
+        self.write(&name, &seal(&self.store.skey(), &aad, &p)?, limits)
+    }
+
+    fn save_rules(&self, rules: &Rules, limits: Option<Limits>) -> Result<Put, String> {
+        if *rules == Rules::default() {
+            return self.remove(RULES_FILE).map(|_| Put::Ok);
+        }
+        let aad = rules_aad(&self.store.code_hash);
+        self.write(RULES_FILE, &seal(&self.store.skey(), &aad, &rules.to_bytes()?)?, limits)
+    }
+
+    /// Applies the rules for a consumed out point: deletes their entries. A key without an entry gets a
+    /// marker, so that it cannot be written later. `deleted` counts the deleted entries. If a step fails,
+    /// its rule is kept and the others are still applied.
+    fn apply(&self, outpoint: &[u8; 36], deleted: &mut usize) -> Result<(), String> {
+        let mut rules = self.store.load_rules()?;
+        let op_hex = hex::encode(outpoint);
+        let keys: std::collections::BTreeSet<String> =
+            rules.rules.iter().filter(|r| r.outpoint == op_hex).map(|r| r.key.clone()).collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut failed = None;
+        for hk in keys {
+            let key = hex::decode(&hk).map_err(|_| "corrupt rule")?;
+            match self.remove(&self.store.file_name(&key)) {
+                Ok(true) => *deleted += 1,
+                Ok(false) => {
+                    rules.consumed.insert(hk.clone());
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            }
+            rules.drop_key(&hk);
+        }
+        self.save_rules(&rules, None)?;
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -323,55 +451,18 @@ fn rules_aad(code_hash: &str) -> String {
     aad_v2(code_hash, RULES_FILE)
 }
 
-fn load_rules(dir: &Path, skey: &[u8; 32], code_hash: &str) -> Result<Vec<Rule>, String> {
-    match fs::read(dir.join(RULES_FILE)) {
-        Ok(d) => serde_json::from_slice(&open(skey, &rules_aad(code_hash), &d)?)
-            .map_err(|e| format!("corrupt rules: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("cannot read rules: {e}")),
-    }
-}
-
-fn save_rules(
-    dir: &Path,
-    skey: &[u8; 32],
-    code_hash: &str,
-    rules: &[Rule],
-) -> Result<(), String> {
-    let path = dir.join(RULES_FILE);
-    if rules.is_empty() {
-        return match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot remove rules: {e}")),
-        };
-    }
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let plain = serde_json::to_vec(rules).map_err(|e| e.to_string())?;
-    write_atomic(&path, &seal(skey, &rules_aad(code_hash), &plain)?)
-}
-
-fn dir_code_hash(dir: &Path) -> String {
-    dir.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// Migrates version 1 storage (one key for all services, no service binding) to version 2.
 /// Returns the number of migrated entries; version 2 files are left alone.
 pub fn migrate_v1(root: &Path, key: &[u8; 32]) -> Result<usize, String> {
     let mut n = 0;
     for dir in service_dirs(root) {
-        let ch = dir_code_hash(&dir);
-        let store = Store::new(root, &ch, *key, 0, 0);
+        let store = Store::new(root, &dir_name(&dir), *key, 0, 0);
+        let locked = store.lock()?;
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         files.sort();
         for path in files {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = dir_name(&path);
             let is_rules = name == RULES_FILE;
             if !is_rules && !name.ends_with(".e") {
                 continue;
@@ -382,8 +473,8 @@ pub fn migrate_v1(root: &Path, key: &[u8; 32]) -> Result<usize, String> {
                 continue; // already version 2 (or foreign)
             };
             if is_rules {
-                let sealed = seal(&store.skey(), &rules_aad(&ch), &plain)?;
-                write_atomic(&path, &sealed)?;
+                let sealed = seal(&store.skey(), &rules_aad(&store.code_hash), &plain)?;
+                locked.write(RULES_FILE, &sealed, None)?;
                 continue;
             }
             if plain.len() < 3 {
@@ -397,86 +488,86 @@ pub fn migrate_v1(root: &Path, key: &[u8; 32]) -> Result<usize, String> {
             if name_v1(key, k) != name {
                 continue;
             }
-            store.write_entry(k, plain[0] != 0, &plain[3 + klen..])?;
-            fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+            locked.write_entry(k, plain[0] != 0, &plain[3 + klen..], None)?;
+            locked.remove(&name)?;
             n += 1;
         }
     }
     Ok(n)
 }
 
-/// Applies every `delete_on_consume` rule of every service for a consumed outpoint. Returns the
-/// number of deleted entries. Deletions are logged (time, service, outpoint) without content.
+/// Applies the rules of every service for a consumed out point. Returns the number of deleted entries, and
+/// the errors by service: a failing service does not stop the others, and its rules are kept. Deletions are
+/// logged (time, service, out point) without content.
+pub fn apply_outpoint(
+    root: &Path,
+    key: &[u8; 32],
+    outpoint: &[u8; 36],
+    log: &mut dyn Write,
+) -> (usize, Vec<String>) {
+    let (mut all, mut errors) = (0, Vec::new());
+    for dir in service_dirs(root) {
+        let code_hash = dir_name(&dir);
+        let store = Store::new(root, &code_hash, *key, 0, 0);
+        let mut deleted = 0;
+        let applied = store.lock().and_then(|s| s.apply(outpoint, &mut deleted));
+        for _ in 0..deleted {
+            let now = crate::run::now();
+            let op_hex = hex::encode(outpoint);
+            let _ = writeln!(log, "{now} delete_on_consume service=0x{code_hash} outpoint=0x{op_hex}");
+        }
+        all += deleted;
+        if let Err(e) = applied {
+            errors.push(format!("service 0x{code_hash}: {e}"));
+        }
+    }
+    (all, errors)
+}
+
+/// `apply_outpoint` for `csr storage simulate-consumed`: an error if any service failed, after all the
+/// others were handled.
 pub fn simulate_consumed(
     root: &Path,
     key: &[u8; 32],
     outpoint: &[u8; 36],
     log: &mut dyn Write,
 ) -> Result<usize, String> {
-    apply_outpoint(root, key, outpoint, log)
+    match apply_outpoint(root, key, outpoint, log) {
+        (n, errors) if errors.is_empty() => Ok(n),
+        (n, errors) => Err(format!("{n} entries deleted, but: {}", errors.join("; "))),
+    }
 }
 
-/// Applies the rules for one consumed outpoint; see `simulate_consumed`.
-fn apply_outpoint(
+/// The out points of the rules by service (each list sorted, without duplicates; services without rules are
+/// left out), or why a service's rules cannot be read.
+pub fn rules_by_service(
     root: &Path,
     key: &[u8; 32],
-    outpoint: &[u8; 36],
-    log: &mut dyn Write,
-) -> Result<usize, String> {
-    let op_hex = hex::encode(outpoint);
-    let mut deleted = 0;
-    for dir in service_dirs(root) {
-        let code_hash = dir_code_hash(&dir);
-        let skey = service_key(key, &code_hash);
-        let rules = load_rules(&dir, &skey, &code_hash)?;
-        if !rules.iter().any(|r| r.outpoint == op_hex) {
-            continue;
-        }
-        let store = Store::new(root, &code_hash, *key, 0, 0);
-        for r in rules.iter().filter(|r| r.outpoint == op_hex) {
-            let k = hex::decode(&r.key).map_err(|_| "corrupt rule".to_string())?;
-            if store.delete(&k)? {
-                deleted += 1;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let _ = writeln!(
-                    log,
-                    "{now} delete_on_consume service=0x{code_hash} outpoint=0x{op_hex}"
-                );
-            }
-        }
-        // store.delete may have dropped rules already; reload before removing this outpoint.
-        let rest: Vec<Rule> = load_rules(&dir, &skey, &code_hash)?
-            .into_iter()
-            .filter(|r| r.outpoint != op_hex)
-            .collect();
-        save_rules(&dir, &skey, &code_hash, &rest)?;
-    }
-    Ok(deleted)
-}
-
-/// Out points of all rules of all services, sorted ascending, without duplicates.
-pub fn rule_outpoints(root: &Path, key: &[u8; 32]) -> Result<Vec<[u8; 36]>, String> {
+) -> Vec<(String, Result<Vec<[u8; 36]>, String>)> {
     let mut out = Vec::new();
     for dir in service_dirs(root) {
-        let ch = dir_code_hash(&dir);
-        for r in load_rules(&dir, &service_key(key, &ch), &ch)? {
-            let op: [u8; 36] = hex::decode(&r.outpoint)
-                .ok()
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| "corrupt rule".to_string())?;
-            out.push(op);
+        let service = dir_name(&dir);
+        let rules = Store::new(root, &service, *key, 0, 0).load_rules().and_then(|r| {
+            let ops: Result<std::collections::BTreeSet<_>, _> = r.rules.iter().map(Rule::outpoint).collect();
+            Ok(ops?.into_iter().collect::<Vec<_>>())
+        });
+        if !rules.as_ref().is_ok_and(Vec::is_empty) {
+            out.push((service, rules));
         }
     }
-    out.sort();
-    out.dedup();
-    Ok(out)
+    out
 }
 
-/// For every rule out point asks `is_live`; for `Ok(false)` applies the rules (as `simulate_consumed`),
-/// for `Ok(true)` or `Err(_)` keeps them. Returns the number of deleted entries.
+/// Out points of all readable rules of all services, sorted ascending, without duplicates.
+#[cfg(test)]
+pub fn rule_outpoints(root: &Path, key: &[u8; 32]) -> Result<Vec<[u8; 36]>, String> {
+    let all = rules_by_service(root, key).into_iter().filter_map(|(_, r)| r.ok()).flatten();
+    Ok(all.collect::<std::collections::BTreeSet<_>>().into_iter().collect())
+}
+
+/// For every rule out point asks `is_live`; for `Ok(false)` applies the rules, for `Ok(true)` or `Err(_)`
+/// keeps them. Returns the number of deleted entries. Tests use it; `consumed.rs` is the real watch.
+#[cfg(test)]
 pub fn apply_consumed(
     root: &Path,
     key: &[u8; 32],
@@ -486,7 +577,7 @@ pub fn apply_consumed(
     let mut deleted = 0;
     for op in rule_outpoints(root, key)? {
         if let Ok(false) = is_live(&op) {
-            deleted += simulate_consumed(root, key, &op, log)?;
+            deleted += apply_outpoint(root, key, &op, log).0;
         }
     }
     Ok(deleted)
@@ -587,3 +678,272 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../acceptance/aiworker-fix-runner-delete-on-consume/consumed_watch_tests.rs"]
 mod aiworker_consumed_watch_tests;
+
+#[cfg(test)]
+mod audit_storage_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    const KEY: [u8; 32] = [7; 32];
+
+    fn service(root: &Path, c: &str, per_mb: u64, total_mb: u64) -> Store {
+        Store::new(root, &c.repeat(32), KEY, per_mb, total_mb)
+    }
+
+    /// `n` more entry files in the store's folder, copies of one real entry (written without sync).
+    fn copies(s: &Store, n: u32) {
+        s.put(&[0, 0, 0], b"").unwrap();
+        let bytes = fs::read(s.dir().join(s.file_name(&[0, 0, 0]))).unwrap();
+        for i in 0..n {
+            fs::write(s.dir().join(format!("{i:064x}.e")), &bytes).unwrap();
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir).unwrap().flatten().map(|e| dir_name(&e.path())).collect()
+    }
+
+    #[test]
+    fn audit_p1_6_rule_kept_under_concurrent_watch() {
+        for round in 0..300 {
+            let tmp = crate::test_tmp();
+            let root = tmp.path().to_path_buf();
+            let s = service(&root, "aa", 1, 10);
+            s.put(b"old", b"1").unwrap();
+            s.put(b"new", b"SECRET").unwrap();
+            s.delete_on_consume(b"old", &[1; 36]).unwrap();
+            let barrier = Arc::new(Barrier::new(3));
+            let (b2, r2) = (barrier.clone(), root.clone());
+            let watch = std::thread::spawn(move || {
+                b2.wait();
+                apply_outpoint(&r2, &KEY, &[1; 36], &mut Vec::new())
+            });
+            // An entry that is marked or written again while it is deleted must not come back.
+            let (b3, r3) = (barrier.clone(), root.clone());
+            let mark = std::thread::spawn(move || {
+                b3.wait();
+                service(&r3, "aa", 1, 10).mark_secret(b"old")
+            });
+            barrier.wait();
+            assert_eq!(s.delete_on_consume(b"new", &[2; 36]), Ok(Put::Ok));
+            assert_eq!(watch.join().unwrap(), (1, vec![]));
+            assert!(mark.join().unwrap().is_ok());
+            assert_eq!(rule_outpoints(&root, &KEY), Ok(vec![[2; 36]]), "round {round}");
+            assert_eq!(s.get(b"old"), Ok(None), "round {round}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_process_is_kept_out_by_the_lock_file() {
+        use std::os::fd::AsRawFd;
+        let tmp = crate::test_tmp();
+        let s = service(tmp.path(), "aa", 1, 10);
+        s.put(b"k", b"1").unwrap();
+        // As another process would: an own descriptor, without the mutex.
+        let f = fs::File::open(s.dir().join(disk::LOCK_FILE)).unwrap();
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let root = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            tx.send(service(&root, "aa", 1, 10).put(b"k", b"2")).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+        assert_eq!(s.get(b"k").unwrap().unwrap(), b"1");
+        // Other services go on.
+        assert_eq!(service(tmp.path(), "bb", 1, 10).put(b"k", b"1"), Ok(Put::Ok));
+        drop(f);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(Ok(Put::Ok)));
+        t.join().unwrap();
+        assert_eq!(s.get(b"k").unwrap().unwrap(), b"2");
+    }
+
+    #[test]
+    fn audit_p1_5_quota_counts_disk_cost_per_entry() {
+        // 1 MiB has room for 256 entries of 4 KiB, however small they are.
+        let tmp = crate::test_tmp();
+        let a = service(tmp.path(), "aa", 1, 1024);
+        for i in 0..256u32 {
+            assert_eq!(a.put(&i.to_le_bytes(), b""), Ok(Put::Ok), "entry {i}");
+        }
+        assert_eq!(a.put(b"one-more", b""), Ok(Put::QuotaExceeded));
+        assert_eq!(service_usage(tmp.path(), &a.code_hash), 1024 * 1024);
+        assert_eq!(a.put(&0u32.to_le_bytes(), &[1; 4000]), Ok(Put::Ok), "same cost");
+        assert_eq!(a.put(&0u32.to_le_bytes(), &[1; 4096]), Ok(Put::QuotaExceeded));
+        assert_eq!(a.delete(&1u32.to_le_bytes()), Ok(true));
+        assert_eq!(a.put(b"one-more", b""), Ok(Put::Ok));
+
+        // A service with 50,000 tiny entries from an earlier version.
+        let tmp = crate::test_tmp();
+        let a = service(tmp.path(), "aa", 1, 1024);
+        let b = service(tmp.path(), "bb", 1, 1024);
+        b.put(b"k", b"v").unwrap();
+        copies(&a, 49_999);
+        assert_eq!(start(tmp.path()), Vec::<String>::new());
+        assert_eq!(service_usage(tmp.path(), &a.code_hash), 50_000 * 4096);
+        assert_eq!(a.put(b"one-more", b""), Ok(Put::QuotaExceeded));
+        // Reading, deleting and replacing with the same size still work.
+        assert_eq!(a.get(&[0, 0, 0]), Ok(Some(vec![])));
+        assert_eq!(a.put(&[0, 0, 0], b"x"), Ok(Put::Ok));
+        assert_eq!(a.delete(&[0, 0, 0]), Ok(true));
+        assert_eq!(service_usage(tmp.path(), &a.code_hash), 49_999 * 4096);
+        // A write reads the index, not the files: a file added without it is not counted until the start.
+        fs::write(a.dir().join("added.e"), [0; 34]).unwrap();
+        assert_eq!(b.put(b"k", b"w"), Ok(Put::Ok));
+        assert_eq!(b.put(b"k2", b"w"), Ok(Put::Ok));
+        assert_eq!(service_usage(tmp.path(), &a.code_hash), 49_999 * 4096);
+        start(tmp.path());
+        assert_eq!(service_usage(tmp.path(), &a.code_hash), 50_000 * 4096);
+    }
+
+    #[test]
+    fn audit_p1_5_entry_count_limited() {
+        let tmp = crate::test_tmp();
+        let a = service(tmp.path(), "aa", 1024, 2048);
+        copies(&a, disk::MAX_ENTRIES as u32 - 2);
+        start(tmp.path());
+        assert_eq!(a.put(b"last", b""), Ok(Put::Ok));
+        assert_eq!(a.put(b"one-more", b""), Ok(Put::QuotaExceeded));
+        // The size was not the reason. Existing entries may grow, rules are not entries, others can write.
+        assert_eq!(a.put(b"last", &[1; 10_000]), Ok(Put::Ok));
+        assert_eq!(a.delete_on_consume(b"last", &[1; 36]), Ok(Put::Ok));
+        assert_eq!(service(tmp.path(), "bb", 1024, 2048).put(b"k", b"v"), Ok(Put::Ok));
+        assert_eq!(a.delete(b"last"), Ok(true));
+        assert_eq!(a.put(b"one-more", b""), Ok(Put::Ok));
+        assert_eq!(a.put(b"two-more", b""), Ok(Put::QuotaExceeded));
+    }
+
+    #[test]
+    fn audit_p1_7_unreadable_rules_affect_only_their_service() {
+        let tmp = crate::test_tmp();
+        let [a, b, c] = ["aa", "bb", "cc"].map(|s| service(tmp.path(), s, 1, 10));
+        for s in [&a, &b, &c] {
+            s.put(b"s", b"SECRET").unwrap();
+            s.delete_on_consume(b"s", &[1; 36]).unwrap();
+        }
+        // In the middle: services before and after it must be handled.
+        let rules = b.dir().join(RULES_FILE);
+        fs::write(&rules, b"damaged").unwrap();
+        assert_eq!(apply_consumed(tmp.path(), &KEY, &mut |_| Ok(false), &mut Vec::new()), Ok(2));
+        assert_eq!([&a, &b, &c].map(|s| s.get(b"s").unwrap().is_some()), [false, true, false]);
+        let (n, errors) = apply_outpoint(tmp.path(), &KEY, &[1; 36], &mut Vec::new());
+        assert!(n == 0 && errors.len() == 1 && errors[0].contains(&b.code_hash), "{errors:?}");
+        assert!(simulate_consumed(tmp.path(), &KEY, &[1; 36], &mut Vec::new()).is_err());
+        assert!(rules_error(tmp.path(), &b.code_hash, &KEY).is_some());
+        assert!(rules_error(tmp.path(), &a.code_hash, &KEY).is_none());
+
+        // Nothing replaces the damaged file, and nothing is changed without its rules.
+        assert!(b.delete_on_consume(b"t", &[2; 36]).is_err());
+        assert!(b.put(b"t", b"1").is_err() && b.delete(b"s").is_err());
+        start(tmp.path());
+        migrate_v1(tmp.path(), &KEY).unwrap();
+        assert_eq!(fs::read(&rules).unwrap(), b"damaged");
+        assert_eq!(b.get(b"s").unwrap().unwrap(), b"SECRET");
+
+        // The operator moves the file away: the service works again.
+        fs::rename(&rules, tmp.path().join("rules.old")).unwrap();
+        assert!(rules_error(tmp.path(), &b.code_hash, &KEY).is_none());
+        assert_eq!(b.put(b"t", b"1"), Ok(Put::Ok));
+    }
+
+    #[test]
+    fn audit_p1_8_put_after_consume_refused() {
+        let tmp = crate::test_tmp();
+        let s = service(tmp.path(), "aa", 1, 10);
+        assert_eq!(s.delete_on_consume(b"later", &[1; 36]), Ok(Put::Ok));
+        assert_eq!(apply_outpoint(tmp.path(), &KEY, &[1; 36], &mut Vec::new()), (0, vec![]));
+        assert_eq!(rule_outpoints(tmp.path(), &KEY), Ok(vec![]));
+        assert_eq!(s.put(b"later", b"SECRET"), Ok(Put::Consumed));
+        assert_eq!(s.get(b"later"), Ok(None));
+        // It stays so, also when a new rule is registered. Other keys and other services are not affected.
+        start(tmp.path());
+        assert_eq!(s.delete_on_consume(b"later", &[2; 36]), Ok(Put::Ok));
+        assert_eq!(s.put(b"later", b"SECRET"), Ok(Put::Consumed));
+        assert_eq!(s.put(b"other", b"1"), Ok(Put::Ok));
+        assert_eq!(service(tmp.path(), "bb", 1, 10).put(b"later", b"1"), Ok(Put::Ok));
+        // In the safe order the entry is deleted, without a marker.
+        assert_eq!(s.delete_on_consume(b"other", &[3; 36]), Ok(Put::Ok));
+        assert_eq!(apply_outpoint(tmp.path(), &KEY, &[3; 36], &mut Vec::new()).0, 1);
+        assert_eq!(s.put(b"other", b"2"), Ok(Put::Ok));
+        // Only the service itself can end it, by deleting the key.
+        assert_eq!(s.delete(b"later"), Ok(false));
+        assert_eq!(s.put(b"later", b"1"), Ok(Put::Ok));
+
+        // Rules and markers have one common limit, so every rule can become a marker.
+        let s = service(tmp.path(), "cc", 1, 10);
+        for i in 0..MAX_RULES_PER_SERVICE as u32 {
+            assert_eq!(s.delete_on_consume(&i.to_le_bytes(), &[4; 36]), Ok(Put::Ok));
+        }
+        assert_eq!(apply_outpoint(tmp.path(), &KEY, &[4; 36], &mut Vec::new()), (0, vec![]));
+        assert_eq!(s.load_rules().unwrap().consumed.len(), MAX_RULES_PER_SERVICE);
+        assert_eq!(s.delete_on_consume(b"new", &[5; 36]), Ok(Put::QuotaExceeded));
+        assert_eq!(s.put(&9u32.to_le_bytes(), b"1"), Ok(Put::Consumed));
+    }
+
+    #[test]
+    fn audit_p1_14_tmp_files_removed_at_start() {
+        let tmp = crate::test_tmp();
+        let s = service(tmp.path(), "aa", 1, 10);
+        s.put(b"k", b"SECRET").unwrap();
+        s.delete_on_consume(b"k", &[1; 36]).unwrap();
+        let entry = s.file_name(b"k");
+        let bytes = fs::read(s.dir().join(&entry)).unwrap();
+        let mut before = names(&s.dir());
+        before.sort();
+        // What a crash leaves behind: with the name of earlier versions, and with a unique one.
+        let old = entry.replace(".e", ".tmp");
+        for name in [old.as_str(), "rules.tmp", &format!("{entry}.0123456789abcdef.tmp")] {
+            fs::write(s.dir().join(name), &bytes).unwrap();
+        }
+        fs::write(tmp.path().join("index.json.0123456789abcdef.tmp"), b"{}").unwrap();
+        // The start waits for the lock, because a file could belong to a write in another process.
+        let lock = s.lock().unwrap();
+        let root = tmp.path().to_path_buf();
+        let t = std::thread::spawn(move || start(&root));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(s.dir().join(&old).exists() && !t.is_finished());
+        drop(lock);
+        assert_eq!(t.join().unwrap(), Vec::<String>::new());
+        let mut after = names(&s.dir());
+        after.sort();
+        assert_eq!(after, before);
+        assert!(names(tmp.path()).iter().all(|n| !n.ends_with(".tmp")));
+        assert_eq!(s.get(b"k").unwrap().unwrap(), b"SECRET");
+        assert_eq!(service_usage(tmp.path(), &s.code_hash), 2 * 4096);
+        // After the deletion no copy is left.
+        assert_eq!(apply_outpoint(tmp.path(), &KEY, &[1; 36], &mut Vec::new()).0, 1);
+        assert_eq!(names(&s.dir()), [disk::LOCK_FILE]);
+    }
+
+    #[test]
+    fn audit_p1_15_total_quota_reserved() {
+        // 16 services write 600 KiB at the same time. The total of 4 MiB has room for six.
+        for _ in 0..5 {
+            let tmp = crate::test_tmp();
+            let barrier = Arc::new(Barrier::new(16));
+            let threads: Vec<_> = (0..16u8)
+                .map(|n| {
+                    let (barrier, root) = (barrier.clone(), tmp.path().to_path_buf());
+                    std::thread::spawn(move || {
+                        let s = Store::new(&root, &format!("{n:02x}").repeat(32), KEY, 4, 4);
+                        barrier.wait();
+                        s.put(b"k", &vec![n; 600 * 1024]).unwrap()
+                    })
+                })
+                .collect();
+            let results: Vec<Put> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(results.iter().filter(|r| **r == Put::Ok).count(), 6, "{results:?}");
+            let on_disk: u64 = service_dirs(tmp.path())
+                .iter()
+                .flat_map(|d| fs::read_dir(d).unwrap().flatten())
+                .map(|e| e.metadata().unwrap().len().div_ceil(4096) * 4096)
+                .sum();
+            assert!(on_disk <= 4 * 1024 * 1024, "{on_disk}");
+            let counted = || -> u64 {
+                (0..16u8).map(|n| service_usage(tmp.path(), &format!("{n:02x}").repeat(32))).sum()
+            };
+            assert_eq!(counted(), on_disk);
+            start(tmp.path());
+            assert_eq!(counted(), on_disk);
+        }
+    }
+}
