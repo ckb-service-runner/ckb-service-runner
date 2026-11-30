@@ -28,9 +28,10 @@ Runner wallet
 - [ ] One wallet transaction journal shared by the daemon and the CLI, with a lock between processes: inputs stay
       reserved until a transaction is committed or definitely rejected; replaced payments are shown to the operator
 
-- [ ] Before signing, verify every input against the transaction that created it (hash computed locally) and take its
-      capacity, lock, type and data from there; absolute fee limit on verified capacities (wallet, registration, jobs,
-      `csr service publish`)
+- [ ] One shared pre-signing check for every transaction CSR signs (settlement, registration create/update/refresh/remove,
+      sweep, send, `csr service publish`): verify every input against the transaction that created it (hash computed
+      locally) and take capacity, lock, type and data from there; exact expected locks and types per input; the finished
+      transaction is checked against its expected outputs, with an absolute fee limit
 
 Node checks (R2)
 - [ ] Tip age limit (and no timestamps in the future) before a node counts as Synced; `best_known` below the tip treated
@@ -86,6 +87,21 @@ Job handling
 - [ ] The runner skips underfunded jobs and jobs above the payload limit before running them
 - [ ] Catalog shows the manifest publisher as "not verified" until the new manifest contract is deployed
 
+Jobs and settlement
+- [ ] Check that a job can be settled before running it: trigger format, exact lock args, funding, size, refund lock,
+      fee limit (trial settlement) and an expiry margin; no retries for errors that will not change
+- [ ] Fair job ranking: minimum `max_cycles` and tip, limit on failed runs per service, places for other services
+- [ ] Skeleton guard knows the code hashes of all CSR deployments (incl. older testnet versions) and all arg lengths;
+      a way to find and remove old registrations with the current release
+- [ ] `publish --update` builds the output type locally from the deployment and the Type ID; system dep groups built in
+- [ ] Registration refresh: verified input, payout and endpoint set locally, attestation signature checked
+- [ ] Run results and logs stored with size limits; the keeper loads only what it needs; cleanup at start
+- [ ] A dropped settlement in a batch does not drop the others; settlements rebuilt without re-running the service
+- [ ] A run is marked lost only when the job cell itself was spent by a committed transaction
+- [ ] Settled only after confirmations (with block hash), reorg handling; interrupted runs counted
+- [ ] Fewer node requests per job (refund lock found once, watched cells only for approved jobs)
+- [ ] `csr service run-local` and service approvals respect the mainnet lock; re-approval at unlock
+
 Contracts (one testnet redeploy; old testnet cells keep the old code)
 - [ ] Service manifest: creation needs an input with the publisher's lock
 - [ ] Job lock: refund and tip outputs must be plain cells (no type, no data); the refund path checks the refunded amount
@@ -114,7 +130,7 @@ Monitor protocol (with the monitor repository)
 
 Dependencies and release
 - [ ] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
-- [ ] Items from the remaining review passes (settlement, installers and update) are added here when those passes are done
+- [ ] Items from the remaining review passes (installers and update) are added here when those passes are done
 - [ ] Publish the review report with the 0.7.1 release
 
 ## Runner release 0.7.0: security hardening (merged 27 Nov 2026, release pending)
