@@ -21,6 +21,9 @@ We aim to acknowledge reports within 7 days.
 
 ## Status
 
-Still pre-alpha. Mainnet runs as a node dashboard only, and the Service Runtime stays off on mainnet until the audit
+Still pre-alpha. Mainnet runs as a node dashboard only, and the Service Runtime stays off on mainnet until the review
 findings are closed. Do not run on mainnet with value at stake. What CSR reads, sends and which privileges it has:
 [docs/security-model.md](docs/security-model.md).
+
+Security review of v0.7.0 (summary, fix status, what operators should do until 0.7.1):
+[docs/security-review.md](docs/security-review.md).

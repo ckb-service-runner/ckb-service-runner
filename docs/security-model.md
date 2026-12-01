@@ -85,7 +85,10 @@ Use both: the signature ties a file to the release key, the attestation ties it 
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
-- No independent security audit yet. It is planned before the mainnet Service Runtime.
+- No paid, independent audit (open-source project without a budget); one may follow later through Community Fund DAO
+  funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on
+  AI-assisted reviews with two models, regression tests, a public testnet phase of at least four months and community
+  review; see [docs/security-review.md](security-review.md) for the approach and its limits.
 - Testnet and mainnet services of one machine share one data root (as on Linux).
 - The monitor is trusted for ranking; CSR cannot verify its ranking.
 - A compromised service account can read the node key for as long as CSR is installed.
