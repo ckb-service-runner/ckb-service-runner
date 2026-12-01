@@ -89,6 +89,9 @@ pub struct Responder {
     overflow: Mutex<Bucket>,
     quota: KeyQuota,
     trusted: Vec<IpAddr>,
+    /// A test sets the time of the address limits here.
+    #[cfg(test)]
+    clock: Mutex<Option<Instant>>,
 }
 
 pub type Rej = (StatusCode, &'static str);
@@ -110,6 +113,8 @@ impl Responder {
             overflow: Mutex::new(Bucket::full(BAD_BURST, Instant::now())),
             quota: KeyQuota::default(),
             trusted,
+            #[cfg(test)]
+            clock: Mutex::new(None),
         })
     }
 
@@ -141,9 +146,17 @@ impl Responder {
         peer
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = *self.clock.lock().unwrap() {
+            return t;
+        }
+        Instant::now()
+    }
+
     /// Charges one request with a wrong signature to the address; false when the address is out of tokens.
     fn charge_bad(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
+        let now = self.now();
         let key = crate::server::addr_key(ip);
         let mut m = self.bad.lock().unwrap();
         if !m.contains_key(&key) && m.len() >= MAX_TRACKED {
@@ -517,6 +530,9 @@ mod audit_tests {
         let node = good_node().await;
         let s = runner(tmp.path(), "inbound", &[("https://m.example".into(), mpk)], &node).await;
         let r = Responder::new(s.clone());
+        // The time stands still, however long the requests take.
+        let start = Instant::now();
+        *r.clock.lock().unwrap() = Some(start);
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
         // Malformed requests store nothing at all.
         for _ in 0..1000 {
@@ -541,6 +557,16 @@ mod audit_tests {
         }
         assert!(r.tracked() <= MAX_TRACKED);
         assert_eq!(r.process(ip, bad.as_bytes()).await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        // Its limit gives exactly one request back after the refill time, not earlier.
+        let ms = Duration::from_millis(1);
+        for (after, code) in [
+            (BAD_REFILL - ms, StatusCode::TOO_MANY_REQUESTS),
+            (BAD_REFILL + ms, StatusCode::FORBIDDEN),
+            (BAD_REFILL + ms, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            *r.clock.lock().unwrap() = Some(start + after);
+            assert_eq!(r.process(ip, bad.as_bytes()).await.unwrap_err().0, code, "{after:?}");
+        }
         // IPv6 addresses of one /64 share one record.
         let before = r.tracked();
         for i in 0..50u16 {
