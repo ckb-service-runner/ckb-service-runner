@@ -9,7 +9,9 @@ pub const LAG_LIMIT: u64 = 5;
 pub const TIP_OLD_MS: u64 = 15 * 60 * 1000;
 /// A tip this far ahead of the local clock is not believed.
 pub const TIP_FUTURE_MS: u64 = 5 * 60 * 1000;
-/// The tip must be old in this many polls in a row before the node is no longer `Synced`.
+/// A `Synced` node must have an old tip in this many polls in a row before it is no longer `Synced`
+/// (polls that do not check the age do not count and do not interrupt the row). Without a `Synced`
+/// poll before (since the start or the last outage), one poll with an old tip is enough.
 pub const OLD_POLLS: u32 = 3;
 /// `best_known` may be at most this many blocks below the tip.
 pub const BEST_KNOWN_BELOW_LIMIT: u64 = 10;
@@ -100,6 +102,10 @@ pub struct R2Report {
     pub ibd: Option<bool>,
     /// The tip timestamp is older than `TIP_OLD_MS` in this poll (the state changes after `OLD_POLLS` polls in a row).
     pub tip_old: bool,
+    /// The tip's age was checked in this poll and the tip is recent. Both flags are false when the age
+    /// was not checked (unreachable, wrong chain, syncing, no timestamp, timestamp in the future).
+    #[serde(skip)]
+    pub tip_recent: bool,
 }
 
 impl R2Report {
@@ -115,6 +121,7 @@ impl R2Report {
             outbound_peers: None,
             ibd: None,
             tip_old: false,
+            tip_recent: false,
         }
     }
 }
@@ -220,8 +227,8 @@ pub fn evaluate(s: &Snapshot, expected_chain: &str) -> R2Report {
     evaluate_at(s, expected_chain, now_ms(), OLD_POLLS - 1)
 }
 
-/// Pure R2 evaluation at `now_ms`; the first matching rule wins. `old_before` = how many polls in a row
-/// before this one had an old tip.
+/// Pure R2 evaluation at `now_ms`; the first matching rule wins. `old_before` = how many polls with an
+/// old tip to count before this one.
 pub fn evaluate_at(s: &Snapshot, expected_chain: &str, now_ms: u64, old_before: u32) -> R2Report {
     let mut r = R2Report::unknown();
     r.tip = s.tip.as_ref().map(|t| t.number);
@@ -304,13 +311,13 @@ pub fn evaluate_at(s: &Snapshot, expected_chain: &str, now_ms: u64, old_before: 
                 if old_before.saturating_add(1) >= OLD_POLLS {
                     r.state = R2State::Syncing;
                     r.reasons.push(format!(
-                        "tip is {} min old in {OLD_POLLS} polls in a row: the node may be behind ({CLOCK_NOTE})",
+                        "tip is {} min old: the node may be behind ({CLOCK_NOTE})",
                         (now_ms - ts) / 60_000
                     ));
                     return r;
                 }
             }
-            Some(_) => {}
+            Some(_) => r.tip_recent = true,
         }
         if let Some(bk) = r.best_known {
             if let Some(tip) = r.tip.filter(|t| bk.saturating_add(BEST_KNOWN_BELOW_LIMIT) < *t) {

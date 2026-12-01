@@ -187,8 +187,10 @@ pub struct NodeClient {
     network: String,
     /// The genesis hash was confirmed at this connection (asked again after an outage or a mismatch).
     genesis_ok: AtomicBool,
-    /// Polls in a row with an old tip.
+    /// Polls with an old tip since the last recent one. Polls that do not check the age keep it.
     old_polls: AtomicU32,
+    /// A poll was `Synced` since the start or the last outage.
+    was_synced: AtomicBool,
 }
 
 impl NodeClient {
@@ -199,6 +201,7 @@ impl NodeClient {
             network: network.to_string(),
             genesis_ok: AtomicBool::new(false),
             old_polls: AtomicU32::new(0),
+            was_synced: AtomicBool::new(false),
         }
     }
 
@@ -221,7 +224,12 @@ impl NodeClient {
     /// One poll; at most `limit` for all of it.
     pub async fn poll_within(&self, limit: Duration) -> Polled {
         let ask_genesis = !self.genesis_ok.load(Ordering::Acquire);
-        let before = self.old_polls.load(Ordering::Acquire);
+        // Without a `Synced` poll before, the first old tip already counts.
+        let before = if self.was_synced.load(Ordering::Acquire) {
+            self.old_polls.load(Ordering::Acquire)
+        } else {
+            r2::OLD_POLLS - 1
+        };
         let run = poll_inner(&self.rpc, &self.network, ask_genesis, before);
         let mut p = match tokio::time::timeout(limit, run).await {
             Ok(p) => p,
@@ -246,11 +254,19 @@ impl NodeClient {
             .is_none_or(|g| p.snap.genesis_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(g)));
         if outage {
             self.genesis_ok.store(false, Ordering::Release);
+            self.was_synced.store(false, Ordering::Release);
         } else if p.snap.genesis_asked {
             self.genesis_ok.store(genesis_fine, Ordering::Release);
         }
-        self.old_polls
-            .store(if p.report.tip_old { before.saturating_add(1) } else { 0 }, Ordering::Release);
+        // Only a recent tip ends the row; a poll that did not check the age changes nothing.
+        if p.report.tip_recent {
+            self.old_polls.store(0, Ordering::Release);
+        } else if p.report.tip_old {
+            self.old_polls.fetch_add(1, Ordering::AcqRel);
+        }
+        if p.report.state == R2State::Synced {
+            self.was_synced.store(true, Ordering::Release);
+        }
         p
     }
 }
@@ -402,5 +418,179 @@ mod audit_node_tests {
         assert_ne!(p.report.state, R2State::Synced);
         assert!(!st.set_polled(p));
         assert_eq!(st.r2_state(), R2State::Synced);
+    }
+
+    /// What the changeable mock node reports.
+    #[derive(Clone)]
+    struct Answers {
+        up: bool,
+        chain: &'static str,
+        ibd: bool,
+        tip: u64,
+        best_known: u64,
+        /// Age of the tip timestamp.
+        age_ms: u64,
+        genesis: Option<&'static str>,
+    }
+
+    /// A mock node whose answers a test can change; it records the calls.
+    #[derive(Clone)]
+    struct Node {
+        url: String,
+        a: std::sync::Arc<std::sync::Mutex<Answers>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+
+    const YEAR_MS: u64 = 365 * 86_400_000;
+
+    impl Node {
+        async fn start() -> Node {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let node = Node {
+                url: format!("http://{}", l.local_addr().unwrap()),
+                a: std::sync::Arc::new(std::sync::Mutex::new(Answers {
+                    up: true,
+                    chain: "ckb_testnet",
+                    ibd: false,
+                    tip: 1000,
+                    best_known: 1000,
+                    age_ms: 0,
+                    genesis: Some(r2::GENESIS_TESTNET),
+                })),
+                calls: Default::default(),
+            };
+            let n = node.clone();
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(move |axum::Json(q): axum::Json<Value>| async move {
+                    let m = q["method"].as_str().unwrap_or("").to_string();
+                    n.calls.lock().unwrap().push((m.clone(), q["params"].clone()));
+                    let a = n.a.lock().unwrap().clone();
+                    if !a.up {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    let hex = |n: u64| format!("0x{n:x}");
+                    let r = match m.as_str() {
+                        "get_blockchain_info" => json!({"chain": a.chain, "is_initial_block_download": a.ibd}),
+                        "sync_state" => json!({"ibd": a.ibd, "best_known_block_number": hex(a.best_known)}),
+                        "get_tip_header" => json!({"number": hex(a.tip), "hash": "0xab", "epoch": "0x1",
+                            "timestamp": hex(r2::now_ms() - a.age_ms)}),
+                        "get_block_hash" => json!(a.genesis),
+                        "local_node_info" => json!({"version": "0.210.0", "node_id": "QmNode"}),
+                        "get_peers" => json!([{"is_outbound": true}]),
+                        "get_indexer_tip" => json!({"block_number": hex(a.tip)}),
+                        "tx_pool_info" => json!({"pending": "0x0", "proposed": "0x0"}),
+                        _ => Value::Null,
+                    };
+                    Ok(axum::Json(json!({"jsonrpc": "2.0", "id": 1, "result": r})))
+                }),
+            );
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            node
+        }
+
+        fn set(&self, f: impl FnOnce(&mut Answers)) {
+            f(&mut self.a.lock().unwrap());
+        }
+
+        fn client(&self) -> NodeClient {
+            NodeClient::new(&self.url, "testnet")
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).count()
+        }
+    }
+
+    async fn state(c: &NodeClient) -> R2State {
+        c.poll().await.report.state
+    }
+
+    #[tokio::test]
+    async fn audit_p8_2_client_frozen_node_never_synced() {
+        let n = Node::start().await;
+        n.set(|a| a.age_ms = YEAR_MS);
+        let c = n.client();
+        for i in 0..6 {
+            assert_eq!(state(&c).await, R2State::Syncing, "poll {i}");
+        }
+        // A recent tip ends the row at once.
+        n.set(|a| a.age_ms = 0);
+        assert_eq!(state(&c).await, R2State::Synced);
+    }
+
+    #[tokio::test]
+    async fn audit_p8_2_client_height_zero_never_synced() {
+        let n = Node::start().await;
+        n.set(|a| {
+            a.age_ms = YEAR_MS;
+            a.tip = 0;
+            a.best_known = 0;
+        });
+        let c = n.client();
+        for i in 0..6 {
+            assert_eq!(state(&c).await, R2State::Syncing, "poll {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p8_2_client_frozen_node_with_outages() {
+        // Frozen from the start, with one-poll outages at different distances.
+        let n = Node::start().await;
+        n.set(|a| a.age_ms = YEAR_MS);
+        let c = n.client();
+        for polls in [1, 2, 3, 1] {
+            for _ in 0..polls {
+                assert_eq!(state(&c).await, R2State::Syncing);
+            }
+            n.set(|a| a.up = false);
+            assert_eq!(state(&c).await, R2State::Unreachable);
+            n.set(|a| a.up = true);
+        }
+        // Synced first, then frozen, with an outage before the third old tip: not Synced again.
+        n.set(|a| a.age_ms = 0);
+        assert_eq!(state(&c).await, R2State::Synced);
+        n.set(|a| a.age_ms = YEAR_MS);
+        assert_eq!(state(&c).await, R2State::Synced);
+        for _ in 0..3 {
+            n.set(|a| a.up = false);
+            assert_eq!(state(&c).await, R2State::Unreachable);
+            n.set(|a| a.up = true);
+            assert_eq!(state(&c).await, R2State::Syncing);
+            assert_eq!(state(&c).await, R2State::Syncing);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p8_2_client_counts_old_tips_while_synced() {
+        let n = Node::start().await;
+        let c = n.client();
+        assert_eq!(state(&c).await, R2State::Synced);
+        // Three old tips in a row are needed, and the state stays after that.
+        n.set(|a| a.age_ms = YEAR_MS);
+        assert_eq!(state(&c).await, R2State::Synced);
+        assert_eq!(state(&c).await, R2State::Synced);
+        for _ in 0..3 {
+            assert_eq!(state(&c).await, R2State::Syncing);
+        }
+        // A recent tip starts the count again.
+        n.set(|a| a.age_ms = 0);
+        assert_eq!(state(&c).await, R2State::Synced);
+        n.set(|a| a.age_ms = YEAR_MS);
+        assert_eq!(state(&c).await, R2State::Synced);
+        // Polls that do not check the age keep the count.
+        n.set(|a| a.chain = "ckb");
+        assert_eq!(state(&c).await, R2State::Degraded);
+        n.set(|a| a.chain = "ckb_testnet");
+        assert_eq!(state(&c).await, R2State::Synced);
+        n.set(|a| a.ibd = true);
+        assert_eq!(state(&c).await, R2State::Syncing);
+        n.set(|a| {
+            a.ibd = false;
+            a.best_known = a.tip + r2::LAG_LIMIT + 1;
+        });
+        assert_eq!(state(&c).await, R2State::Syncing);
+        n.set(|a| a.best_known = a.tip);
+        assert_eq!(state(&c).await, R2State::Syncing, "the third old tip");
     }
 }
