@@ -46,6 +46,12 @@ with the tool reports.
   see the tool classification below.
 - GitHub CodeQL and secret scanning were enabled during the review. Their results are on newer commits and are not part of
   the 499 items or of the tool classification. The first CodeQL run on `main` was on 29 November 2026, at `5f05bd9`.
+- **CodeQL:** all **17** alerts open on `main` on 1 December 2026 were checked one by one (JavaScript results from `980429d`,
+  Rust results from `a074367`; the two commits differ only in a document): **1 real, 3 false positives, 13 in test code
+  only**. The real one has a low impact: a dashboard link with a special page name could break the page in that browser
+  tab, without running code or reaching data. It is fixed in 0.7.1 with a regression test
+  (`audit_codeql_router_opens_only_own_pages`). It is not one of the 81 findings. No alert was dismissed on GitHub, and
+  CodeQL has not run on the 0.7.1 code yet.
 - The passes ran offline in scratch copies, against mock nodes and a private development chain; no public network was
   used.
 
