@@ -1,7 +1,10 @@
 # AI-assisted security review: CSR v0.7.0 (78a411b)
 
 > **This is not an independent audit.** It is an AI-assisted review of the CSR source at commit `78a411b` (v0.7.0).
-> The independent audit planned before the mainnet Service Runtime is a separate milestone (see `docs/roadmap.md`).
+> It is one part of the approach in `docs/security-review.md`: AI-assisted reviews with two models (first Claude, then
+> GPT, including Pass 7), regression tests, at least four months of public testnet, and community review. These steps
+> can miss problems and do not replace an independent audit. A later independent audit through Community Fund DAO
+> funding stays possible once developer adoption and the number of nodes justify it; there is no timeline.
 
 ## Method
 
