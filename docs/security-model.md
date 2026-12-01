@@ -128,10 +128,10 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
 - The review of v0.7.0 did not cover installers and update (Pass 7), and the next monitor protocol version (signed
   attestation request, monitor named in proofs and check-ins, runner named in challenges) is not done yet.
-- No independent security audit. The approach (`docs/security-review.md`) is AI-assisted reviews with two models (first
-  Claude, then GPT, including Pass 7), regression tests, at least four months of public testnet, and community review.
-  These steps can miss problems and do not replace an independent audit. A later independent audit through Community
-  Fund DAO funding stays possible once developer adoption and the number of nodes justify it; there is no timeline.
+- No paid, independent audit (open-source project without a budget); one may follow later through Community Fund DAO
+  funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on
+  AI-assisted reviews with two models, regression tests, a public testnet phase of at least four months and community
+  review; see [docs/security-review.md](security-review.md) for the approach and its limits.
 - Testnet and mainnet services of one machine share one data root (as on Linux).
 - The monitor is trusted for ranking; CSR cannot verify its ranking.
 - A compromised service account can read the node key for as long as CSR is installed.

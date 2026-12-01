@@ -1,10 +1,36 @@
 # AI-assisted security review: CSR v0.7.0 (78a411b)
 
 > **This is not an independent audit.** It is an AI-assisted review of the CSR source at commit `78a411b` (v0.7.0).
-> It is one part of the approach in `docs/security-review.md`: AI-assisted reviews with two models (first Claude, then
-> GPT, including Pass 7), regression tests, at least four months of public testnet, and community review. These steps
-> can miss problems and do not replace an independent audit. A later independent audit through Community Fund DAO
-> funding stays possible once developer adoption and the number of nodes justify it; there is no timeline.
+> It was done by the maintainer. CSR is an open-source project without a budget for a commercial audit; see
+> [How CSR is secured](#how-csr-is-secured) for what is done instead, and for the limits of that approach. The section
+> has the same text as in [docs/security-review.md](security-review.md).
+
+## How CSR is secured
+
+CSR has no budget for a commercial audit. Security rests on four layers:
+
+1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
+   is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
+   later release that changes security-relevant code gets a review in the same way before it is released.
+2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Every fix gets a
+   regression test, every proof-of-concept is run again against the fix, and a mutation check removes protections on
+   purpose to find tests that would not notice.
+3. **A long public testnet phase.** The Service Runtime runs on testnet for at least four months, with real operators,
+   jobs and services, before it can be unlocked on mainnet. Mainnet stays a dashboard until then.
+4. **The community.** The code, the specs and, after each release, the review reports are public. Anyone can review them
+   and report issues privately (see [SECURITY.md](../SECURITY.md)).
+
+**A later independent audit stays possible.** Once enough developers build on CSR and enough nodes run it, an independent
+audit could be funded through a Nervos Community Fund DAO proposal. There is no timeline for this; it depends on
+adoption.
+
+**Limits of this approach.** AI review is fast and broad, but not complete. Published 2026 benchmarks of frontier models
+on real-world smart-contract incidents report detection of roughly 40 to 65 percent of the known vulnerabilities, and
+the same studies find that models most often miss deep, protocol-specific issues
+([ReEVMBench](https://yajin.org/blog/2026-03-18-ai-smart-contract-audit-reevmbench/),
+[CyberChainBench](https://arxiv.org/abs/2606.26216)). A second model, the testnet phase and community review are meant
+to cover part of that gap; they do not close it completely. Operators should treat CSR as pre-alpha software and keep
+the amounts at stake small.
 
 ## Method
 
