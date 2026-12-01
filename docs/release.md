@@ -126,8 +126,11 @@ separate from a runner release.
 - **Every redeploy of the job lock also creates a new registry type hash** (AD14). One registration then never
   serves two job-lock versions. The registry type hash changes when the `csr-registry` code or its args (the
   `config_id`) change. If neither changes by itself, deploy with a **new config cell** (without `--keep-config`).
-  `csr-dev deploy-contracts --keep-config` refuses a changed job lock with an unchanged registry. Before you publish
-  the new deployment file, check that its `registry_type_hash` differs from the old one.
+  `csr-dev deploy-contracts --keep-config` computes the new registry type hash before it deploys anything and refuses
+  a changed job lock if that hash would stay the same. Before you publish the new deployment file, check that its
+  `registry_type_hash` differs from the one of **every** earlier deployment with another job lock. A deployment made
+  in another way (by hand, with another tool) needs the same check. This is a deployment rule only: the job lock
+  itself does not check it, and it does not change existing cells.
 - A new `csr-config-type` changes the code of the registry and of the job lock (both embed its hash) and needs
   a new config cell. Its lock can never change, so choose it carefully (`spec/registry.md` §1). The monitor must add
   a recent block as a **header dep** to every clock update before it uses the new config cell.
