@@ -559,6 +559,10 @@ impl Keeper {
             pause(st, batch.iter().map(|(r, _)| r), &why)?;
             return Ok(format!("{summary}; held: {why}"));
         }
+        #[cfg(test)]
+        if let Some(h) = &self.hook {
+            h("before_runs", "");
+        }
         // The node state and the resources are read again right before the programs run.
         let late = if !synced(st) {
             Some("node not synced".to_string())
@@ -3552,6 +3556,46 @@ mod audit_state_tests {
         r.w.lock().unwrap().commit(&tx, 1050);
         tick_at(&mut k, &r, 1100).await;
         assert_eq!(r.run_of(&job).0, COMMITTED);
+    }
+
+    #[tokio::test]
+    async fn audit_p8_7_node_and_resources_checked_before_runs() {
+        use crate::resources::{Cpu, Disk, Ram, Resources};
+        let res = |free_gb| Resources {
+            cpu: Cpu { total_percent: 1.0, csr_percent: 1.0, ckb_percent: None },
+            ram: Ram { total_mb: 64_000, free_mb: 32_000, csr_mb: 100 },
+            disk: Disk { free_gb, total_gb: 1000 },
+        };
+        // The state changes after all earlier checks of the same tick (`hold` was empty).
+        for (case, why) in [("state", "not synced"), ("age", "not synced"), ("disk", "free disk")] {
+            let r = ready().await;
+            let job = r.add_job(400 * CKB, &data(5000), &refund());
+            *r.st.resources.write().unwrap() = Some(res(500));
+            let (st, changed) = (r.st.clone(), AtomicUsize::new(0));
+            let (mut k, executed) = keeper(&r, move |point, _| {
+                if point == "before_runs" && changed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    match case {
+                        "state" => st.node.write().unwrap().report.state = R2State::Syncing,
+                        "age" => {
+                            let old = crate::node::SYNCED_FRESH_FOR + Duration::from_secs(5);
+                            st.node.write().unwrap().polled_at = Instant::now().checked_sub(old).unwrap();
+                        }
+                        _ => *st.resources.write().unwrap() = Some(res(0)),
+                    }
+                }
+            })
+            .await;
+            let summary = k.tick(&r.st, &r.cfg, true, None).await.unwrap();
+            assert_eq!((r.run_of(&job).0.as_str(), executed.load(Ordering::SeqCst)), (PAUSED, 0), "{case}");
+            assert!(summary.contains("held: ") && summary.contains(why), "{case}: {summary}");
+            assert!(r.sent().is_empty(), "{case}");
+            // Control: it runs once everything is fine again.
+            set_r2(&r, R2State::Synced);
+            r.st.node.write().unwrap().polled_at = Instant::now();
+            *r.st.resources.write().unwrap() = Some(res(500));
+            tick_at(&mut k, &r, 1001).await;
+            assert_eq!((r.run_of(&job).0.as_str(), executed.load(Ordering::SeqCst)), (SUBMITTING, 1), "{case}");
+        }
     }
 
     #[tokio::test]

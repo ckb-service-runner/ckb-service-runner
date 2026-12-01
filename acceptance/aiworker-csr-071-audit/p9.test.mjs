@@ -8,6 +8,9 @@ test('both listeners use the limited server', () => {
   const run = read('runner', 'src', 'run.rs');
   assert.doesNotMatch(run, /axum::serve\s*\(/);
   assert.ok((run.match(/serve_with_limits\s*\(/g) || []).length >= 2, 'dashboard and ping listener');
+  // With the production limits (their values are tested in server.rs).
+  assert.match(run, /ServerLimits::dashboard\(\)/);
+  assert.match(run, /ServerLimits::ping\(/);
 });
 
 test('the challenge time check cannot overflow', () => {

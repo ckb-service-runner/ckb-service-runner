@@ -360,6 +360,57 @@ mod tests {
     }
 
     #[test]
+    fn audit_p1_4_fake_identity_gets_own_storage_and_signature() {
+        use crate::testnode::{call_elf, Arg, VM_BUF};
+        use sha2::{Digest, Sha256};
+        let tmp = crate::test_tmp();
+        let root = tmp.path().join("root");
+        let cfg = Config::default();
+        let (buf, len) = (Arg::N(VM_BUF), Arg::N(VM_BUF + 64));
+        let (msg, sig) = (Arg::N(VM_BUF + 128), Arg::N(VM_BUF + 256));
+        // Reads the entry "KEY1" (the first call only learns its length, at `len`).
+        let get: (u32, &[Arg]) = (7010, &[Arg::Data, Arg::N(4), buf, len, Arg::N(0)]);
+        let result: (u32, &[Arg]) = (7031, &[buf, Arg::N(4)]);
+        // The victim returns its entry and stores "KEY1" in it; the other program stores eight zero bytes.
+        let victim = call_elf(&[get, get, result, (7011, &[Arg::Data, Arg::N(4), Arg::Data, Arg::N(4)])], b"KEY1");
+        let other = call_elf(&[get, get, result, (7011, &[Arg::Data, Arg::N(4), msg, Arg::N(8)])], b"KEY1");
+        let signer = call_elf(&[(7020, &[msg, sig]), (7031, &[sig, Arg::N(64)])], b"");
+        for (name, elf) in [("victim.bin", &victim), ("other.bin", &other), ("signer.bin", &signer)] {
+            std::fs::write(tmp.path().join(name), elf).unwrap();
+        }
+        // All runs share the real data root.
+        let run = |body: &str| {
+            let m = manifest_in(tmp.path(), "m.toml", body);
+            let a = RunLocalArgs { max_cycles: Some(10_000_000), ..args(&m, &[], true) };
+            let out = run_local(&cfg, &root, &a).unwrap();
+            assert_eq!((&out["status"], &out["exit_code"]), (&json!("ok"), &json!(0)), "{out}");
+            out["result_hex"].as_str().unwrap().to_string()
+        };
+        let key1 = format!("0x{}", hex::encode("KEY1"));
+        assert_eq!(run("elf = \"victim.bin\"\n"), "0x00000000", "no entry yet");
+        assert_eq!(run("elf = \"victim.bin\"\n"), key1);
+        // With the victim's file as `identity` the other program neither reads nor changes the entry.
+        let fake = "elf = \"other.bin\"\nidentity = \"victim.bin\"\n";
+        assert_eq!(run(fake), "0x00000000");
+        assert_eq!(run("elf = \"victim.bin\"\n"), key1);
+
+        // The signature is made for the code that runs, not for the victim.
+        let hex_sig = run("elf = \"signer.bin\"\nidentity = \"victim.bin\"\n");
+        let made = secp256k1::ecdsa::Signature::from_compact(&parse_hex(&hex_sig, "sig").unwrap()).unwrap();
+        let id = Identity::load_or_create(&root.join(&cfg.network)).unwrap();
+        let secp = secp256k1::Secp256k1::new();
+        let public = id.service_key.public_key(&secp);
+        let valid_for = |elf: &[u8]| {
+            let service = crate::catalog::service_id(&crate::runtime::vtx::ckb_hash(elf), &[], &[]);
+            let text = [&b"CSR-SERVICE-SIGN-v1\n"[..], &service, &[0; 32]].concat();
+            let digest: [u8; 32] = Sha256::digest(text).into();
+            secp.verify_ecdsa(&secp256k1::Message::from_digest(digest), &made, &public).is_ok()
+        };
+        assert!(valid_for(&signer));
+        assert!(!valid_for(&victim));
+    }
+
+    #[test]
     fn audit_p5_13_run_local_refused_on_mainnet() {
         let tmp = crate::test_tmp();
         std::fs::write(tmp.path().join("prog.bin"), b"x").unwrap();

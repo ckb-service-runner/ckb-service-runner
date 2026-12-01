@@ -500,6 +500,61 @@ mod tests {
         }
     }
 
+    /// `v` as JSON with a padding field, `size` bytes long.
+    fn padded(mut v: Value, size: usize) -> Value {
+        v["pad"] = json!("");
+        let missing = size - v.to_string().len();
+        v["pad"] = json!("x".repeat(missing));
+        assert_eq!(v.to_string().len(), size);
+        v
+    }
+
+    #[tokio::test]
+    async fn audit_p4_1_network_answer_over_limit_is_error() {
+        let limit = 256 * 1024;
+        for (size, ok) in [(limit, true), (limit + 1, false), (2 * 1024 * 1024, false)] {
+            let body = padded(json!({"nodes_total": 5, "nodes_reachable": 4, "updated_at": 1}), size);
+            let url = mock_monitor(move |p, _| if p == "/v1/network" { (200, body.clone()) } else { (404, json!({})) });
+            let (tmp, node) = (crate::test_tmp(), good_node().await);
+            let s = runner(tmp.path(), "outbound", &[(url, monitor_key(7).1)], &node).await;
+            let v = network_json(&s).await;
+            if ok {
+                assert_eq!((&v["error"], &v["network"]["nodes_total"]), (&Value::Null, &json!(5)), "{size}");
+            } else {
+                assert!(v["error"].as_str().unwrap().contains("limit"), "{size}: {}", v["error"]);
+                assert_eq!(v["network"], Value::Null, "{size}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_p4_1_monitor_info_over_limit_is_error() {
+        let limit = 16 * 1024;
+        let id = crate::identity::parse_p2p_key(&[7u8; 32]).unwrap().peer_id();
+        for (size, ok) in [(limit, true), (limit + 1, false), (2 * 1024 * 1024, false)] {
+            let body = padded(json!({"p2p_address": format!("/ip4/93.184.216.34/tcp/8115/p2p/{id}")}), size);
+            let url = mock_monitor(move |_, _| (200, body.clone()));
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (c, ts) = (calls.clone(), crate::run::now() as u64 * 1000);
+            let node = mock(move |m, _| {
+                if m == "add_node" {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    return Some(Value::Null);
+                }
+                static_node(m, ts)
+            })
+            .await;
+            let tmp = crate::test_tmp();
+            let s = runner(tmp.path(), "outbound", &[(url.clone(), monitor_key(7).1)], &node).await;
+            let rpc = crate::node::rpc::RpcClient::new(&node);
+            let http = http_client(TIMEOUT).unwrap();
+            let r = add_monitor_node(&s, &http, &rpc, "QmStatic", &mut false, &url).await;
+            assert_eq!(r.is_ok(), ok, "{size}: {r:?}");
+            assert!(ok || r.unwrap_err().contains("limit"));
+            assert_eq!(calls.load(Ordering::SeqCst), ok as usize, "{size}");
+        }
+    }
+
     #[test]
     fn gate_is_parsed_from_the_summary() {
         let v = json!({"gate": {"history_days": 13, "min_days": 120, "runners": 1, "min_runners": 20,

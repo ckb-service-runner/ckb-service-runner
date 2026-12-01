@@ -593,4 +593,33 @@ mod audit_node_tests {
         n.set(|a| a.best_known = a.tip);
         assert_eq!(state(&c).await, R2State::Syncing, "the third old tip");
     }
+
+    #[tokio::test]
+    async fn audit_p8_3_client_requests_and_checks_genesis() {
+        let n = Node::start().await;
+        let c = n.client();
+        // Wrong or missing: refused at each poll, and asked again each time.
+        for (i, g) in [Some(r2::GENESIS_MAINNET), None, Some("0x00")].into_iter().enumerate() {
+            n.set(|a| a.genesis = g);
+            let p = c.poll().await;
+            assert_eq!(p.report.state, R2State::Degraded, "{g:?}");
+            assert!(p.report.reasons.join(" ").contains("genesis"), "{:?}", p.report.reasons);
+            assert_eq!(n.count("get_block_hash"), i + 1);
+        }
+        // Right: asked for block 0, and then only again after an outage.
+        n.set(|a| a.genesis = Some(r2::GENESIS_TESTNET));
+        assert_eq!(state(&c).await, R2State::Synced);
+        assert_eq!(state(&c).await, R2State::Synced);
+        assert_eq!(n.count("get_block_hash"), 4);
+        let calls = n.calls.lock().unwrap().clone();
+        assert!(calls.iter().filter(|(m, _)| m == "get_block_hash").all(|(_, p)| *p == json!(["0x0"])));
+        n.set(|a| a.up = false);
+        assert_eq!(state(&c).await, R2State::Unreachable);
+        n.set(|a| {
+            a.up = true;
+            a.genesis = Some(r2::GENESIS_MAINNET);
+        });
+        assert_eq!(state(&c).await, R2State::Degraded);
+        assert_eq!(n.count("get_block_hash"), 5);
+    }
 }

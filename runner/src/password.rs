@@ -15,16 +15,6 @@ pub fn hash(password: &str) -> Result<String, String> {
         .map_err(|e| format!("hashing failed: {e}"))
 }
 
-pub fn verify(password: &str, phc: &str) -> bool {
-    PasswordHash::new(phc)
-        .map(|h| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &h)
-                .is_ok()
-        })
-        .unwrap_or(false)
-}
-
 use zeroize::Zeroizing;
 
 fn read_line() -> Result<Zeroizing<String>, String> {
@@ -194,6 +184,55 @@ fn dashboard_is_listening(bind: &str) -> bool {
         addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
+
+pub fn verify(password: &str, phc: &str) -> bool {
+    #[cfg(test)]
+    let _running = gauge::start(phc);
+    PasswordHash::new(phc)
+        .map(|h| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &h)
+                .is_ok()
+        })
+        .unwrap_or(false)
+}
+
+/// Counts the password checks that really run, per stored hash, so that parallel tests do not mix.
+#[cfg(test)]
+pub mod gauge {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Counts {
+        pub running: usize,
+        pub peak: usize,
+        pub started: usize,
+    }
+
+    static ALL: Mutex<Option<HashMap<String, Counts>>> = Mutex::new(None);
+
+    pub struct Running(String);
+
+    pub fn start(phc: &str) -> Running {
+        let mut g = ALL.lock().unwrap();
+        let c = g.get_or_insert_with(HashMap::new).entry(phc.to_string()).or_default();
+        c.running += 1;
+        c.started += 1;
+        c.peak = c.peak.max(c.running);
+        Running(phc.to_string())
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            ALL.lock().unwrap().as_mut().unwrap().get_mut(&self.0).unwrap().running -= 1;
+        }
+    }
+
+    pub fn of(phc: &str) -> Counts {
+        ALL.lock().unwrap().as_ref().and_then(|m| m.get(phc).copied()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

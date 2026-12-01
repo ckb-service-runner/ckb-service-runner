@@ -194,3 +194,90 @@ pub async fn serve_with_limits(
         });
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod audit_tests {
+    use super::*;
+    use crate::ping::test_support::{good_node, monitor_key, runner};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpSocket, TcpStream};
+
+    /// A connection from the loopback address 127.0.0.`host`.
+    async fn connect(host: u8, to: SocketAddr) -> TcpStream {
+        let s = TcpSocket::new_v4().unwrap();
+        s.bind(SocketAddr::from(([127, 0, 0, host], 0))).unwrap();
+        s.connect(to).await.unwrap()
+    }
+
+    /// Whether the server closes the connection within `wait` (an answer before that is read and ignored).
+    async fn closed(c: &mut TcpStream, wait: Duration) -> bool {
+        let mut b = [0u8; 1024];
+        let end = async {
+            while matches!(c.read(&mut b).await, Ok(n) if n > 0) {}
+        };
+        tokio::time::timeout(wait, end).await.is_ok()
+    }
+
+    /// `limits` are the production values. Unfinished requests fill the slots of one address and then all slots;
+    /// more connections are closed at once, and the unfinished ones (headers or body) within a few seconds.
+    async fn check(l: TcpListener, app: Router, limits: ServerLimits, per_addr: usize, total: usize, post: &str) {
+        let a = l.local_addr().unwrap();
+        tokio::spawn(serve_with_limits(l, app, limits, std::future::pending()));
+        let heads = [
+            format!("POST {post} HTTP/1.1\r\nHost: {a}\r\n"),
+            format!(
+                "POST {post} HTTP/1.1\r\nHost: {a}\r\nX-CSR-Request: 1\r\n\
+                 Content-Type: application/json\r\nContent-Length: 10\r\n\r\n{{"
+            ),
+        ];
+        let start = tokio::time::Instant::now();
+        let mut held = Vec::new();
+        for i in 0..total {
+            let mut c = connect(1 + (i / per_addr) as u8, a).await;
+            c.write_all(heads[i % 2].as_bytes()).await.unwrap();
+            held.push(c);
+            if i + 1 == per_addr {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut extra = connect(1, a).await;
+                assert!(closed(&mut extra, Duration::from_secs(1)).await, "limit per address");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut extra = connect(200, a).await;
+        assert!(closed(&mut extra, Duration::from_secs(1)).await, "limit in total");
+        assert!(start.elapsed() < Duration::from_secs(4), "too slow for this test");
+        for c in &mut held {
+            assert!(!closed(c, Duration::from_millis(1)).await, "connections within the limits stay open");
+        }
+        // Production timers: 5 s each.
+        tokio::time::sleep_until(start + Duration::from_secs(9)).await;
+        for (i, c) in held.iter_mut().enumerate() {
+            assert!(closed(c, Duration::from_millis(200)).await, "unfinished request {i} is closed");
+        }
+        // All slots are free again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut c = connect(1, a).await;
+        assert!(!closed(&mut c, Duration::from_millis(200)).await);
+    }
+
+    #[tokio::test]
+    async fn audit_p3_8_production_dashboard_limits() {
+        let tmp = crate::test_tmp();
+        let mut cfg = crate::config::Config::default();
+        cfg.dashboard.password_hash = crate::password::hash("secret").unwrap();
+        let state = crate::testnode::make_state(tmp.path(), cfg);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.bound_addr.set(l.local_addr().unwrap()).unwrap();
+        check(l, crate::web::router(state), ServerLimits::dashboard(), 16, 128, "/api/login").await;
+    }
+
+    #[tokio::test]
+    async fn audit_p4_3_production_ping_limits() {
+        let tmp = crate::test_tmp();
+        let node = good_node().await;
+        let s = runner(tmp.path(), "inbound", &[("https://m.example".into(), monitor_key(7).1)], &node).await;
+        let app = crate::ping::inbound::router(crate::ping::inbound::Responder::new(s));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        check(l, app, ServerLimits::ping(vec![]), 4, 64, "/v1/challenge").await;
+    }
+}

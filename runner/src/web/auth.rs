@@ -942,7 +942,44 @@ mod tests {
         assert!(done.load(Ordering::SeqCst) >= 2, "some hashes ran");
         assert!(peak.load(Ordering::SeqCst) <= ARGON_SLOTS, "never more than {ARGON_SLOTS} hashes at once");
         assert_eq!(slots.available_permits(), ARGON_SLOTS, "no slot is lost");
-        assert!(include_str!("auth.rs").contains("acquire_owned"));
+    }
+
+    #[tokio::test]
+    async fn audit_p3_3_aborted_http_logins_run_two_hashes() {
+        use crate::password::gauge;
+        use tokio::io::AsyncWriteExt;
+        let tmp = crate::test_tmp();
+        let hash = crate::password::hash("right").unwrap();
+        let stored = hash.clone();
+        // Each login comes from its own client address, so that only the hash slots limit the hashes.
+        let (_s, bind) = serve(tmp.path(), "127.0.0.1", |c| {
+            c.dashboard.password_hash = stored;
+            c.dashboard.trusted_proxies = vec!["127.0.0.1".into()];
+        })
+        .unwrap();
+        let body = r#"{"password":"wrong"}"#;
+        for i in 1..=40 {
+            let mut c = tokio::net::TcpStream::connect(&bind).await.unwrap();
+            let req = format!(
+                "POST /api/login HTTP/1.1\r\nHost: {bind}\r\nX-Forwarded-For: 198.51.100.{i}\r\nX-CSR-Request: 1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            // The client goes away while its hash runs or waits for a slot.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            drop(c);
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        while gauge::of(&hash).running > 0 {
+            assert!(Instant::now() < end, "the hashes end");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let n = gauge::of(&hash);
+        assert!(n.started >= ARGON_SLOTS, "the logins reach the hash: {n:?}");
+        assert!(n.peak <= ARGON_SLOTS, "never more than {ARGON_SLOTS} hashes at once: {n:?}");
+        // No slot is lost.
+        assert_eq!(do_login(&client(), &format!("http://{bind}"), "right").await.0, 200);
     }
 
     #[test]
