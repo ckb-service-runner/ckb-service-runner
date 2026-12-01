@@ -41,12 +41,11 @@ with the tool reports.
 - Each pass read the code in full, and every finding needed **evidence**: a proof-of-concept test that reproduces it, or a
   clear code path. Ideas without evidence were dropped. Each finding has a cause, a scenario, the reason the existing
   checks do not stop it, and a fix. Confidence is given per finding in the pass reports.
-- Automated tools: `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep`, PSScriptAnalyzer, GitHub CodeQL and secret
-  scanning.
-  - The **499** classified tool items come from the reports of the first five tools (`cargo audit` also ran on the contracts
-    workspace); see the tool classification below.
-  - CodeQL and secret scanning run on GitHub. Their results are not part of the 499 items or of the tool classification.
-    The first CodeQL run on `main` was on 29 November 2026, at `5f05bd9`, a later commit than the reviewed `78a411b`.
+- Automated tools on the reviewed commit (`78a411b`): `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep` and
+  PSScriptAnalyzer. All **499** items from these tools were classified (`cargo audit` also ran on the contracts workspace);
+  see the tool classification below.
+- GitHub CodeQL and secret scanning were enabled during the review. Their results are on newer commits and are not part of
+  the 499 items or of the tool classification. The first CodeQL run on `main` was on 29 November 2026, at `5f05bd9`.
 - The passes ran offline in scratch copies, against mock nodes and a private development chain; no public network was
   used.
 
@@ -171,9 +170,10 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
   P8-3), and one was a remaining bug (P8-2). It was fixed afterwards, and its proof-of-concept and those of two further
   follow-up changes were run again; the others were not re-run after the follow-up changes.
 - **Tests:** the fixes were given regression tests, and all suites pass. Not every test covers the whole attack
-  scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed selected
-  protections on purpose: in the first round, none of the nine removals was noticed by any test; after new tests, all but
-  one were. One finding (P6-7) is handled by a deployment rule instead of a contract check.
+  scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed nine selected
+  protections on purpose: in the first round, none of the nine removals was noticed by any test, and six of them let
+  an attack work again; after new tests, all but one removal is noticed.
+  One finding (P6-7) is handled by a deployment rule instead of a contract check.
 - **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
   the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check (P4-7), and the
   second review with another AI model (see [How CSR is secured](#how-csr-is-secured)). Until the testnet contracts are
@@ -204,11 +204,12 @@ Changes after that:
 - **P3-6 and P8-3:** only their status was corrected. P4-4 and the protocol part of P4-5 stay open.
 
 **Mutation check.** Nine protections (for P1-4, P2-5, P3-3, P3-8 with P4-3, P4-1, P4-7, P8-2, P8-3 and P8-7) were removed
-together in a scratch copy. At first no test failed. New tests now use the real code paths, and they also cover the
-production values of the server limits, the size limits for `/v1/network` and `/v1/monitor` answers, and the erasing of
-the P2P key. Each protection was then removed on its own, some in several parts. For **eight of the nine**, at least one new test fails
-each time. The exception is the second layer of the log protection (P4-7): the log writer's own check is only tested as a
-function. The first layer, where the monitor code cleans its messages, has its own tests.
+together in a scratch copy. At first no test failed, and six of the removals let an attack work again. New tests now use
+the real code paths, and they also cover the production values of the server limits, the size limits for `/v1/network`
+and `/v1/monitor` answers, and the erasing of the P2P key. Each protection was then removed on its own, some in several
+parts. For **eight of the nine**, at least one new test fails each time. The exception is the second layer of the log
+protection (P4-7): the log writer's own check is only tested as a function. The first layer, where the monitor code
+cleans its messages, has its own tests.
 
 Also added: contract tests for the consent limit and for the accepted reuse, a test of the deployment rule, and a test of
 the hard-link rule; each of the three checks was also removed once, and its test failed. The test for P4-8 no longer
