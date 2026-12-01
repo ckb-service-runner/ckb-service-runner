@@ -4,8 +4,9 @@ This page summarises the security review of CSR **v0.7.0** (commit `78a411b`) an
 report, with every finding, its cause and its fix, is published **together with release 0.7.1**, so that the details
 are not public while current installs are still affected.
 
-> **This is not an independent audit.** It is a structured, AI-assisted review done by the maintainer. An independent
-> security audit is still planned before the Service Runtime is unlocked on mainnet (see the roadmap).
+> **This is not a paid, independent audit.** It is a structured, AI-assisted review done by the maintainer. CSR is an
+> open-source project without a budget for a commercial audit; see [How CSR is secured](#how-csr-is-secured) for what
+> is done instead, and for the limits of that approach.
 
 ## Scope and method
 
@@ -58,7 +59,30 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
   next monitor protocol version, accepted design limits, or being closed before the release. Each fix also has a
   regression test, and a mutation check (removing protections on purpose) was used to find and close weak tests.
 - **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
-  the Windows-specific fixes on a real Windows machine, and the independent audit.
+  the Windows-specific fixes on a real Windows machine, and the second review with another AI model (see below).
+
+## How CSR is secured
+
+CSR has no budget for a commercial audit, and none is planned. Security instead rests on four layers:
+
+1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
+   is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
+   later release that changes security-relevant code gets a review in the same way before it is released.
+2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Every fix gets a
+   regression test, every proof-of-concept is run again against the fix, and a mutation check removes protections on
+   purpose to find tests that would not notice.
+3. **A long public testnet phase.** The Service Runtime runs on testnet for at least four months, with real operators,
+   jobs and services, before it can be unlocked on mainnet. Mainnet stays a dashboard until then.
+4. **The community.** The code, the specs and, after each release, the review reports are public. Anyone can review them
+   and report issues privately (see [SECURITY.md](../SECURITY.md)).
+
+**Limits of this approach.** AI review is fast and broad, but not complete. Published 2026 benchmarks of frontier models
+on real-world smart-contract incidents report detection of roughly 40 to 65 percent of the known vulnerabilities, and
+the same studies find that models most often miss deep, protocol-specific issues
+([ReEVMBench](https://yajin.org/blog/2026-03-18-ai-smart-contract-audit-reevmbench/),
+[CyberChainBench](https://arxiv.org/abs/2606.26216)). A second model, the testnet phase and community review are meant
+to cover part of that gap; they do not close it completely. Operators should treat CSR as pre-alpha software and keep
+the amounts at stake small.
 
 ## What operators should do now
 

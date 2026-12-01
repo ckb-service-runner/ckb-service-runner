@@ -19,8 +19,8 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 
 ### 0.7.1 also: hardening from the AI-assisted security review of v0.7.0
 
-A structured, AI-assisted security review of v0.7.0 (commit `78a411b`) is in progress. It is **not** the independent
-audit (see 0.7.0, Transparency). Its findings are fixed in 0.7.1. Details stay private until the fixed release is out;
+A structured, AI-assisted security review of v0.7.0 (commit `78a411b`) is in progress (summary:
+`docs/security-review.md`). CSR has no budget for a paid audit; reviews are done with AI models and the public testnet. Its findings are fixed in 0.7.1. Details stay private until the fixed release is out;
 the full report is then published as `docs/security-review-2026-12.md`.
 
 Runner wallet
@@ -163,8 +163,8 @@ Transparency
       IP address), privileges per platform, known gaps. Linked from the README; the link on the monitor site follows
       (monitor repo).
 - [x] `SECURITY.md` status updated: mainnet runs as a dashboard only; the Service Runtime stays off on mainnet.
-- [ ] Independent security audit scheduled as a milestone before the mainnet Service Runtime (see Phase 2), with a
-      funding proposal (e.g. Community Fund DAO).
+- [ ] Second AI-assisted security review with another model (OpenAI GPT): cross-check of the v0.7.0 review and Pass 7
+      (installers and update). No paid audit is planned (see `docs/security-review.md`).
 
 ## Runner release 0.5.4 (merged into 0.6.0)
 
@@ -234,7 +234,8 @@ Transparency
 - [x] Services, Jobs, Earnings and Wallet & registration pages
 - [ ] Mainnet gate by release: each release enables the mainnet runtime only after audit findings are closed and the
       monitor unlocks it (`mainnet_runtime_unlocked`)
-- [ ] Security audit before mainnet
+- [ ] Security before mainnet: AI-assisted review (two models) of the release that unlocks the runtime, and at least
+      four months of public testnet without open High or Medium findings
 - [ ] Job assignment from the ranking (minimum reputation and diversity per application)
 - [ ] Probing decentralised onto the runners themselves
 - [ ] Host-interface RFC in nervosnetwork/rfcs (draft in `docs/rfc/`)
