@@ -249,7 +249,8 @@ themselves (the out point is in the data).
       `0x709f3fda…e08649` (ckb-system-scripts 0.5.4) with `hash_type data`, `data1` or `data2`. Anything else –
       another text (also a v1 text), key, stake, service key, peer id, network, owner, registry or expiry, a
       digest without the `Nervos Message:` prefix, a signature that recovers no key – → **error 23**.
-   5. The consent's `expiry_ms` must be above `clock_ms` of the config cell, otherwise **error 25**.
+   5. The consent's `expiry_ms` must be above `clock_ms` of the config cell, otherwise **error 25**, and at most **30 days**
+      (30 × 86,400,000 ms) above it, otherwise **error 27**.
 
 A cell dep must be live, so the deposit exists at the moment the registration is written. When the owner is
 the runner (§9), every update the runner signs takes the owner path; a refresh that keeps `stake` and the owner
@@ -293,7 +294,8 @@ for exactly these values, for example to register again after the registration w
 existing registration stays as it is: a refresh needs no consent.
 
 CSR uses an expiry 7 to 8 days after the chain clock, at 00:00 UTC, so the text stays the same during a day.
-The contract sets no upper limit.
+The contract accepts at most 30 days beyond `clock_ms` (error 27), which limits how long a consent can be used again.
+Use within that time for the same values is accepted (`registry_consent_v2_same_owner_reuse_accepted`).
 
 **v1 consents** (`CSR-STAKE-CONSENT-v1`, without owner, registry and expiry) are refused: error 22 in the old
 65-byte form, error 23 with an expiry added. The registry deployed on testnet before this release
@@ -408,6 +410,7 @@ others.
 | 24 | attestation lifetime over the cap: `expiry_ms − clock_ms` > 8 days (D24 A) |
 | 25 | the consent has expired: its `expiry_ms` ≤ `clock_ms` of the config cell |
 | 26 | update signed neither by the owner (with a signing lock) nor by the runner |
+| 27 | the consent's `expiry_ms` is more than 30 days after `clock_ms` of the config cell |
 
 ## 6. Worked examples
 
@@ -431,7 +434,8 @@ signature (10, `registry_attest_v1_signature_rejected`), `expiry_ms` more than 8
 another key's deposit without its consent (21, `registry_create_stake_of_other_owner_without_consent_rejected`);
 a consent of another length (22) or for another stake, service key, peer id or network (23,
 `registry_create_consent_for_other_*_rejected`), a v1 consent (22 or 23, `registry_consent_v1_rejected`) or an
-expired one (25, `registry_consent_v2_expired_rejected`). An owner change with the consent for the old owner is
+expired one (25, `registry_consent_v2_expired_rejected`), or one that is valid for more than 30 days (27,
+`registry_consent_v2_expiry_too_far_rejected`). An owner change with the consent for the old owner is
 rejected too (23, `registry_consent_v2_other_owner_rejected`).
 
 *Runner refresh.* Inputs `[registry cell, runner wallet cell]`, outputs `[registry cell with new `expiry_ms` and

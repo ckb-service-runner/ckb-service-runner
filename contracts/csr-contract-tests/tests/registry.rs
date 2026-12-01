@@ -1825,6 +1825,49 @@ fn registry_consent_v2_expired_rejected() {
 }
 
 #[test]
+fn registry_consent_v2_expiry_too_far_rejected() {
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.fields_with_stake(&stake);
+    let owner = s.owner.lock_hash();
+    let last = CLOCK_MS + 30 * 86_400_000;
+    for expiry in [last + 1, u64::MAX] {
+        let c = f.consent_until(&staker, &owner, expiry);
+        assert_script_error(s.create_with_consent(&f, Some(&c), false), "Outputs[0].Type", 27);
+    }
+    // control: exactly 30 days
+    let c = f.consent_until(&staker, &owner, last);
+    s.create_with_consent(&f, Some(&c), false).expect("30 days");
+    // an owner change of a live registration has the same limit
+    let f = s.runner_owned_fields(&stake);
+    let new_owner = s.env.new_key();
+    let c = f.consent_until(&staker, &new_owner.lock_hash(), last + 1);
+    assert_script_error(change_owner(&mut s, &f, &new_owner, &c), "Inputs[1].Type", 27);
+    let c = f.consent_until(&staker, &new_owner.lock_hash(), last);
+    change_owner(&mut s, &f, &new_owner, &c).expect("30 days");
+}
+
+#[test]
+fn registry_consent_v2_same_owner_reuse_accepted() {
+    // Accepted behaviour (AD13): until its expiry a consent can be used again for exactly the same values.
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.runner_owned_fields(&stake);
+    let c = f.consent_signature(&staker, &s.service.lock_hash());
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    let (lock, reg_type, config) = (s.runner_owned_lock(), s.reg_type.clone(), s.config.clone());
+    let mut create = |s: &mut S| {
+        let tx = s.env.registry_create_runner_owned_tx(
+            &s.service, lock.clone(), reg_type.clone(), data.clone(), &config, Some(&c),
+        );
+        s.env.verify_signed(tx, &[&s.service])
+    };
+    create(&mut s).expect("first registration");
+    s.runner_owned_spend(&f, None, Vec::new(), None).expect("remove");
+    create(&mut s).expect("registration with the same consent");
+}
+
+#[test]
 fn registry_consent_v2_ok() {
     let mut s = setup();
     let (staker, stake) = s.staker();

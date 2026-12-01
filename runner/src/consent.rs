@@ -19,6 +19,14 @@ pub fn expiry(clock_ms: u64) -> Result<u64, String> {
         .ok_or_else(|| "the chain clock is out of range".to_string())
 }
 
+/// Refuses an expiry further ahead of the chain clock than the registry accepts.
+pub fn check_lifetime(expiry_ms: u64, clock_ms: u64) -> Result<(), String> {
+    if expiry_ms.saturating_sub(clock_ms) > shared::MAX_CONSENT_LIFETIME_MS {
+        return Err("the consent is valid for more than 30 days; the registry does not accept it".into());
+    }
+    Ok(())
+}
+
 /// What the stake owner signs for (`CSR-STAKE-CONSENT-v2`).
 pub struct Terms<'a> {
     pub network: &'a str,
@@ -201,6 +209,8 @@ mod tests {
             assert!(e - clock > 7 * DAY_MS && e - clock <= 8 * DAY_MS, "{clock}");
         }
         assert!(expiry(u64::MAX).is_err());
+        assert!(check_lifetime(5 + shared::MAX_CONSENT_LIFETIME_MS, 5).is_ok());
+        assert!(check_lifetime(6 + shared::MAX_CONSENT_LIFETIME_MS, 5).is_err());
     }
 
     #[test]

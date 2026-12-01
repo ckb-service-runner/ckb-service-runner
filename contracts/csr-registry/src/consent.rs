@@ -10,6 +10,8 @@
 pub const CONSENT_PREFIX: &[u8] = b"CSR-STAKE-CONSENT-v2";
 /// `output_type` of the registry output's witness: signature (65) ‖ `expiry_ms` (u64 LE).
 pub const CONSENT_WITNESS_LEN: usize = 73;
+/// Longest consent lifetime beyond the config clock: `expiry_ms − clock_ms ≤ 30 days`.
+pub const MAX_CONSENT_LIFETIME_MS: u64 = 30 * 86_400_000;
 /// Prefix Neuron puts before a message it signs (no space after the colon).
 pub const MESSAGE_MAGIC: &[u8] = b"Nervos Message:";
 

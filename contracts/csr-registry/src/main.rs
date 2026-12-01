@@ -50,6 +50,8 @@ const ERR_LIFETIME_CAP: i8 = 24;
 const ERR_CONSENT_EXPIRED: i8 = 25;
 /// Update signed neither by the owner (a signing lock) nor by the runner.
 const ERR_NOT_AUTHORISED: i8 = 26;
+/// Stake rule 4: the consent's `expiry_ms` is more than 30 days after the config clock.
+const ERR_CONSENT_LIFETIME_CAP: i8 = 27;
 
 /// Minimum capacity of the stake deposit: 10,000 CKB.
 const MIN_STAKE: u64 = 1_000_000_000_000;
@@ -400,6 +402,9 @@ fn check_consent(r: &RegistryV3, stake_owner: &[u8; 32], owner: &[u8], d: &Deplo
     }
     if expiry_ms <= d.clock_ms {
         return Err(ERR_CONSENT_EXPIRED);
+    }
+    if expiry_ms - d.clock_ms > consent::MAX_CONSENT_LIFETIME_MS {
+        return Err(ERR_CONSENT_LIFETIME_CAP);
     }
     Ok(())
 }

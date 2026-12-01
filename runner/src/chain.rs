@@ -1730,6 +1730,7 @@ impl Chain {
                 hx(owner)
             ));
         }
+        crate::consent::check_lifetime(consent_expiry_ms, clock)?;
         if consent_expiry_ms <= clock {
             return Err(
                 "the consent has expired; the stake owner must sign a new text (`csr register \
