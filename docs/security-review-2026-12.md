@@ -28,8 +28,9 @@ in release 0.7.1. Reports and proofs of concept stay in the repository:
 
 ## Status in 0.7.1
 
-Every fix has a regression test with the `audit_` prefix that repeats the proof of concept and asserts that the problem
-no longer occurs. The contract fixes are done in code and tests; they take effect only after the contracts are
+The regression tests of the runner fixes have the `audit_` prefix; the contract tests are in
+`contracts/csr-contract-tests`. Not every test covers the whole scenario of its proof of concept (see "Verification").
+The contract fixes are done in code and tests; they take effect only after the contracts are
 redeployed on testnet (old testnet cells keep the old code). P2-3 and P2-7 are Windows issues: the fixes are in the
 installer and the password prompt, but nobody has tested them on Windows, so they stay open until the owner confirms them.
 P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol version and the monitor repository.
@@ -80,7 +81,7 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P2-6 | Low | The signature for `/v1/attest` never expires and does not cover the stake | open (monitor protocol, next release) |
 | P2-7 | Low | Windows: `set-password` shows the password while it is typed and looks for `stty` through `PATH` | open: needs a Windows test |
 | P3-5 | Low | The Host check is off for some loopback addresses, and it follows the saved setting instead of the open port | fixed in 0.7.1 |
-| P3-6 | Low | Anyone who can reach the dashboard can block all logins | fixed in 0.7.1 |
+| P3-6 | Low | Anyone who can reach the dashboard can block all logins | partly fixed; global lockout remains, local unlock command |
 | P3-7 | Low | Another website can log the operator out; there is no logout, and old sessions stay valid | fixed in 0.7.1 |
 | P3-8 | Low | Unfinished requests are never closed, and connections are not limited | fixed in 0.7.1 |
 | P4-4 | Low | A challenge does not name its runner, so anyone who gets one can create false dashboard messages on others | open (monitor protocol, next release) |
@@ -94,10 +95,10 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P5-9 | Low | Job creators can cause many node requests | fixed in 0.7.1 |
 | P5-10 | Low | A registration refresh signs a payout lock that the RPC chose | fixed in 0.7.1 |
 | P5-11 | Low | `Settled` is final after one confirmation | fixed in 0.7.1 |
-| P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed in code, contract redeploy pending |
-| P6-7 | Low | Jobs under two job-lock versions can share one tip (F-CON-003 is only partly fixed) | fixed in code, contract redeploy pending |
+| P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (contract redeploy pending) |
+| P6-7 | Low | Jobs under two job-lock versions can share one tip (F-CON-003 is only partly fixed) | mitigated by a deployment rule; contract not changed |
 | P6-8 | Low | Large `Every` jobs can be created but not settled | fixed in code, contract redeploy pending |
-| P8-3 | Low | Seven fixed answers pass as a full node; only the chain's name is checked | fixed in 0.7.1 |
+| P8-3 | Low | Seven fixed answers pass as a full node; only the chain's name is checked | genesis check added; fixed answers can still pass, cannot be fixed locally |
 | P8-4 | Low | The consumed-cell watch deletes secrets whatever the node's chain or sync state | fixed in 0.7.1 |
 | P8-5 | Low | A syncing node turns waiting jobs into Lost for good | fixed in 0.7.1 |
 | P8-6 | Low | After an RPC URL change, the old node's state covers the new node's data until a restart | fixed in 0.7.1 |
@@ -119,6 +120,47 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P6-10 | Info | Publisher binding proves ownership of one copy of the code, not authorship | fixed in code, contract redeploy pending |
 | P6-11 | Info | Two statements in the specs do not match the contracts | fixed in code, contract redeploy pending |
 | P8-9 | Info | Ranking and attestation requests do not need a synced node locally | fixed in 0.7.1 |
+
+## Verification
+
+The fixes were checked in a separate AI-assisted run. This is not an independent audit either. All **57** proofs of concept
+(PoCs) were run again without network access, first on 0.7.0, where all of them reproduce, and then on the fixed code
+(commit `2dba97f`). Many had to be adapted to the new interfaces. P2-3 and P9-1 were not part of it.
+
+| Status at that time | PoCs | No longer reproduce | Still reproduce |
+|---|---|---|---|
+| fixed in 0.7.1 | 47 | 44 | P8-3; in part P3-6 and P8-2 |
+| fixed in code, contract redeploy pending | 8 | 6 | P6-7; in part P6-6 |
+| open, or protocol part open | 2 | 0 | P4-4; in part P4-5 (the local part is fixed) |
+| **Total** | **57** | **50** | **7** |
+
+Changes after that:
+
+- **P8-2** is fixed. Its PoC was run again on the new code, together with variants, and no longer reproduces. A node that
+  was `Synced` can still keep that state for two polls with an old tip; this is intended (AD8).
+- **P6-6:** the expiry of a consent is limited to 30 days. Reuse by the same owner until then is accepted. The contract
+  redeploy is still pending.
+- **P6-7:** the deployment rule is in `docs/release.md`, and `csr-dev deploy-contracts --keep-config` checks it. The
+  contract is unchanged.
+- **P1-4:** on Unix, `run-local` also refuses files with more than one hard link and other names for a key file.
+- **P3-6 and P8-3:** only their status was corrected. P4-4 and the protocol part of P4-5 stay open.
+
+**Mutation check.** Nine protections (for P1-4, P2-5, P3-3, P3-8 with P4-3, P4-1, P4-7, P8-2, P8-3 and P8-7) were removed
+together in a scratch copy. At first no test failed. New tests now use the real code paths, and they also cover the
+production values of the server limits, the size limits for `/v1/network` and `/v1/monitor` answers, and the erasing of
+the P2P key. Each protection was then removed on its own, some in several parts. For **eight of the nine**, at least one new test fails
+each time. The exception is the second layer of the log protection (P4-7): the log writer's own check is only tested as a
+function. The first layer, where the monitor code cleans its messages, has its own tests.
+
+Also added: contract tests for the consent limit and for the accepted reuse, a test of the deployment rule, and a test of
+the hard-link rule; each of the three checks was also removed once, and its test failed. The test for P4-8 no longer
+depends on the running time. `acceptance/aiworker-csr-071-audit/named.mjs` requires all new tests and three older ones that
+were missing.
+
+**Limits.** This covers the PoCs and the variants that were tried, not every possible variant. After the changes above,
+only the PoCs of P8-2, P6-6 and P1-4 (hard link) were run again. Most runner PoCs used mock nodes, and the contracts ran in
+`ckb-testtool`, not on a devnet. Windows, testnet, mainnet and the real monitor were not tested. The mutation check
+covers the chosen protections, not all fixes.
 
 ## Not reviewed
 
