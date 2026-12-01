@@ -234,7 +234,7 @@ Transparency
 - [x] Job cells, discovery, run transactions, tips (`spec/job-cell-standard.md`)
 - [x] Registry with Nervos DAO stake and consent; runner wallet; sweep
 - [x] Services, Jobs, Earnings and Wallet & registration pages
-- [ ] Mainnet gate by release: each release enables the mainnet runtime only after audit findings are closed and the
+- [ ] Mainnet gate by release: each release enables the mainnet runtime only after review findings are closed and the
       monitor unlocks it (`mainnet_runtime_unlocked`)
 - [ ] Security before mainnet: AI-assisted review (two models) of the release that unlocks the runtime, and at least
       four months of public testnet without open High or Medium findings
