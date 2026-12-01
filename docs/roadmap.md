@@ -165,6 +165,8 @@ Transparency
 - [x] `SECURITY.md` status updated: mainnet runs as a dashboard only; the Service Runtime stays off on mainnet.
 - [ ] Second AI-assisted security review with another model (OpenAI GPT): cross-check of the v0.7.0 review and Pass 7
       (installers and update). No paid audit is planned (see `docs/security-review.md`).
+- [ ] Later, no timeline: independent audit funded through a Community Fund DAO proposal, once enough developers use CSR
+      and enough nodes run it.
 
 ## Runner release 0.5.4 (merged into 0.6.0)
 

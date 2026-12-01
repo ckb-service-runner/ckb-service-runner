@@ -63,7 +63,7 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
 
 ## How CSR is secured
 
-CSR has no budget for a commercial audit, and none is planned. Security instead rests on four layers:
+CSR has no budget for a commercial audit. Security rests on four layers:
 
 1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
    is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
@@ -75,6 +75,10 @@ CSR has no budget for a commercial audit, and none is planned. Security instead 
    jobs and services, before it can be unlocked on mainnet. Mainnet stays a dashboard until then.
 4. **The community.** The code, the specs and, after each release, the review reports are public. Anyone can review them
    and report issues privately (see [SECURITY.md](../SECURITY.md)).
+
+**A later independent audit stays possible.** Once enough developers build on CSR and enough nodes run it, an independent
+audit could be funded through a Nervos Community Fund DAO proposal. There is no timeline for this; it depends on
+adoption.
 
 **Limits of this approach.** AI review is fast and broad, but not complete. Published 2026 benchmarks of frontier models
 on real-world smart-contract incidents report detection of roughly 40 to 65 percent of the known vulnerabilities, and
