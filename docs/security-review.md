@@ -1,0 +1,81 @@
+# Security review of CSR 0.7.0: summary
+
+This page summarises the security review of CSR **v0.7.0** (commit `78a411b`) and the status of the fixes. The detailed
+report, with every finding, its cause and its fix, is published **together with release 0.7.1**, so that the details
+are not public while current installs are still affected.
+
+> **This is not an independent audit.** It is a structured, AI-assisted review done by the maintainer. An independent
+> security audit is still planned before the Service Runtime is unlocked on mainnet (see the roadmap).
+
+## Scope and method
+
+The review ran in nine passes over the runner, the contracts and the tools around them:
+
+| Pass | Area | Status |
+|---|---|---|
+| 1 | Service sandbox, host interface and service storage | done |
+| 2 | Keys, node identity and runner wallet | done |
+| 3 | Local dashboard and its API | done |
+| 4 | Ping listener and monitor client | done |
+| 5 | Chain access, jobs, settlement and service catalog | done |
+| 6 | On-chain contracts | done |
+| 7 | Installers and update process | **not completed** |
+| 8 | Full-node checks | done |
+| 9 | Summary and automated tool reports | done |
+
+- Each pass read the code in full, and every finding needed **evidence**: a proof-of-concept test that reproduces it, or a
+  clear code path. Ideas without evidence were dropped.
+- Automated tools: `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep`, PSScriptAnalyzer, GitHub CodeQL and secret
+  scanning. All 499 tool items were classified.
+- Everything ran offline in scratch copies, against mock nodes and a private development chain; no public network was used.
+- Pass 7 could not be completed and remains open for the next review. The installers were changed only where other passes
+  found a problem.
+
+## Results
+
+| Severity | Findings |
+|---|---|
+| High | 5 |
+| Medium | 24 |
+| Low | 36 |
+| Info | 16 |
+| **Total** | **81** |
+
+- No escape from the service sandbox was found, and no way for an on-chain service to read the node key, the runner
+  wallet key or another service's data.
+- **Mainnet today:** CSR runs on mainnet as a node dashboard and ranking client only; the Service Runtime is locked there.
+  Most findings, including four of the five High ones, need the Service Runtime or the testnet contracts. Some affect
+  every install and are fixed in 0.7.1.
+- The contract findings concern the **testnet** contracts. CSR has no contracts on mainnet yet.
+
+## Fix status
+
+- **0.7.1** contains fixes for the findings, grouped into: transaction signing, runner wallet, dashboard login and
+  sessions, service sandbox and storage, job handling and settlement, node checks, ping listener and monitor client,
+  installers, and the testnet contracts (one redeploy). Dependency updates include the TLS certificate libraries.
+- **Verification:** after the fixes, every proof-of-concept was run again against the fixed code and against 0.7.0 as a
+  control. All of them reproduce on 0.7.0. On the fixed code most no longer work; the rest are either planned for the
+  next monitor protocol version, accepted design limits, or being closed before the release. Each fix also has a
+  regression test, and a mutation check (removing protections on purpose) was used to find and close weak tests.
+- **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
+  the Windows-specific fixes on a real Windows machine, and the independent audit.
+
+## What operators should do now
+
+Until 0.7.1 is released:
+- Keep the dashboard on `127.0.0.1` (the default) and set a strong dashboard password.
+- Use `http://127.0.0.1:8114` as the node RPC URL, not `localhost`.
+- Keep only small amounts in the runner wallet.
+- Do not run third-party service manifests with `csr service run-local`.
+- Update to 0.7.1 as soon as it is released, and read its release notes: they contain operator steps.
+
+## Timeline
+
+| Date | Event |
+|---|---|
+| Nov 2026 | Community questions about the Windows beta; security hardening in 0.7.0 |
+| 29 Nov – 30 Nov 2026 | Review passes 1–9 of v0.7.0 |
+| 30 Nov – 1 Dec 2026 | Fixes implemented and verified |
+| 0.7.1 release | Fixes released; detailed report published as `docs/security-review-2026-12.md` |
+
+Found something? Please report it privately: see [SECURITY.md](../SECURITY.md).
