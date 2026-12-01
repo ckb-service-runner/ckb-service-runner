@@ -26,8 +26,9 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
 
 - Each pass read the code in full, and every finding needed **evidence**: a proof-of-concept test that reproduces it, or a
   clear code path. Ideas without evidence were dropped.
-- Automated tools: `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep`, PSScriptAnalyzer, GitHub CodeQL and secret
-  scanning. All 499 tool items were classified.
+- Automated tools on the reviewed commit: `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep` and PSScriptAnalyzer;
+  all 499 items from these tools were classified. GitHub CodeQL and secret scanning were enabled during the review;
+  their results are on newer commits and are reviewed separately before the release.
 - Everything ran offline in scratch copies, against mock nodes and a private development chain; no public network was used.
 - Pass 7 could not be completed and remains open for the next review. The installers were changed only where other passes
   found a problem.
@@ -62,8 +63,9 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
   report), and one was a remaining bug. It was fixed afterwards, and its proof-of-concept and those of two further
   follow-up changes were run again; the others were not re-run after the follow-up changes.
 - **Tests:** the fixes were given regression tests, and all suites pass. Not every test covers the whole attack
-  scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed selected
-  protections on purpose: in the first round, six were not noticed by any test; after new tests, all but one were.
+  scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed nine selected
+  protections on purpose: in the first round, none of the nine removals was noticed by any test, and six of them let
+  an attack work again; after new tests, all but one removal is noticed.
   One finding is handled by a deployment rule instead of a contract check.
 - **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
   the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check, and the second
