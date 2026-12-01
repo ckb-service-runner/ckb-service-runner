@@ -3,7 +3,7 @@
 ## Unreleased
 - **Security fixes from the review of 0.7.0** (release 0.7.1; report in `docs/security-review-2026-12.md`; not an independent audit):
   - Wallet: one pre-signing check verifies every input against its creating transaction before any key signs; exact lock and type per role; fee limits; exact-match cell searches; shared transaction journal.
-  - Dashboard: password for every write by default, again for sending, sweep address and updates; login per tab, logout, growing waits, limits for logins, connections and timeouts; the password prompt uses the terminal functions of the system.
+  - Dashboard: password for every write by default, again for sending, sweep address and updates; login per tab, logout, growing waits, limits for logins, connections and timeouts; the password prompt uses the terminal functions of the system; only the dashboard's own page names are accepted in the URL (CodeQL).
   - Sandbox and storage: invalid values from services fail only that run; skeleton limits checked before node requests; host work charged by size; quota counts real disk use; one lock per service; consumed marker (`kv_put` returns 13 after a rule was applied first); deletion after confirmations.
   - Jobs: a trial settlement before each run; payload limit and expiry margin; fair ranking; `Settled` only after `confirmations` (default 24) with reorg handling; settlements rebuilt without re-running; `Lost` only when the job cell was spent.
   - Node checks: tip age (the count is kept across outages; one old tip is enough before the first `Synced` poll) and clock, `best_known`, genesis hash, whole-poll time limit, one shared node client, RPC answer limit, RPC URL on loopback only.

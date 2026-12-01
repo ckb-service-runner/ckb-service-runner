@@ -1603,7 +1603,8 @@
   function route() {
     timers.forEach(clearInterval); timers = []; onStatus = null;
     var name = (location.hash.replace(/^#\//, '') || 'overview');
-    if (!pages[name]) name = 'overview';
+    // Only own entries: the name comes from the URL, and names like "__proto__" or "constructor" are inherited.
+    if (!Object.prototype.hasOwnProperty.call(pages, name)) name = 'overview';
     document.querySelectorAll('#nav a').forEach(function (a) {
       a.className = a.getAttribute('href') === '#/' + name ? 'active' : '';
     });
