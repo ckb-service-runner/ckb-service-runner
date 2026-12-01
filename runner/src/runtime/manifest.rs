@@ -73,8 +73,44 @@ impl FileRules {
         Ok(FileRules { manifest_dir, allow_dirs, refused })
     }
 
+    /// The protected files that exist, as (device, inode): the refused files, and `<network>/keys/*` in the
+    /// refused data roots. A second name or mount of such a file has the same numbers.
+    #[cfg(unix)]
+    fn protected_ids(&self) -> Result<Vec<(u64, u64)>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let missing = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+        let list = |dir: &Path| -> Result<Vec<PathBuf>, String> {
+            let fail = |e: std::io::Error| format!("cannot list {}: {e}", dir.display());
+            match std::fs::read_dir(dir) {
+                Ok(entries) => entries.map(|x| x.map(|x| x.path()).map_err(fail)).collect(),
+                Err(e) if missing(&e) => Ok(Vec::new()),
+                Err(e) => Err(fail(e)),
+            }
+        };
+        let mut files = Vec::new();
+        for r in &self.refused {
+            if r.is_dir() {
+                for network in list(r)? {
+                    files.extend(list(&network.join("keys"))?);
+                }
+            } else {
+                files.push(r.clone());
+            }
+        }
+        let mut ids = Vec::new();
+        for f in files {
+            match std::fs::metadata(&f) {
+                Ok(m) => ids.push((m.dev(), m.ino())),
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(format!("cannot check {}: {e}", f.display())),
+            }
+        }
+        Ok(ids)
+    }
+
     /// Reads `path` if the rules allow it. The path is resolved first (links included), checked, and opened
     /// without following a link; the opened file must be a regular file and the same file that was checked.
+    /// On Unix it must also have only one hard link and must not be a protected file under another name.
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let show = path.display();
@@ -105,6 +141,15 @@ impl FileRules {
             let now = std::fs::symlink_metadata(&real).map_err(|e| format!("cannot read {show}: {e}"))?;
             if now.dev() != meta.dev() || now.ino() != meta.ino() {
                 return Err(format!("{show} changed while it was opened"));
+            }
+            if self.protected_ids()?.contains(&(meta.dev(), meta.ino())) {
+                return Err(format!("{show} is not allowed in a manifest (the same file as a key file)"));
+            }
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{show} has more than one hard link and is not allowed in a manifest; use a copy \
+                     (cargo links its build outputs: `cp f f.tmp && mv f.tmp f`)"
+                ));
             }
         }
         let mut out = Vec::new();

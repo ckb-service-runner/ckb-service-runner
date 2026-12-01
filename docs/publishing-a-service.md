@@ -13,7 +13,8 @@ manifest can only be published by the lock that **owns the code cell**, so deplo
   Use the host calls of `spec/host-interface.md`. Test it locally without a chain:
   `csr service run-local --manifest services/manifests/hello-rust.toml --allow-dir services/rust/target --payload 0x0102`.
   `run-local` uses a fresh temporary data root with new keys and storage (the real one only with `--use-real-data`),
-  reads only regular files inside the manifest's folder or a folder given with `--allow-dir` (never the data root or
+  reads only regular files with a single hard link (after your own `cargo build`, which links its outputs, use a copy;
+  `build-services.sh` does that for the examples) inside the manifest's folder or a folder given with `--allow-dir` (never the data root or
   `node.p2p_key_file`), and takes the service ID from the code that runs (`identity` in a manifest is display only).
   It is refused on mainnet while the mainnet lock is on.
   **Third-party manifests:** a manifest names files that are read and run on your machine. Read a manifest you did not

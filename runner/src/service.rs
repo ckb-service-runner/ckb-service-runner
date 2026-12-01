@@ -294,6 +294,50 @@ mod tests {
         assert!(run_local(&cfg, &root, &args(&m, &[other.clone()], false)).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn audit_p1_4_manifest_hard_links_refused() {
+        let tmp = crate::test_tmp();
+        let (root, dir, other) = (tmp.path().join("root"), tmp.path().join("m"), tmp.path().join("other"));
+        for d in [&root, &dir, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join("prog.bin"), b"x").unwrap();
+        let mut cfg = Config::default();
+        cfg.node.p2p_key_file = other.join("p2p").display().to_string();
+        std::fs::write(other.join("p2p"), [7u8; 32]).unwrap();
+        run_local(&cfg, &root, &args(&manifest_in(&dir, "m.toml", "elf = \"prog.bin\"\n"), &[], true)).unwrap();
+        let keys = root.join(&cfg.network).join("keys");
+        let attempt = |name: &str, real: bool| {
+            let m = manifest_in(&dir, "d.toml", &format!("elf = \"prog.bin\"\ndata_cells = [\"{name}\"]\n"));
+            run_local(&cfg, &root, &args(&m, &[other.clone()], real))
+        };
+        // Another name for a key file, with and without the real data root.
+        for (name, key) in [
+            ("a.bin", keys.join("service.key")),
+            ("b.bin", keys.join("storage.key")),
+            ("c.bin", other.join("p2p")),
+        ] {
+            std::fs::hard_link(&key, dir.join(name)).unwrap();
+            for real in [false, true] {
+                let e = attempt(name, real).unwrap_err();
+                assert!(e.contains("same file as a key file"), "{name}: {e}");
+            }
+        }
+        // Any other file with two names, also as the program; a copy is fine.
+        std::fs::write(other.join("data"), b"d").unwrap();
+        std::fs::hard_link(other.join("data"), dir.join("data.bin")).unwrap();
+        assert!(attempt("data.bin", false).unwrap_err().contains("more than one hard link"));
+        let m = manifest_in(&dir, "e.toml", "elf = \"data.bin\"\n");
+        let e = run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err();
+        assert!(e.contains("more than one hard link"), "{e}");
+        std::fs::copy(dir.join("data.bin"), dir.join("copy.bin")).unwrap();
+        attempt("copy.bin", false).unwrap();
+        // The link alone is gone: the same file has one name again.
+        std::fs::remove_file(other.join("data")).unwrap();
+        attempt("data.bin", false).unwrap();
+    }
+
     #[test]
     fn audit_p1_4_service_id_from_running_code() {
         let tmp = crate::test_tmp();

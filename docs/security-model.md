@@ -108,7 +108,8 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
   `confirmations` blocks (default 24) on the main chain; `delete_on_consume` waits the same depth.
 - **`csr service run-local`.** Uses a temporary data root with new keys unless `--use-real-data` is given. Manifest
   files must lie inside the manifest folder or a folder given with `--allow-dir`; the data root and the node key file
-  are refused. The service ID is computed from the code that runs. It is refused on mainnet while the lock is on.
+  are refused. On Linux, files with more than one hard link and other names for a key file (same device and inode) are
+  refused too. The service ID is computed from the code that runs. It is refused on mainnet while the lock is on.
 - **Run results and debug lines** are stored as plain text, with size limits; services must not put secrets in them.
 - **Dashboard sessions.** The CSRF token is returned only in the login answer and kept per browser tab
   (`sessionStorage`); a new tab needs a login. Sending CKB, changing the sweep address and installing an update ask for the

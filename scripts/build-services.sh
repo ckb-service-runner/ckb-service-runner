@@ -14,6 +14,13 @@ fi
 LOCKED=""
 [ -f "$ROOT/services/rust/Cargo.lock" ] && LOCKED="--locked"
 (cd "$ROOT/services/rust" && cargo build --release $LOCKED)
+# cargo hard-links its outputs, and `csr service run-local` refuses files with more than one link: replace each by a copy.
+SVC_OUT="${CARGO_TARGET_DIR:-$ROOT/services/rust/target}/riscv64imac-unknown-none-elf/release"
+for f in "$SVC_OUT"/*; do
+  if [ -f "$f" ] && [ -x "$f" ]; then
+    cp -p "$f" "$f.tmp" && mv -f "$f.tmp" "$f"
+  fi
+done
 
 echo "== C services =="
 command -v clang >/dev/null 2>&1 || { echo "clang is required to build the C services" >&2; exit 1; }
