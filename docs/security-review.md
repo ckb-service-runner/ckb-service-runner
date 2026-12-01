@@ -54,10 +54,13 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
 - **0.7.1** contains fixes for the findings, grouped into: transaction signing, runner wallet, dashboard login and
   sessions, service sandbox and storage, job handling and settlement, node checks, ping listener and monitor client,
   installers, and the testnet contracts (one redeploy). Dependency updates include the TLS certificate libraries.
-- **Verification:** after the fixes, every proof-of-concept was run again against the fixed code and against 0.7.0 as a
-  control. All of them reproduce on 0.7.0. On the fixed code most no longer work; the rest are either planned for the
-  next monitor protocol version, accepted design limits, or being closed before the release. Each fix also has a
-  regression test, and a mutation check (removing protections on purpose) was used to find and close weak tests.
+- **Verification:** after the fixes, all 57 proof-of-concepts were run again against the fixed code and against 0.7.0
+  as a control. All 57 reproduce on 0.7.0. On the fixed code, 50 no longer worked at the first verification. Of the
+  other seven, two belong to the next monitor protocol version, four are partly or fully accepted limits (explained in
+  the detailed report), and one was a remaining bug that was fixed afterwards.
+- **Tests:** the fixes have regression tests, and the test suites pass. A mutation check (removing nine protections on
+  purpose) showed that several tests did not notice the change; those tests were then strengthened. Two findings are
+  handled without a code test: one by a deployment rule, one by an accepted limit.
 - **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
   the Windows-specific fixes on a real Windows machine, and the second review with another AI model (see below).
 
@@ -68,8 +71,8 @@ CSR has no budget for a commercial audit. Security rests on four layers:
 1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
    is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
    later release that changes security-relevant code gets a review in the same way before it is released.
-2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Every fix gets a
-   regression test, every proof-of-concept is run again against the fix, and a mutation check removes protections on
+2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Fixes get
+   regression tests, every proof-of-concept is run again against the fix, and a mutation check removes protections on
    purpose to find tests that would not notice.
 3. **A long public testnet phase.** The Service Runtime runs on testnet for at least four months, with real operators,
    jobs and services, before it can be unlocked on mainnet. Mainnet stays a dashboard until then.
