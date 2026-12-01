@@ -95,7 +95,8 @@ result, and a changed runner can report anything. Only the monitor's checks over
 ## Signing, sessions and limits (0.7.1)
 
 An AI-assisted review of v0.7.0 led to these rules. The full report, with every finding and its status, is
-[`security-review-2026-12.md`](security-review-2026-12.md). It is not an independent audit.
+[`security-review-2026-12.md`](security-review-2026-12.md); the summary is in
+[`security-review.md`](security-review.md). It is not a paid, independent audit.
 
 - **Pre-signing check.** Before the runner, wallet, service or publisher key signs a transaction, every input is verified
   against the transaction that created it (fetched from the node, the raw transaction rebuilt and hashed locally, the hash
@@ -126,7 +127,7 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
-- The review of v0.7.0 did not cover installers and update (Pass 7), and the next monitor protocol version (signed
+- Pass 7 (installers and update) of the v0.7.0 review could not be completed, and the next monitor protocol version (signed
   attestation request, monitor named in proofs and check-ins, runner named in challenges) is not done yet.
 - No paid, independent audit (open-source project without a budget); one may follow later through Community Fund DAO
   funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on

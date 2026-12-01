@@ -205,6 +205,7 @@ stake. Testers on testnet can ask the project for the 10,000 testnet CKB stake.
 | [`docs/architecture.md`](docs/architecture.md) | how the runner is built |
 | [`docs/roadmap.md`](docs/roadmap.md), [`docs/open-questions.md`](docs/open-questions.md) | what is done and what is open |
 | [`docs/security-model.md`](docs/security-model.md) | what CSR reads, sends and which privileges it has |
+| [`docs/security-review.md`](docs/security-review.md) | summary of the security review of v0.7.0 and fix status |
 | [`docs/decisions.md`](docs/decisions.md) | design decisions and their reasons |
 | [`docs/testing.md`](docs/testing.md), [`docs/release.md`](docs/release.md) | devnet tests, making a release (developers) |
 | [`docs/publishing-a-service.md`](docs/publishing-a-service.md) | for app developers: publish a service and its manifest |

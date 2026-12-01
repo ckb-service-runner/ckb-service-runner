@@ -1,9 +1,9 @@
 # AI-assisted security review: CSR v0.7.0 (78a411b)
 
-> **This is not an independent audit.** It is an AI-assisted review of the CSR source at commit `78a411b` (v0.7.0).
-> It was done by the maintainer. CSR is an open-source project without a budget for a commercial audit; see
-> [How CSR is secured](#how-csr-is-secured) for what is done instead, and for the limits of that approach. The section
-> has the same text as in [docs/security-review.md](security-review.md).
+> **This is not a paid, independent audit.** It is a structured, AI-assisted review of the CSR source at commit
+> `78a411b` (v0.7.0), done by the maintainer. CSR is an open-source project without a budget for a commercial audit; see
+> [How CSR is secured](#how-csr-is-secured) for what is done instead, and for the limits of that approach. That section
+> has the same text as in the summary, [docs/security-review.md](security-review.md).
 
 ## How CSR is secured
 
@@ -12,9 +12,9 @@ CSR has no budget for a commercial audit. Security rests on four layers:
 1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
    is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
    later release that changes security-relevant code gets a review in the same way before it is released.
-2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Every fix gets a
-   regression test, every proof-of-concept is run again against the fix, and a mutation check removes protections on
-   purpose to find tests that would not notice.
+2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Fixes get
+   regression tests, the proof-of-concepts are run again against the fixes, and a mutation check removes selected
+   protections on purpose to find tests that would not notice.
 3. **A long public testnet phase.** The Service Runtime runs on testnet for at least four months, with real operators,
    jobs and services, before it can be unlocked on mainnet. Mainnet stays a dashboard until then.
 4. **The community.** The code, the specs and, after each release, the review reports are public. Anyone can review them
@@ -25,7 +25,7 @@ audit could be funded through a Nervos Community Fund DAO proposal. There is no 
 adoption.
 
 **Limits of this approach.** AI review is fast and broad, but not complete. Published 2026 benchmarks of frontier models
-on real-world smart-contract incidents report detection of roughly 40 to 65 percent of the known vulnerabilities, and
+on real-world smart-contract incidents report that the best models detect about 38 to 65 percent of the known vulnerabilities, and
 the same studies find that models most often miss deep, protocol-specific issues
 ([ReEVMBench](https://yajin.org/blog/2026-03-18-ai-smart-contract-audit-reevmbench/),
 [CyberChainBench](https://arxiv.org/abs/2606.26216)). A second model, the testnet phase and community review are meant
@@ -34,11 +34,21 @@ the amounts at stake small.
 
 ## Method
 
-The review ran in 8 passes (sandbox and storage, keys and wallet, dashboard, ping and monitor client, jobs and
-settlement, contracts, installers and update, node checks) plus a summary pass that merged the results with tool reports
-(cargo-audit, cargo-deny, Clippy, Semgrep). Findings are counted only with evidence: a proof-of-concept test, or a
-named place in the code or a specification. Each finding has a cause, a scenario, the reason the existing checks do not
-stop it, and a fix. Confidence is given per finding in the pass reports.
+The review ran in nine passes: sandbox and storage, keys and wallet, dashboard, ping and monitor client, jobs and
+settlement, contracts, installers and update (not completed), node checks, and a summary pass that merged the results
+with the tool reports.
+
+- Each pass read the code in full, and every finding needed **evidence**: a proof-of-concept test that reproduces it, or a
+  clear code path. Ideas without evidence were dropped. Each finding has a cause, a scenario, the reason the existing
+  checks do not stop it, and a fix. Confidence is given per finding in the pass reports.
+- Automated tools: `cargo audit`, `cargo deny`, `cargo clippy`, `semgrep`, PSScriptAnalyzer, GitHub CodeQL and secret
+  scanning.
+  - The **499** classified tool items come from the reports of the first five tools (`cargo audit` also ran on the contracts
+    workspace); see the tool classification below.
+  - CodeQL and secret scanning run on GitHub. Their results are not part of the 499 items or of the tool classification.
+    The first CodeQL run on `main` was on 29 November 2026, at `5f05bd9`, a later commit than the reviewed `78a411b`.
+- The passes ran offline in scratch copies, against mock nodes and a private development chain; no public network was
+  used.
 
 **Pass 7 (installers and update) was not completed.** Its result is not "clean": it is a gap. See "Not reviewed".
 
@@ -151,6 +161,25 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P8-9 | Info | Ranking and attestation requests do not need a synced node locally | fixed in 0.7.1 |
 
 ## Verification
+
+### Summary
+
+- **Proofs of concept:** after the fixes, the 57 proof-of-concepts that are code tests were run again against the fixed
+  code and against 0.7.0 as a control (two findings have no code proof-of-concept: a Windows installer issue, P2-3, and a
+  dependency advisory, P9-1). All 57 reproduce on 0.7.0. On the fixed code, 50 no longer worked. Of the other seven, two
+  belong to the next monitor protocol version (P4-4, P4-5), four are partly or fully accepted limits (P3-6, P6-6, P6-7,
+  P8-3), and one was a remaining bug (P8-2). It was fixed afterwards, and its proof-of-concept and those of two further
+  follow-up changes were run again; the others were not re-run after the follow-up changes.
+- **Tests:** the fixes were given regression tests, and all suites pass. Not every test covers the whole attack
+  scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed selected
+  protections on purpose: in the first round, none of the nine removals was noticed by any test; after new tests, all but
+  one were. One finding (P6-7) is handled by a deployment rule instead of a contract check.
+- **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
+  the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check (P4-7), and the
+  second review with another AI model (see [How CSR is secured](#how-csr-is-secured)). Until the testnet contracts are
+  redeployed, the contract findings remain open on testnet.
+
+### Details
 
 The fixes were checked in a separate AI-assisted run. This is not an independent audit either. All **57** proofs of concept
 (PoCs) were run again without network access, first on 0.7.0, where all of them reproduce, and then on the fixed code
