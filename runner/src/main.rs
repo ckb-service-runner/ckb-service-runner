@@ -24,6 +24,7 @@ mod registry;
 mod renew;
 mod resources;
 mod run;
+mod safe_fs;
 mod server;
 mod runtime;
 mod service;
@@ -1084,6 +1085,8 @@ fn main() -> ExitCode {
                     dry_run: *dry_run,
                 };
                 let net_dir = data_root(&cli).join(&cfg.network);
+                // root does not open the database in a data root of another account
+                safe_fs::refuse_foreign_as_root(&net_dir, safe_fs::running_as_root())?;
                 std::fs::create_dir_all(&net_dir)
                     .map_err(|e| format!("cannot create {}: {e}", net_dir.display()))?;
                 let db = db::Db::open(&net_dir.join("csr.db"))?;
@@ -1140,6 +1143,8 @@ fn main() -> ExitCode {
             let r = (|| -> Result<(), String> {
                 let mut cfg = load_config(&cli)?;
                 let net_dir = data_root(&cli).join(&cfg.network);
+                // root does not open the database in a data root of another account
+                safe_fs::refuse_foreign_as_root(&net_dir, safe_fs::running_as_root())?;
                 std::fs::create_dir_all(&net_dir)
                     .map_err(|e| format!("cannot create {}: {e}", net_dir.display()))?;
                 let db = db::Db::open(&net_dir.join("csr.db"))?;

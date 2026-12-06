@@ -77,7 +77,12 @@ ask()  { # ask "question" default(y|n) -> 0 for yes
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 
 csr_as() { sudo -u csr "$BIN" --data-root "$DATA" --config "$CONF" "$@"; }
-own_csr() { chown csr:csr "$1"; chmod 0640 "$1"; }
+# The csr account owns $DATA and everything in it. Root never reads, writes, moves or changes the owner of files
+# there by path: such changes run as csr (as_csr), refuse symbolic links and non-regular files, and new files are
+# written under a temporary name in the same directory and renamed into place (mv -T).
+# Run by a non-root user (only in tests), as_csr runs the command as that user.
+as_csr() { if [ "$(id -u)" = 0 ]; then runuser -u csr -- "$@"; else "$@"; fi; }
+regular_file() { [ -f "$1" ] && [ ! -L "$1" ]; } # a regular file, not a symbolic link
 
 # ---------------------------------------------------------------- steps
 parse_args() {
@@ -137,21 +142,26 @@ safe_key_path() { # an absolute path of the characters A-Z a-z 0-9 . _ / - witho
 # SECTION limits the edit to the lines of [SECTION] ("" = the whole file). TEXT reaches awk through the environment
 # and is written with printf, so it is always data. A TEXT with a line break is refused.
 toml_edit() {
-  local f="$1" t
+  local f="$1"
   case "$5" in *$'\n'*|*$'\r'*) warn "refused to write a value with a line break into $f"; return 1 ;; esac
-  t="$(mktemp "$f.XXXXXX")" || return 1
-  if ! TE_MODE="$2" TE_SEC="$3" TE_RE="$4" TE_TEXT="$5" awk '
-    BEGIN { mode = ENVIRON["TE_MODE"]; sec = ENVIRON["TE_SEC"]; re = ENVIRON["TE_RE"]; text = ENVIRON["TE_TEXT"]; in_sec = (sec == "") }
-    sec != "" && /^\[/ { in_sec = (index($0, "[" sec "]") == 1) }
-    in_sec && match($0, re) {
-      if (mode == "after") { print; printf "%s\n", text }
-      else printf "%s%s%s\n", substr($0, 1, RSTART - 1), text, substr($0, RSTART + RLENGTH)
-      next
-    }
-    { print }' "$f" > "$t"; then
-    rm -f "$t"; return 1
-  fi
-  chmod --reference="$f" "$t" && { chown --reference="$f" "$t" 2>/dev/null || true; } && mv -f "$t" "$f" || { rm -f "$t"; return 1; }
+  regular_file "$f" || { warn "refused to edit $f: it is a symbolic link or not a regular file"; return 1; }
+  # As csr: the edited copy is a new file in the same directory, renamed over the config (a link there is replaced,
+  # never followed). The copy keeps the config's mode.
+  as_csr env TE_FILE="$f" TE_MODE="$2" TE_SEC="$3" TE_RE="$4" TE_TEXT="$5" bash -c '
+    set -u
+    f="$TE_FILE"
+    [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+    t="$(mktemp "$f.XXXXXX")" || exit 1
+    if awk '\''
+      BEGIN { mode = ENVIRON["TE_MODE"]; sec = ENVIRON["TE_SEC"]; re = ENVIRON["TE_RE"]; text = ENVIRON["TE_TEXT"]; in_sec = (sec == "") }
+      sec != "" && /^\[/ { in_sec = (index($0, "[" sec "]") == 1) }
+      in_sec && match($0, re) {
+        if (mode == "after") { print; printf "%s\n", text }
+        else printf "%s%s%s\n", substr($0, 1, RSTART - 1), text, substr($0, RSTART + RLENGTH)
+        next
+      }
+      { print }'\'' "$f" > "$t" && chmod "$(stat -c %a -- "$f")" "$t" && mv -fT "$t" "$f"; then exit 0; fi
+    rm -f "$t"; exit 1'
 }
 
 check_system() {
@@ -368,14 +378,17 @@ setup_user() {
 
 migrate_legacy() { # an older single install: csr.toml + csr.service -> csr-<network>.toml + csr@<network>
   local old="$DATA/csr.toml" net
-  [ -f "$old" ] || return 0
+  [ -e "$old" ] || [ -L "$old" ] || return 0
+  regular_file "$old" || { warn "$old is a symbolic link or not a regular file; not migrated"; return 0; }
   net="$(sed -nE 's/^network[[:space:]]*=[[:space:]]*"([a-z]+)".*/\1/p' "$old" | head -1)"
   net="${net:-testnet}"
-  if [ -f "$DATA/csr-$net.toml" ]; then
+  if [ -e "$DATA/csr-$net.toml" ] || [ -L "$DATA/csr-$net.toml" ]; then
     warn "both $old and $DATA/csr-$net.toml exist; left both as they are (csr-$net.toml is used)"
     return 0
   fi
-  mv "$old" "$DATA/csr-$net.toml"
+  # as csr, a rename inside $DATA that never follows a link (-T) or replaces a file that appeared meanwhile (-n)
+  as_csr mv -nT "$old" "$DATA/csr-$net.toml" && regular_file "$DATA/csr-$net.toml" && ! [ -e "$old" ] ||
+    { warn "could not move $old to $DATA/csr-$net.toml; left as it is"; return 0; }
   systemctl disable --now csr.service csr-update.path >/dev/null 2>&1 || true
   ok "migrated $old to $DATA/csr-$net.toml (service csr@$net replaces csr.service)"
 }
@@ -383,20 +396,25 @@ migrate_legacy() { # an older single install: csr.toml + csr.service -> csr-<net
 write_instance_config() { # write_instance_config NET URL
   local net="$1" url f="$DATA/csr-$1.toml" dp pp
   url="$(loopback_rpc_url "$2")" || die "not a loopback node RPC URL with a port 1..65535: $(printf '%q' "$2")"
+  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+    die "$f is a symbolic link or not a regular file; refusing to use it. Check it, remove it and run the installer again"
+  fi
   if [ -f "$f" ]; then
     toml_edit "$f" replace "" '^rpc_url[[:space:]]*=[[:space:]]*"[^"]*"' "rpc_url = \"$url\"" || die "cannot update $f"
     ok "keeping your existing $f (rpc_url = $url)"
     return
   fi
   read -r dp pp < <(instance_ports "$net")
-  cp "$EXAMPLE" "$f"
-  toml_edit "$f" replace "" '^network = "[^"]*"' "network = \"$net\"" &&
-    toml_edit "$f" replace "" '^rpc_url = "[^"]*"' "rpc_url = \"$url\"" &&
-    toml_edit "$f" replace dashboard '^bind = "[^"]*"' "bind = \"127.0.0.1:$dp\"" &&
-    toml_edit "$f" replace ranking '^ping_bind = "[^"]*"' "ping_bind = \"0.0.0.0:$pp\"" &&
-    toml_edit "$f" replace "" '^ping_mode = "[^"]*"' "ping_mode = \"$PING_MODE\"" &&
-    toml_edit "$f" replace runtime '^enabled = [a-z]*' "enabled = $RUNTIME" || die "cannot write $f"
-  own_csr "$f"
+  # a new file of csr under a temporary name next to the config, renamed into place when it is complete
+  local t; t="$(as_csr mktemp "$f.new.XXXXXX")" || die "cannot create a file in $DATA"
+  { as_csr cp "$EXAMPLE" "$t" && as_csr chmod 0640 "$t" &&
+    toml_edit "$t" replace "" '^network = "[^"]*"' "network = \"$net\"" &&
+    toml_edit "$t" replace "" '^rpc_url = "[^"]*"' "rpc_url = \"$url\"" &&
+    toml_edit "$t" replace dashboard '^bind = "[^"]*"' "bind = \"127.0.0.1:$dp\"" &&
+    toml_edit "$t" replace ranking '^ping_bind = "[^"]*"' "ping_bind = \"0.0.0.0:$pp\"" &&
+    toml_edit "$t" replace "" '^ping_mode = "[^"]*"' "ping_mode = \"$PING_MODE\"" &&
+    toml_edit "$t" replace runtime '^enabled = [a-z]*' "enabled = $RUNTIME" &&
+    as_csr mv -fT "$t" "$f"; } || { as_csr rm -f "$t"; die "cannot write $f"; }
   ok "wrote $f ($net, dashboard $dp, ping $pp, ping_mode = \"$PING_MODE\", runtime enabled = $RUNTIME)"
 }
 
@@ -440,7 +458,7 @@ set_key_in_config() { # set_key_in_config PATH
 }
 
 clear_key_in_config() { # comment out p2p_key_file, so a rejected key never stays configured
-  sed -i -E 's|^p2p_key_file[[:space:]]*=.*|# p2p_key_file = ""|' "$CONF"
+  toml_edit "$CONF" replace "" '^p2p_key_file[[:space:]]*=.*' '# p2p_key_file = ""'
 }
 
 keys_for_node() { # keys_for_node URL: the key of the node whose ckb.toml serves URL first, then all other keys
@@ -454,10 +472,18 @@ keys_for_node() { # keys_for_node URL: the key of the node whose ckb.toml serves
   [ ${#rest[@]} -eq 0 ] || printf '%s\n' "${rest[@]}"
 }
 
-grant_key_access() { # grant_key_access PATH
-  setfacl -m u:csr:r "$1"
+grant_key_access() { # grant_key_access PATH (checked by usable_key_path)
+  setfacl -P -m u:csr:r "$1"   # -P: never through a symbolic link
   local d; d="$(dirname "$1")"
   while [ "$d" != "/" ]; do setfacl -m u:csr:x "$d"; d="$(dirname "$d")"; done
+}
+
+usable_key_path() { # a regular key file reached without any symbolic link, outside the csr-owned $DATA
+  local real
+  [ -f "$1" ] && [ ! -L "$1" ] || { warn "$1: not a regular file (or a symbolic link), skipped"; return 1; }
+  real="$(realpath -e -- "$1" 2>/dev/null)" && [ "$real" = "$1" ] ||
+    { warn "$1: the path goes through a symbolic link, skipped. Use --key with the real path"; return 1; }
+  case "$1" in "$DATA"/*) warn "$1 is inside $DATA, which the csr account owns: skipped"; return 1 ;; esac
 }
 
 hidden_by_unit() { # is PATH under a directory that the unit's ProtectHome= hides?
@@ -484,23 +510,33 @@ identity_state() { # `csr check` exits 2 while the node is not synced: still rea
 setup_identity() {
   [ "$IDENTITY" = 1 ] || { warn "node identity skipped (--no-identity): the monitor will not rank this node"; return; }
   step "Node identity of the $NET node (lets the CSR monitor rank it)"
+  # The config belongs to the csr account: a path in it only selects among the keys the installer found itself
+  # (or --key); csr never gets access to a file just because its config names it.
   local configured; configured="$(sed -nE 's/^p2p_key_file[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CONF" | head -1)"
-  local candidates=()
+  local candidates=() found=() k
   if [ -n "$KEY" ] && [ ${#NODES[@]} -eq 1 ]; then candidates=("$KEY")
-  elif [ -n "$configured" ]; then candidates=("$configured")
-  else mapfile -t candidates < <(keys_for_node "$RPC")
+  else
+    mapfile -t found < <(keys_for_node "$RPC")
+    if [ -n "$configured" ]; then
+      for k in "${found[@]}"; do [ "$k" = "$configured" ] && candidates=("$k"); done
+      if [ ${#candidates[@]} -eq 0 ]; then
+        warn "the config names the key $(printf '%q' "$configured"), but the key search did not find it there: no access granted, config unchanged. To use it: run again with --key <ckb data dir>/network/secret_key"
+        return
+      fi
+    else candidates=("${found[@]}")
+    fi
   fi
   if [ ${#candidates[@]} -eq 0 ]; then
     warn "no CKB P2P key found. Run again with --key <ckb data dir>/network/secret_key"
     return
   fi
-  local k state
+  local state
   for k in "${candidates[@]}"; do
     if ! safe_key_path "$k"; then
       warn "skipped the key path $(printf '%q' "$k"): only absolute paths of A-Z a-z 0-9 . _ / - (no // or ..) are used"
       continue
     fi
-    [ -f "$k" ] || { warn "$k: not a file"; continue; }
+    usable_key_path "$k" || continue
     if [ "$(stat -c %a "$k" | cut -c3)" != 0 ]; then
       warn "$k is readable by every user; CSR refuses such a key. Fix with: sudo chmod o-rwx '$k'"; continue
     fi

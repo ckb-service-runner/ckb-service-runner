@@ -66,6 +66,13 @@ fn start_storage(root: &Path) {
 
 /// `csr storage simulate-consumed`: applies the `delete_on_consume` rules for an outpoint.
 pub fn simulate_consumed(cfg: &Config, data_root: &Path, outpoint: &str) -> Result<usize, String> {
+    simulate_consumed_as(cfg, data_root, outpoint, crate::safe_fs::running_as_root())
+}
+
+/// `simulate_consumed`; `as_root` = the process runs as root. Root refuses a data root that belongs to another
+/// account (it would delete and write files below paths that account controls).
+fn simulate_consumed_as(cfg: &Config, data_root: &Path, outpoint: &str, as_root: bool) -> Result<usize, String> {
+    crate::safe_fs::refuse_foreign_as_root(&data_root.join(&cfg.network), as_root)?;
     let (hash, index) = outpoint
         .split_once(':')
         .ok_or("--outpoint must be 0x<64 hex>:<index>")?;
@@ -82,10 +89,7 @@ pub fn simulate_consumed(cfg: &Config, data_root: &Path, outpoint: &str) -> Resu
     let root = storage_root(cfg, data_root);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     start_storage(&root);
-    let mut log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("deletions.log"))
+    let mut log = crate::safe_fs::open_append_nofollow(&root.join("deletions.log"), 0o600)
         .map_err(|e| format!("cannot open deletion log: {e}"))?;
     storage::simulate_consumed(&root, &identity.storage_key, &op, &mut log)
 }
@@ -197,6 +201,38 @@ pub fn run_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c61_deletion_log_link_is_not_followed() {
+        let d = crate::test_tmp();
+        let cfg = Config::default();
+        let root = storage_root(&cfg, d.path());
+        std::fs::create_dir_all(&root).unwrap();
+        let target = d.path().join("created-through-log");
+        std::os::unix::fs::symlink(&target, root.join("deletions.log")).unwrap();
+        let op = format!("0x{}:0", "00".repeat(32));
+        let _ = simulate_consumed(&cfg, d.path(), &op);
+        assert!(!target.exists(), "the deletion log link was followed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c61_root_refuses_a_foreign_data_root() {
+        let d = crate::test_tmp();
+        let cfg = Config::default();
+        let net = d.path().join(&cfg.network);
+        std::fs::create_dir_all(&net).unwrap();
+        let victim = d.path().join("victimdir");
+        std::fs::create_dir(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, net.join(&cfg.storage.path)).unwrap();
+        let op = format!("0x{}:0", "00".repeat(32));
+        // As root (injected) on a data root that belongs to another user (this test user): nothing is done.
+        let e = simulate_consumed_as(&cfg, d.path(), &op, true).unwrap_err();
+        assert!(e.contains("another account"), "{e}");
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+        assert!(!net.join("keys").exists(), "no key was created");
+    }
 
     #[test]
     fn block_info_parsing() {

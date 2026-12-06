@@ -181,7 +181,11 @@ sudo setfacl -m u:csr:r /var/lib/ckb/data/network/secret_key
 sudo setfacl -m u:csr:x /var/lib/ckb /var/lib/ckb/data /var/lib/ckb/data/network
 ```
 
-or, if the node's files belong to a group of their own, add `csr` to it (`sudo usermod -aG ckb csr`) and
+(`scripts/install.sh` does this itself for a key it finds on disk or one given with `--key`. It does not
+grant access to a path only because `p2p_key_file` names it: when the configured key is not found by its
+search, it leaves the config and the ACLs as they are and asks for `--key`.)
+
+Or, if the node's files belong to a group of their own, add `csr` to it (`sudo usermod -aG ckb csr`) and
 make sure the file is group-readable (`chmod g+r`; not `o+r`). Restart CSR after changing
 `p2p_key_file`. Check it:
 
@@ -237,7 +241,8 @@ the path unit). Run `sudo systemctl daemon-reload` and restart `csr-update.path`
 
 When `ready.json` appears, `csr-update.service` runs `install-update.sh`, which
 
-1. copies the staged files into a root-only directory (read as the `csr` user),
+1. copies the staged files into a root-only directory (read as the `csr` user, at most 64 MiB for the
+   binary and 64 KiB for each other file; the update directory must belong to `csr`),
 2. lets the **installed** `/usr/local/bin/csr update verify` check them (signature, SHA-256, newer
    version; no network),
 3. keeps the current binary as `/usr/local/bin/csr.prev`, installs the new one

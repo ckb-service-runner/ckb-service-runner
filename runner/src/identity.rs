@@ -143,6 +143,13 @@ impl Identity {
     }
 
     pub fn load_or_create(net_dir: &Path) -> Result<Identity, String> {
+        Self::load_or_create_as(net_dir, crate::safe_fs::running_as_root())
+    }
+
+    /// `load_or_create`; `as_root` = the process runs as root. Root does not create or change key files in a
+    /// directory that another account can change (the data root of the service account): it refuses.
+    pub fn load_or_create_as(net_dir: &Path, as_root: bool) -> Result<Identity, String> {
+        crate::safe_fs::refuse_foreign_as_root(net_dir, as_root)?;
         let dir = net_dir.join("keys");
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         #[cfg(unix)]
@@ -576,6 +583,23 @@ mod tests {
         let (args, hash) = id.runner_lock().unwrap();
         assert_eq!(args, "0xc8328aabcd9b9e8e64fbc566c4385c3bdeb219d7");
         assert_eq!(hash.len(), 66);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_n2_identity_as_root_refuses_a_foreign_dir() {
+        let tmp = crate::test_tmp();
+        let victim = tmp.path().join("victimdir");
+        fs::create_dir(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        let net = tmp.path().join("testnet");
+        fs::create_dir(&net).unwrap();
+        std::os::unix::fs::symlink(&victim, net.join("keys")).unwrap();
+        // As root (injected) in a directory that belongs to another user (this test user): refused.
+        let e = Identity::load_or_create_as(&net, true).err().expect("refused");
+        assert!(e.contains("another account"), "{e}");
+        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0, "keys were written through the link");
     }
 
     #[cfg(unix)]

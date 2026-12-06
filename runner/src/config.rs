@@ -409,7 +409,18 @@ impl Config {
 
     /// Reads a config file without validating it (missing file = defaults).
     pub fn load_unvalidated(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
+        Self::load_unvalidated_from(path, false)
+    }
+
+    /// `load_unvalidated`; with `nofollow` a link at `path` is not read.
+    fn load_unvalidated_from(path: &Path, nofollow: bool) -> Result<Config, String> {
+        let read = if nofollow {
+            crate::safe_fs::read_nofollow(path)
+                .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+        } else {
+            std::fs::read_to_string(path)
+        };
+        match read {
             Ok(text) => toml::from_str(&text).map_err(|e| format!("invalid config: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
@@ -418,40 +429,34 @@ impl Config {
 
     /// Atomically writes the config (mode 0600, it may hold the password hash).
     /// An existing file is kept as `<path>.bak`.
+    #[cfg_attr(not(test), allow(dead_code))] // the program writes through `update_file`
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
+        self.save_as(path, crate::safe_fs::running_as_root())
+    }
+
+    /// `save`; `as_root` = the process runs as root. Helper files are never written through a link. As root on a
+    /// path another account can change, a config that is a link is refused, the old one is read without following
+    /// links, and the new files keep the owner of the old config.
+    fn save_as(&self, path: &Path, as_root: bool) -> Result<(), String> {
+        use crate::safe_fs;
         let text =
             toml::to_string_pretty(self).map_err(|e| format!("cannot serialise config: {e}"))?;
         let err = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| err("cannot create directory for", e))?;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = path.with_file_name(format!("{name}.tmp"));
+        let guard = safe_fs::guarded(path, as_root);
+        let owner = if guard { safe_fs::regular_file_owner(path)? } else { None };
+        let old = if guard { safe_fs::read_nofollow(path) } else { std::fs::read(path) };
         let mut bak = path.as_os_str().to_owned();
         bak.push(".bak");
-        let write = || -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut f = opts.open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            if path.exists() {
-                std::fs::copy(path, &bak)?;
-            }
-            std::fs::rename(&tmp, path)
-        };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            err("cannot write", e)
-        })
+        match old {
+            Ok(old) => safe_fs::replace_file(Path::new(&bak), &old, 0o600, owner)
+                .map_err(|e| err("cannot write the backup of", e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err("cannot read", e)),
+        }
+        safe_fs::replace_file(path, text.as_bytes(), 0o600, owner).map_err(|e| err("cannot write", e))
     }
 
     /// Changes the config file under a lock that works between processes: the file is read again after the lock
@@ -462,11 +467,22 @@ impl Config {
         path: &Path,
         change: impl FnOnce(&mut Config) -> Result<(), String>,
     ) -> Result<Config, String> {
-        let _lock = FileLock::take(path)?;
-        let mut cfg = Config::load_unvalidated(path)?;
+        Self::update_file_as(path, crate::safe_fs::running_as_root(), change)
+    }
+
+    /// `update_file`; `as_root` = the process runs as root (see `save_as`).
+    fn update_file_as(
+        path: &Path,
+        as_root: bool,
+        change: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, String> {
+        let guard = crate::safe_fs::guarded(path, as_root);
+        let owner = if guard { crate::safe_fs::regular_file_owner(path)? } else { None };
+        let _lock = FileLock::take(path, owner)?;
+        let mut cfg = Config::load_unvalidated_from(path, guard)?;
         change(&mut cfg)?;
         cfg.validate()?;
-        cfg.save(path)?;
+        cfg.save_as(path, as_root)?;
         Ok(cfg)
     }
 
@@ -673,7 +689,9 @@ struct FileLock {
 }
 
 impl FileLock {
-    fn take(config: &Path) -> Result<FileLock, String> {
+    /// `owner`: when root takes the lock in a directory of another account, a lock file it creates gets the owner
+    /// of the config, so that account can still lock it later.
+    fn take(config: &Path, owner: Option<(u32, u32)>) -> Result<FileLock, String> {
         let name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let path = config.with_file_name(format!("{name}.lock"));
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -684,13 +702,15 @@ impl FileLock {
         {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path)
-                .map_err(err)?;
+            // Never through a link: the lock file lives next to the config, in a directory its owner can change.
+            let file = crate::safe_fs::nofollow(
+                std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600),
+            )
+            .open(&path)
+            .map_err(err)?;
+            if let Some((uid, gid)) = owner {
+                std::os::unix::fs::fchown(&file, Some(uid), Some(gid)).map_err(err)?;
+            }
             // SAFETY: flock on a descriptor that stays open as long as the guard lives.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(err(std::io::Error::last_os_error()));
@@ -699,6 +719,7 @@ impl FileLock {
         }
         #[cfg(not(unix))]
         {
+            let _ = owner;
             let start = std::time::Instant::now();
             loop {
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -734,6 +755,89 @@ impl Drop for FileLock {
 
 #[cfg(test)]
 mod tests {
+
+    // Scan group 3: config writes in a directory another account can change (here: links in a scratch directory).
+    #[cfg(unix)]
+    fn scan_setup() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = crate::test_tmp();
+        let path = d.path().join("csr-testnet.toml");
+        super::Config::default().save(&path).unwrap();
+        (d, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_backup_and_temp_links_are_not_followed() {
+        let (d, path) = scan_setup();
+        let bak_victim = d.path().join("bak-victim");
+        let tmp_victim = d.path().join("tmp-victim");
+        std::fs::write(&bak_victim, "VICTIM-BAK\n").unwrap();
+        std::fs::write(&tmp_victim, "VICTIM-TMP\n").unwrap();
+        std::os::unix::fs::symlink(&bak_victim, d.path().join("csr-testnet.toml.bak")).unwrap();
+        std::os::unix::fs::symlink(&tmp_victim, d.path().join("csr-testnet.toml.tmp")).unwrap();
+        let r = super::Config::update_file(&path, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        });
+        assert_eq!(std::fs::read_to_string(&bak_victim).unwrap(), "VICTIM-BAK\n");
+        assert_eq!(std::fs::read_to_string(&tmp_victim).unwrap(), "VICTIM-TMP\n");
+        if r.is_ok() {
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            assert!(m.is_file(), "the config is a regular file after the save");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("8140"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_root_refuses_a_linked_config() {
+        let (d, _) = scan_setup();
+        let victim = d.path().join("victim.toml");
+        let text = "network = \"testnet\"\n";
+        std::fs::write(&victim, text).unwrap();
+        let path = d.path().join("linked.toml");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        // As root (injected) in a directory that belongs to another user (this test user): refused.
+        let r = super::Config::update_file_as(&path, true, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        });
+        assert!(r.unwrap_err().contains("symbolic link"));
+        assert!(super::Config::default().save_as(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), text);
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(!d.path().join("linked.toml.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_root_save_of_a_regular_config_still_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, path) = scan_setup();
+        let saved = super::Config::update_file_as(&path, true, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.dashboard.peer_url, "http://127.0.0.1:8140");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8140"));
+        let bak = d.path().join("csr-testnet.toml.bak");
+        assert!(!std::fs::read_to_string(&bak).unwrap().contains("8140"));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 3, "config, .bak and .lock only: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_lock_link_is_not_followed() {
+        let (d, path) = scan_setup();
+        let target = d.path().join("created-through-lock");
+        std::os::unix::fs::symlink(&target, d.path().join("csr-testnet.toml.lock")).unwrap();
+        let _ = super::Config::update_file(&path, |_| Ok(()));
+        assert!(!target.exists(), "the lock link was followed and created a file");
+    }
+
 
     #[test]
     fn peer_url_validation() {
