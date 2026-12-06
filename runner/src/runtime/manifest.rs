@@ -44,6 +44,25 @@ pub struct LoadedService {
 /// The most bytes read from one manifest file.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Rule for every path in a manifest, on every platform, checked on the text before the file system is touched
+/// (opening a network or device path can start a network login): refuse paths that start with two slashes or
+/// backslashes (network shares, `\\?\` and `\\.\` device paths), that carry a drive or stream prefix (`X:`), or
+/// that contain a NUL byte.
+pub fn check_path_text(path: &Path) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    let show = path.display();
+    let b = text.as_bytes();
+    let two = |c: u8| b.len() >= 2 && b[0] == c && b[1] == c;
+    let slash = |c: u8| c == b'/' || c == b'\\';
+    if (b.len() >= 2 && slash(b[0]) && slash(b[1])) || two(b'/') || two(b'\\') {
+        return Err(format!("{show} is a network or device path and is not allowed in a manifest"));
+    }
+    if text.contains('\0') || text.contains(':') {
+        return Err(format!("{show} has a drive, device or stream prefix and is not allowed in a manifest"));
+    }
+    Ok(())
+}
+
 /// Where a manifest may read files from: regular files inside the manifest folder or an allowed folder, never
 /// inside a refused path (the data root, the node's P2P key file).
 #[derive(Debug, Clone, Default)]
@@ -114,6 +133,7 @@ impl FileRules {
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let show = path.display();
+        check_path_text(path)?;
         let real = path.canonicalize().map_err(|e| format!("cannot read {show}: {e}"))?;
         if self.refused.iter().any(|r| real.starts_with(r)) {
             return Err(format!("{show} is not allowed in a manifest (data root or node key)"));
@@ -178,6 +198,12 @@ impl Manifest {
         if raw.name.is_empty() {
             return Err("manifest name must not be empty".into());
         }
+        // the rule is applied to the text as written, before it is joined to the manifest folder
+        for p in std::iter::once(&raw.elf).chain(std::iter::once(&raw.identity)).chain(raw.data_cells.iter()) {
+            if !p.is_empty() {
+                check_path_text(Path::new(p))?;
+            }
+        }
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let resolve = |p: &str| {
             let p = Path::new(p);
@@ -209,7 +235,22 @@ impl Manifest {
 
     /// Reads the files without folder rules (registering a local manifest). The `identity` file is not read.
     pub fn read_files(self) -> Result<LoadedService, String> {
-        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+        let read = |p: &Path| -> Result<Vec<u8>, String> {
+            use std::io::Read;
+            check_path_text(p)?;
+            let show = p.display();
+            let file = std::fs::File::open(p).map_err(|e| format!("cannot read {show}: {e}"))?;
+            let meta = file.metadata().map_err(|e| format!("cannot read {show}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("{show} is not a regular file"));
+            }
+            let mut out = Vec::new();
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut out).map_err(|e| format!("cannot read {show}: {e}"))?;
+            if out.len() as u64 > MAX_FILE_BYTES {
+                return Err(format!("{show} is larger than {MAX_FILE_BYTES} bytes"));
+            }
+            Ok(out)
+        };
         self.read_with(read)
     }
 
@@ -255,5 +296,61 @@ mod tests {
         assert!(Manifest::load(&m).is_err());
         std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \"a\"\nfoo = 1\n").unwrap();
         assert!(Manifest::load(&m).is_err());
+    }
+
+    fn bad_paths() -> Vec<&'static str> {
+        vec![
+            "\\\\host\\share\\x", "//host/share/x", "\\\\?\\C:\\x", "\\\\.\\pipe\\x", "//./pipe/x", "//?/C:/x",
+            "\\/host/x", "C:\\x", "c:/x", "C:x", "x:y", "a\0b",
+        ]
+    }
+
+    #[test]
+    fn scan_c35_text_check_refuses_network_device_and_drive_paths() {
+        for p in bad_paths() {
+            assert!(check_path_text(Path::new(p)).is_err(), "{p:?} must be refused");
+        }
+        for p in ["prog.bin", "../vendor/ckb-js-vm", "sub/dir/x.elf", "/tmp/abs/x.elf", "a b/c"] {
+            assert!(check_path_text(Path::new(p)).is_ok(), "{p:?} must be allowed");
+        }
+    }
+
+    #[test]
+    fn scan_c35_run_local_rules_refuse_before_opening() {
+        let tmp = crate::test_tmp();
+        let m = tmp.path().join("m.toml");
+        std::fs::write(&m, "").unwrap();
+        let rules = FileRules::new(&m, &[], &[]).unwrap();
+        for p in bad_paths() {
+            let e = rules.read(Path::new(p)).unwrap_err();
+            assert!(e.contains("not allowed in a manifest"), "{p:?}: {e}");
+        }
+        // a path inside the folder still works, one outside is still refused
+        std::fs::write(tmp.path().join("ok.bin"), b"x").unwrap();
+        assert_eq!(rules.read(&tmp.path().join("ok.bin")).unwrap(), b"x");
+        assert!(rules.read(Path::new("/etc/hostname")).unwrap_err().contains("outside"));
+    }
+
+    #[test]
+    fn scan_c35_manifest_with_network_path_is_refused_in_both_modes() {
+        let tmp = crate::test_tmp();
+        let m = tmp.path().join("m.toml");
+        for field in ["elf = '\\\\host\\s\\x'\n", "elf = 'a'\ndata_cells = ['//host/s/x']\n", "elf = 'C:\\x'\n"] {
+            std::fs::write(&m, format!("name = \"x\"\nlanguage = \"c\"\n{field}")).unwrap();
+            // add-local and run-local both go through Manifest::load first
+            let e = Manifest::load(&m).err().expect("the manifest must be refused");
+            assert!(e.contains("not allowed in a manifest"), "{e}");
+        }
+    }
+
+    #[test]
+    fn scan_c36_add_local_reads_only_regular_files() {
+        let tmp = crate::test_tmp();
+        let m = tmp.path().join("m.toml");
+        std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \"/dev/zero\"\n").unwrap();
+        let e = Manifest::load(&m).unwrap().read_files().err().expect("a device must be refused");
+        assert!(e.contains("not a regular file"), "{e}");
+        std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \".\"\n").unwrap();
+        assert!(Manifest::load(&m).unwrap().read_files().is_err());
     }
 }

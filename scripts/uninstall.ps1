@@ -32,6 +32,43 @@ $Data = Join-Path $ProgData 'csr'
 $InstallDir = Join-Path $ProgFiles 'csr'
 $Exe = Join-Path $InstallDir 'csr.exe'
 
+function Test-LocalAbsolutePath([string]$Path) {
+    # A path from the service config (the service account can write it) must be X:\... on a fixed local drive:
+    # network (\\server\share), device (\\?\, \\.\), relative, stream and parent-folder forms are refused
+    # before the file system is touched, because opening a network path as Administrator starts a network login.
+    if (-not $Path) { return $false }
+    if ($Path -notmatch '^[A-Za-z]:\\') { return $false }
+    if ($Path.IndexOf(':', 2) -ge 0) { return $false }
+    if ($Path -match '[\x00-\x1f?*"<>|]') { return $false }
+    if ($Path -match '(^|\\)\.\.(\\|$)') { return $false }
+    try {
+        if ([IO.DriveInfo]::new($Path.Substring(0, 1)).DriveType -ne [IO.DriveType]::Fixed) { return $false }
+    } catch { return $false }
+    return $true
+}
+
+function Remove-DataTree {
+    # Deletes the data folder without following links: every link (junction, symbolic link) below it is removed
+    # as a link first (its target is not touched), folders are walked without entering links, then the rest goes.
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Data)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)) {
+            if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                if ($c.PSIsContainer) { [IO.Directory]::Delete($c.FullName) } else { [IO.File]::Delete($c.FullName) }
+            } elseif ($c.PSIsContainer) {
+                $stack.Push($c.FullName)
+            }
+        }
+    }
+    if ((Get-Item -LiteralPath $Data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        [IO.Directory]::Delete($Data)
+    } else {
+        Remove-Item -LiteralPath $Data -Recurse -Force
+    }
+}
+
 function Remove-KeyEntry([string]$Net) {
     # Takes back the one read entry the installer added on the node's key file. The account's SID only
     # resolves while the service exists, so this runs before the service is deleted.
@@ -43,7 +80,9 @@ function Remove-KeyEntry([string]$Net) {
         if ($line -match '^\s*\[([^\]]+)\]') { $cur = $Matches[1]; continue }
         if ($cur -eq 'node' -and $line -match '^\s*p2p_key_file\s*=\s*(?:"([^"]*)"|''([^'']*)'')') { $v = $Matches[1]; if (-not $v) { $v = $Matches[2] }; $key = $v.Replace('\\', '\'); break }
     }
-    if (-not $key -or -not (Test-Path -LiteralPath $key -PathType Leaf)) { return }
+    if (-not $key) { return }
+    if (-not (Test-LocalAbsolutePath $key)) { Write-Host "  the key path in $cfg is not a local absolute path; it was left as it is"; return }
+    if (-not (Test-Path -LiteralPath $key -PathType Leaf)) { return }
     try {
         $sid = (New-Object Security.Principal.NTAccount("NT SERVICE\CSR-$Net")).Translate([Security.Principal.SecurityIdentifier]).Value
     } catch {
@@ -125,7 +164,7 @@ if ($RemoveData) {
     if (Test-Path -LiteralPath $Data) {
         $answer = Read-Host -Prompt 'Type DELETE to remove all CSR data, including runner keys'
         if ($answer -ceq 'DELETE') {
-            Remove-Item -LiteralPath $Data -Recurse -Force
+            Remove-DataTree
             Write-Host "  removed $Data"
         } else {
             Write-Host "  not confirmed: $Data was kept"

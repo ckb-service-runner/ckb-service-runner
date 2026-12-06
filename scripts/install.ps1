@@ -86,6 +86,35 @@ function Write-Warn([string]$Text) { Write-Host "  ! $Text" -ForegroundColor Yel
 function Stop-Install([string]$Text) { Write-Host ''; Write-Host "Error: $Text" -ForegroundColor Red; exit 1 }
 
 # ---------------------------------------------------------------- helpers
+function Test-LocalAbsolutePath([string]$Path) {
+    # A path that comes from a source a normal user or the service account can write (a ckb.exe command line, the
+    # service config) must be X:\... on a fixed local drive. Network (\\server\share), device (\\?\, \\.\),
+    # relative, stream (second colon) and parent-folder (..) forms are refused before the file system is touched,
+    # because opening a network path as Administrator starts a network login.
+    if (-not $Path) { return $false }
+    if ($Path -notmatch '^[A-Za-z]:\\') { return $false }
+    if ($Path.IndexOf(':', 2) -ge 0) { return $false }
+    if ($Path -match '[\x00-\x1f?*"<>|]') { return $false }
+    if ($Path -match '(^|\\)\.\.(\\|$)') { return $false }
+    try {
+        if ([IO.DriveInfo]::new($Path.Substring(0, 1)).DriveType -ne [IO.DriveType]::Fixed) { return $false }
+    } catch { return $false }
+    return $true
+}
+
+function Test-PathHasLink([string]$Path) {
+    # $true when the path, or any folder above it, is a link (junction, symbolic link) or cannot be inspected.
+    $p = $Path
+    while ($p) {
+        try { $i = Get-Item -LiteralPath $p -Force -ErrorAction Stop } catch { return $true }
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $true }
+        $parent = Split-Path -Parent $p
+        if (-not $parent -or $parent -eq $p) { break }
+        $p = $parent
+    }
+    return $false
+}
+
 function Get-ChainNetwork([string]$Chain) {
     switch ($Chain) {
         'ckb' { return 'mainnet' }
@@ -174,6 +203,8 @@ function Get-RunningNodeDirs {
     foreach ($p in $procs) {
         $d = Get-CkbConfigDirFromCommandLine ([string]$p.CommandLine)
         if (-not $d -and $p.ExecutablePath) { $d = Split-Path -Parent $p.ExecutablePath }
+        # the command line belongs to a process of any user: only local absolute folders are looked at
+        if ($d -and -not (Test-LocalAbsolutePath $d)) { Write-Warn "ignored ckb.exe folder (not a local absolute path): $d"; continue }
         if ($d -and -not (Test-LightClientPath $d) -and (Test-Path -LiteralPath $d -PathType Container)) { $dirs += $d }
     }
     return @($dirs | Select-Object -Unique)
@@ -456,6 +487,15 @@ function Get-DashboardPort([string]$Net) {
 # ---------------------------------------------------------------- csr.exe
 function Invoke-Csr([string]$Net, [string[]]$CsrArgs, [string]$StdIn = $null) {
     # Runs csr.exe for one instance; returns @{ Code; Output }. Never throws on a non-zero exit.
+    # csr.exe runs as Administrator and reads the config, which the service account can write: a key path in it
+    # must be a local absolute path before csr.exe may open it.
+    $cfgFile = Get-ConfigPath $Net
+    if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {
+        $cfgKey = Get-TomlValue $cfgFile 'node' 'p2p_key_file'
+        if ($cfgKey -and -not (Test-LocalAbsolutePath $cfgKey.Replace('\\', '\'))) {
+            return @{ Code = 1; Output = "refused: node.p2p_key_file in $cfgFile is not a local absolute path ($cfgKey)" }
+        }
+    }
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -478,17 +518,19 @@ function Get-IdentityState([string]$Net) {
     return ''
 }
 
-function Get-DataRootProblems {
-    # What makes an existing data root untrusted (empty array = trusted). Reads only ACLs and attributes.
+function Get-AclProblems([string]$Path) {
+    # Owner and access list of one item: the owner must be Administrators, SYSTEM or a CSR service account, and
+    # nobody else may have write, delete or permission rights. Reads only ACLs.
     $problems = @()
     $admin = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $system = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-    $item = Get-Item -LiteralPath $Data -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $problems += "$Data is a link" }
     try {
-        $acl = Get-Acl -LiteralPath $Data
+        $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
-        if (-not ($owner.Equals($admin) -or $owner.Equals($system))) { $problems += "the owner of $Data is $($acl.Owner), not Administrators" }
+        $ownerName = [string]$acl.Owner
+        if (-not ($owner.Equals($admin) -or $owner.Equals($system) -or $ownerName -like 'NT SERVICE\CSR-*')) {
+            $problems += "the owner of $Path is $ownerName, not Administrators"
+        }
         $writeBits = [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData -bor
             [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
             [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
@@ -500,29 +542,76 @@ function Get-DataRootProblems {
             if ($null -ne $sid -and ($sid.Equals($admin) -or $sid.Equals($system))) { continue }
             if ([string]$ace.IdentityReference -like 'NT SERVICE\CSR-*') { continue }
             if (($ace.FileSystemRights -band $writeBits) -ne 0) {
-                $problems += "$($ace.IdentityReference) has write access to $Data"
+                $problems += "$($ace.IdentityReference) has write access to $Path"
             }
         }
     } catch {
-        $problems += "the permissions of $Data cannot be read: $($_.Exception.Message)"
-    }
-    foreach ($l in @(Get-ChildItem -LiteralPath $Data -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue)) {
-        $problems += "$($l.FullName) is a link (ReparsePoint)"
+        $problems += "the permissions of $Path cannot be read: $($_.Exception.Message)"
     }
     return $problems
 }
 
+function Get-DataTree {
+    # Every item below the data root, listed folder by folder WITHOUT entering a link (junction, symbolic link).
+    # A link, or a folder that cannot be listed, is a problem: the tree is then not known. Nothing is changed.
+    $items = New-Object System.Collections.Generic.List[object]
+    $problems = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Data)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) }
+        catch { $problems.Add("$dir cannot be listed: $($_.Exception.Message)"); continue }
+        foreach ($c in $children) {
+            $items.Add($c)
+            if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { $problems.Add("$($c.FullName) is a link (ReparsePoint)"); continue }
+            if ($c.PSIsContainer) { $stack.Push($c.FullName) }
+        }
+    }
+    return [pscustomobject]@{ Items = $items.ToArray(); Problems = $problems.ToArray() }
+}
+
+function Get-DataRootProblems {
+    # What makes an existing data root untrusted (empty array = trusted): links, folders that cannot be listed,
+    # and the owner and ACL of the data root and of EVERY item below it. Reads only ACLs and attributes.
+    $problems = @()
+    $item = Get-Item -LiteralPath $Data -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return @("$Data is a link") }
+    $problems += @(Get-AclProblems $Data)
+    $tree = Get-DataTree
+    $problems += @($tree.Problems)
+    foreach ($c in $tree.Items) {
+        if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $problems += @(Get-AclProblems $c.FullName)
+    }
+    return $problems
+}
+
+function New-DataRoot {
+    # Creates the data root with its final ACL in the same call (owner Administrators, no inheritance, only
+    # Administrators), so there is no moment in which another user can write into it.
+    $admin = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetOwner($admin)
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($admin, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    $parent = Split-Path -Parent $Data
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $di = New-Object IO.DirectoryInfo($Data)
+    try { $di.Create($sec) }
+    catch [System.Management.Automation.MethodException] { [IO.FileSystemAclExtensions]::Create($di, $sec) }
+}
+
 function Initialize-DataRoot {
     # The data root holds the runner keys: create it with a closed ACL, or prove an existing one is trusted,
-    # before anything is read from or written into it.
+    # before anything is read from or written into it. The CSR services are stopped before this runs.
     Write-Step "Checking the data folder $Data"
     if (-not (Test-Path -LiteralPath $Data)) {
-        New-Item -ItemType Directory -Force -Path $Data | Out-Null
-        $null = & icacls.exe $Data /setowner '*S-1-5-32-544' 2>&1
-        if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the owner of $Data" }
-        $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
-        if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the permissions of $Data" }
+        New-DataRoot
+        # the folder may have been created by someone else a moment earlier: check it as an existing one
         $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        $now = @(Get-DataRootProblems)
+        if ($now.Count -gt 0) { Stop-Install "the new data folder $Data is not as expected: $($now -join '; ')" }
         foreach ($ace in (Get-Acl -LiteralPath $Data).Access) {
             $sid = $null
             try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { }
@@ -543,8 +632,36 @@ function Initialize-DataRoot {
         Write-Host '       (see docs/windows.md), or move the folder away.'
         exit 1
     }
+    # Links and folders that cannot be listed are never repaired: nothing is changed while any exists.
     if ((Get-Item -LiteralPath $Data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         Stop-Install "$Data is a link; remove the link first (it is not followed)."
+    }
+    $tree = Get-DataTree
+    if ($tree.Problems.Count -gt 0) {
+        foreach ($p in $tree.Problems) { Write-Host "       - $p" }
+        Stop-Install "the data folder $Data contains links or folders that cannot be listed; remove or fix them by hand. Nothing was changed."
+    }
+    # Everything that will be trusted, with its current owner, BEFORE anything is changed. Config files hold the
+    # dashboard password hash and paths; key files hold the runner keys.
+    Write-Host ''
+    Write-Host "Everything in $Data that will be trusted if you continue (nothing is deleted):"
+    foreach ($c in $tree.Items) {
+        $who = '?'
+        try { $who = [string](Get-Acl -LiteralPath $c.FullName).Owner } catch { }
+        $kind = ''
+        if ($c.PSIsContainer) { $kind = ' [folder]' }
+        elseif ($c.Name -match '(key|secret|wallet|\.pem$)') { $kind = ' [KEY FILE]' }
+        elseif ($c.Name -match '\.toml$') { $kind = ' [CONFIG]' }
+        Write-Host "  $($c.FullName)$kind  owner: $who"
+    }
+    if ($tree.Items.Count -eq 0) { Write-Host '  (empty)' }
+    $a = Read-Host 'Type TRUST to take over these files and keep using them'
+    if ($a -cne 'TRUST') { Stop-Install 'not confirmed; nothing was changed.' }
+    # check again right before the recursive change (the prompt can take long)
+    $tree = Get-DataTree
+    if ($tree.Problems.Count -gt 0) {
+        foreach ($p in $tree.Problems) { Write-Host "       - $p" }
+        Stop-Install "the data folder $Data changed while it was checked. Nothing was changed."
     }
     $null = & icacls.exe $Data /setowner '*S-1-5-32-544' /T /C 2>&1
     $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
@@ -552,18 +669,12 @@ function Initialize-DataRoot {
     if (Get-ChildItem -LiteralPath $Data -Force -ErrorAction SilentlyContinue) {
         $null = & icacls.exe "$Data\*" /reset /T /C 2>&1
     }
+    # the result is checked for the WHOLE tree: failures of the recursive calls above are not ignored
     $left = @(Get-DataRootProblems)
     if ($left.Count -gt 0) {
         foreach ($p in $left) { Write-Host "       - $p" }
         Stop-Install "the data folder $Data is still not trusted after the repair (remove any links by hand)."
     }
-    Write-Host 'Key files found in the data folder (nothing is deleted):'
-    $keys = @(Get-ChildItem -LiteralPath $Data -Recurse -Force -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '(key|secret|wallet|\.pem$)' })
-    if ($keys.Count -eq 0) { Write-Host '  (none)' }
-    foreach ($k in $keys) { Write-Host "  $($k.FullName)" }
-    $a = Read-Host 'Type TRUST to keep using these files'
-    if ($a -cne 'TRUST') { Stop-Install 'not confirmed; nothing was changed further.' }
     Write-Ok "$Data repaired and trusted"
 }
 
@@ -585,8 +696,7 @@ function Install-Files {
     Stop-RunningCsr
     $old = ''
     if (Test-Path -LiteralPath $Exe) {
-        $o = Invoke-Csr 'testnet' @('version')
-        $old = $o.Output.Trim()
+        $old = (& $Exe version 2>&1 | Out-String).Trim()
     }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $Source 'csr.exe') -Destination $Exe -Force
@@ -610,6 +720,14 @@ function Install-Files {
 
 function Restrict-DataRoot([string[]]$Nets) {
     # Administrators and each CSR service account only (runner keys, wallet, password hash). SYSTEM gets nothing.
+    # The services have been stopped: look at the tree once more before anything is changed recursively, because
+    # a service account can create links in its own folders.
+    if ((Get-Item -LiteralPath $Data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-Install "$Data is a link; nothing was changed." }
+    $tree = Get-DataTree
+    if ($tree.Problems.Count -gt 0) {
+        foreach ($p in $tree.Problems) { Write-Host "       - $p" }
+        Stop-Install "the data folder $Data contains links or folders that cannot be listed; remove or fix them by hand, then run the installer again. Nothing was changed."
+    }
     $grants = @('*S-1-5-32-544:(OI)(CI)F')
     foreach ($n in $Nets) { $grants += "NT SERVICE\CSR-${n}:(OI)(CI)F" }
     $null = & icacls.exe $Data /inheritance:r /grant:r @grants 2>&1
@@ -630,6 +748,8 @@ function Restrict-DataRoot([string[]]$Nets) {
             Stop-Install "the permissions of $Data could not be restricted: unexpected entry for $($ace.IdentityReference)"
         }
     }
+    $left = @(Get-DataRootProblems)
+    if ($left.Count -gt 0) { Stop-Install "the data folder $Data is not trusted after the permissions were set: $($left -join '; ')" }
     Write-Ok "data root readable only by Administrators and the CSR service accounts ($($Nets -join ', '))"
 }
 
@@ -641,6 +761,19 @@ function Get-NodeKeyPath([string]$Net) {
 
 function Grant-NodeKeyRead([string]$Net, [string]$Key) {
     # One read-only entry on the node's key file for this network's service account; nothing else is changed.
+    # $Key comes from the config, which the service account can change, so it is only a proposal: it must be a
+    # local absolute path to a plain file outside the data root with no link on the way, and either one the
+    # installer found itself in a known node folder or one the operator confirms by name.
+    if (-not (Test-LocalAbsolutePath $Key)) { Write-Warn "node key path is not a local absolute path, no access given: $Key"; return }
+    if ($Key.StartsWith($Data + '\', [StringComparison]::OrdinalIgnoreCase)) { Write-Warn "node key path is inside the data root, no access given: $Key"; return }
+    if (-not (Test-Path -LiteralPath $Key -PathType Leaf)) { return }
+    if (Test-PathHasLink $Key) { Write-Warn "node key path goes through a link, no access given: $Key"; return }
+    if (-not (@(Find-NodeKeys) -contains $Key)) {
+        $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+        if (-not $interactive) { Write-Warn "node key $Key is not in a known node folder; no access given (run the installer in a console to confirm it)"; return }
+        $a = Read-Host "Give NT SERVICE\CSR-$Net read access to $Key ? Type YES to confirm"
+        if ($a -cne 'YES') { Write-Warn "not confirmed: no access given to $Key"; return }
+    }
     $null = & icacls.exe $Key /grant "NT SERVICE\CSR-${Net}:(R)" 2>&1
     if ($LASTEXITCODE -eq 0) { Write-Ok "node key: read access for NT SERVICE\CSR-$Net on $Key" }
     else { Write-Warn "could not give NT SERVICE\CSR-$Net read access to $Key; the node identity cannot be proven" }
@@ -663,6 +796,12 @@ function Set-Identity([string]$Net, [string]$Url) {
     Write-Step "Node identity of the $Net node (lets the CSR monitor rank it)"
     $configured = Get-TomlValue (Get-ConfigPath $Net) 'node' 'p2p_key_file'
     $cands = @()
+    # the configured path comes from a file the service account can write: only a local absolute path is used
+    if ($configured -and -not (Test-LocalAbsolutePath $configured.Replace('\\', '\'))) {
+        Write-Warn "node.p2p_key_file is not a local absolute path and is ignored: $configured"
+        Clear-NodeKey $Net
+        $configured = $null
+    }
     if ($configured) {
         $cands = @($configured.Replace('\\', '\'))
     } else {
@@ -872,6 +1011,8 @@ function Show-Summary($Nodes) {
 
 # ---------------------------------------------------------------- main
 function Install-Csr {
+    # The services run as accounts that can write the data root: stop them before it is checked or changed.
+    foreach ($net in @('testnet', 'mainnet')) { Stop-CsrService $net }
     Initialize-DataRoot
     Write-Step 'Looking for CKB full nodes on this PC'
     $script:RunningNodeDirs = @(Get-RunningNodeDirs)
@@ -932,7 +1073,7 @@ function Install-Csr {
     Restrict-DataRoot $nets
     foreach ($net in $nets) {
         $key = Get-NodeKeyPath $net
-        if ($key -and (Test-Path -LiteralPath $key -PathType Leaf)) { Grant-NodeKeyRead $net $key }
+        if ($key) { Grant-NodeKeyRead $net $key }
     }
     foreach ($net in $nets) { Set-DashboardShortcut $net }
     foreach ($net in $nets) {
