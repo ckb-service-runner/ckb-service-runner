@@ -61,23 +61,74 @@ impl Bucket {
     }
 }
 
-/// The allowance of valid challenges per monitor key (counted after the signature and replay checks).
+/// The allowance of valid challenges per monitor key and client address (counted after the signature and
+/// replay checks). A challenge that was issued for another runner is also valid here, so the allowance is not
+/// shared between addresses: whoever relays challenges can only use up the allowance of its own address, not
+/// that of the monitor's.
 #[derive(Default)]
 pub struct KeyQuota {
-    keys: Mutex<HashMap<String, Bucket>>,
+    keys: Mutex<HashMap<(String, IpAddr), Bucket>>,
+    /// Shared by the addresses that do not fit into `keys` when it is full (per monitor key).
+    overflow: Mutex<HashMap<String, Bucket>>,
 }
 
 impl KeyQuota {
-    pub fn allow(&self, key: &str) -> bool {
-        let now = Instant::now();
+    pub fn allow(&self, key: &str, client: IpAddr) -> bool {
+        self.allow_at(key, client, Instant::now())
+    }
+
+    fn allow_at(&self, key: &str, client: IpAddr, now: Instant) -> bool {
+        let key = key.to_ascii_lowercase();
+        let addr = crate::server::addr_key(client);
         let mut m = self.keys.lock().unwrap();
-        // The keys come from the configuration, so there are few; the cap is only a safeguard.
-        if m.len() >= 64 && !m.contains_key(key) {
-            return false;
+        if !m.contains_key(&(key.clone(), addr)) && m.len() >= MAX_TRACKED {
+            // Only records that are full again are dropped (no effect on their limits).
+            m.retain(|_, b| !b.idle(KEY_BURST, KEY_REFILL, now));
+            if m.len() >= MAX_TRACKED {
+                drop(m);
+                let mut o = self.overflow.lock().unwrap();
+                // The monitor keys come from the configuration, so there are few; the cap is a safeguard.
+                if o.len() >= 64 && !o.contains_key(&key) {
+                    return false;
+                }
+                return o.entry(key).or_insert_with(|| Bucket::full(KEY_BURST, now)).take(KEY_BURST, KEY_REFILL, now);
+            }
         }
-        m.entry(key.to_ascii_lowercase())
+        m.entry((key, addr))
             .or_insert_with(|| Bucket::full(KEY_BURST, now))
             .take(KEY_BURST, KEY_REFILL, now)
+    }
+}
+
+/// Rejected requests are logged as a summary, not one line each: the first one of a period at once, the
+/// others counted and reported when the period is over, so unauthenticated traffic cannot fill the log.
+#[derive(Default)]
+struct RejectLog {
+    state: Mutex<(Option<Instant>, u64)>,
+}
+
+const REJECT_LOG_PERIOD: Duration = Duration::from_secs(60);
+
+impl RejectLog {
+    /// The line to log for a rejection at `now`, if any.
+    fn note(&self, reason: &str, now: Instant) -> Option<String> {
+        let mut g = self.state.lock().unwrap();
+        match g.0 {
+            Some(start) if now.saturating_duration_since(start) < REJECT_LOG_PERIOD => {
+                g.1 += 1;
+                None
+            }
+            prev => {
+                let skipped = std::mem::take(&mut g.1);
+                g.0 = Some(now);
+                Some(match prev {
+                    Some(_) if skipped > 0 => {
+                        format!("ping challenge rejected: {reason} ({skipped} more rejected in the last minute)")
+                    }
+                    _ => format!("ping challenge rejected: {reason}"),
+                })
+            }
+        }
     }
 }
 
@@ -88,6 +139,7 @@ pub struct Responder {
     /// Shared by all addresses that do not fit into `bad` when it is full.
     overflow: Mutex<Bucket>,
     quota: KeyQuota,
+    reject_log: RejectLog,
     trusted: Vec<IpAddr>,
     /// A test sets the time of the address limits here.
     #[cfg(test)]
@@ -112,6 +164,7 @@ impl Responder {
             bad: Mutex::new(HashMap::new()),
             overflow: Mutex::new(Bucket::full(BAD_BURST, Instant::now())),
             quota: KeyQuota::default(),
+            reject_log: RejectLog::default(),
             trusted,
             #[cfg(test)]
             clock: Mutex::new(None),
@@ -180,7 +233,7 @@ impl Responder {
         }
         let c = serde_json::from_slice::<Challenge>(body).map_err(|_| (StatusCode::BAD_REQUEST, "bad_request"))?;
         let now = crate::run::now();
-        match answer_challenge(&self.state, &c, now, None, Some(&self.quota)).await {
+        match answer_challenge(&self.state, &c, now, None, Some((&self.quota, ip))).await {
             Err((StatusCode::FORBIDDEN, "bad_monitor_signature")) => {
                 if self.charge_bad(ip) {
                     Err((StatusCode::FORBIDDEN, "bad_monitor_signature"))
@@ -196,13 +249,13 @@ impl Responder {
 /// Validates a challenge against the config and node state and builds the signed answer.
 ///
 /// `only` limits the accepted signer to one monitor key (outbound mode: the monitor that got the check-in).
-/// `quota` counts the valid challenges per monitor key.
+/// `quota` counts the valid challenges per monitor key and client address.
 pub async fn answer_challenge(
     state: &AppState,
     c: &Challenge,
     now: i64,
     only: Option<&str>,
-    quota: Option<&KeyQuota>,
+    quota: Option<(&KeyQuota, IpAddr)>,
 ) -> Result<(Answer, String), Rej> {
     let (monitors, network, mode, rpc_url) = {
         let cfg = state.config.read().unwrap();
@@ -269,8 +322,8 @@ pub async fn answer_challenge(
     if !state.reserve_ping_nonce(&c.nonce, now) {
         return Err((StatusCode::CONFLICT, "replay"));
     }
-    if let Some(q) = quota {
-        if !q.allow(&signer_key) {
+    if let Some((q, client)) = quota {
+        if !q.allow(&signer_key, client) {
             state.release_ping_nonce(&c.nonce);
             return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
         }
@@ -378,7 +431,9 @@ async fn challenge(
             Json(json!({"answer": answer, "sig": sig})).into_response()
         }
         Err(e) => {
-            tracing::info!("ping challenge rejected: {}", e.1);
+            if let Some(line) = r.reject_log.note(e.1, r.now()) {
+                tracing::info!("{line}");
+            }
             rej(e)
         }
     }
@@ -404,7 +459,7 @@ mod audit_tests {
     }
 
     fn limits() -> ServerLimits {
-        ServerLimits { total: 64, per_addr: 8, header_timeout: short(), body_timeout: short(), exempt: vec![] }
+        ServerLimits { total: 64, per_addr: 8, header_timeout: short(), body_timeout: short(), exempt: vec![], ..ServerLimits::dashboard() }
     }
 
     async fn post(a: SocketAddr, body: &serde_json::Value) -> (u16, Option<String>, serde_json::Value) {
@@ -472,7 +527,7 @@ mod audit_tests {
         let (mk, mpk) = monitor_key(7);
         let node = good_node().await;
         let s = runner(tmp.path(), "inbound", &[("https://m.example".into(), mpk)], &node).await;
-        let lim = ServerLimits { total: 6, per_addr: 3, header_timeout: Duration::from_secs(30), body_timeout: Duration::from_secs(30), exempt: vec![] };
+        let lim = ServerLimits { total: 6, per_addr: 3, header_timeout: Duration::from_secs(30), body_timeout: Duration::from_secs(30), exempt: vec![], ..ServerLimits::dashboard() };
         let a = serve(&s, lim).await;
         let mut held = Vec::new();
         for _ in 0..3 {
@@ -608,5 +663,93 @@ mod audit_tests {
         assert_eq!(r.client_ip(ip("10.0.0.1"), Some("6.6.6.6, 9.9.9.9")), ip("9.9.9.9"));
         assert_eq!(r.client_ip(ip("10.0.0.1"), Some("9.9.9.9, 10.0.0.1")), ip("9.9.9.9"));
         assert_eq!(r.client_ip(ip("10.0.0.1"), None), ip("10.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::super::test_support::*;
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// Rule: challenges that someone else relays use up that sender's allowance, not the monitor's.
+    #[tokio::test]
+    async fn scan_c32_relayed_challenges_do_not_use_the_monitors_quota() {
+        let tmp = crate::test_tmp();
+        let (mk, mpk) = monitor_key(7);
+        let node = good_node().await;
+        let s = runner(tmp.path(), "inbound", &[("https://m.example".into(), mpk)], &node).await;
+        let r = Responder::new(s.clone());
+        let attacker: IpAddr = "198.51.100.1".parse().unwrap();
+        let monitor: IpAddr = "203.0.113.5".parse().unwrap();
+        // The attacker holds validly signed challenges (issued to others) and posts them until it is refused.
+        let mut refused = false;
+        for n in 0..120u8 {
+            let c = signed_challenge(&mk, n, 900, crate::run::now()).to_string();
+            if matches!(r.process(attacker, c.as_bytes()).await, Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited"))) {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "the relaying address runs into its allowance");
+        // The monitor's own challenge, from its own address, is answered.
+        let c = signed_challenge(&mk, 200, 900, crate::run::now()).to_string();
+        assert!(r.process(monitor, c.as_bytes()).await.is_ok(), "the monitor is not locked out");
+    }
+
+    #[test]
+    fn scan_c32_quota_table_is_bounded() {
+        let q = KeyQuota::default();
+        let now = Instant::now();
+        for i in 0..(MAX_TRACKED as u32 + 500) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            let _ = q.allow_at("aa", ip, now);
+        }
+        assert!(q.keys.lock().unwrap().len() <= MAX_TRACKED);
+    }
+
+    struct Capture(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Rule: unauthenticated rejected requests are summarised in the log, not logged one by one.
+    #[tokio::test]
+    async fn scan_c12_rejected_requests_are_summarised_in_the_log() {
+        let tmp = crate::test_tmp();
+        let (_mk, mpk) = monitor_key(7);
+        let node = good_node().await;
+        let s = runner(tmp.path(), "inbound", &[("https://m.example".into(), mpk)], &node).await;
+        let r = Responder::new(s);
+        let out = Arc::new(StdMutex::new(Vec::new()));
+        let o2 = out.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || Capture(o2.clone()))
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let addr: SocketAddr = "198.51.100.1:5555".parse().unwrap();
+        for _ in 0..500 {
+            let req = Request::builder().method("POST").uri("/v1/challenge").body(Body::from("{}")).unwrap();
+            let resp = challenge(State(r.clone()), ConnectInfo(addr), req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let lines = text.lines().filter(|l| l.contains("ping challenge rejected")).count();
+        assert!(lines <= 2, "{lines} log lines for 500 rejected requests");
+        // After the period the count is reported once.
+        let l = RejectLog::default();
+        let t = Instant::now();
+        assert!(l.note("bad_request", t).is_some());
+        assert!(l.note("bad_request", t + Duration::from_secs(1)).is_none());
+        let sum = l.note("bad_request", t + REJECT_LOG_PERIOD + Duration::from_secs(1)).unwrap();
+        assert!(sum.contains("1 more"), "{sum}");
     }
 }

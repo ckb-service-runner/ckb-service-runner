@@ -311,6 +311,24 @@ pub fn list(db: &Db, storage_root: &Path) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+/// The lines `csr service list` prints without `--json` (the name comes from a manifest).
+pub fn list_lines(list: &[Value]) -> Vec<String> {
+    use crate::logs::terminal_text as t;
+    let field = |s: &Value, k: &str, max: usize| t(s[k].as_str().unwrap_or(""), max);
+    list.iter()
+        .map(|s| {
+            format!(
+                "{} {} {} {} storage={}B",
+                field(s, "code_hash", 80),
+                field(s, "name", 200),
+                field(s, "language", 80),
+                field(s, "status", 80),
+                s["storage_bytes"]
+            )
+        })
+        .collect()
+}
+
 /// Applies an action: updates `runtime.allowed_services` in `cfg`, saves the
 /// config to `config_path` (atomic, `.bak`) and then stores the new status.
 /// On error `cfg` may be modified; callers pass a clone.
@@ -485,5 +503,21 @@ mod tests {
         let mut cfg = Config::default();
         cfg.network = "mainnet".into();
         assert!(act(&db, &mut cfg, &cfg_path, tmp.path(), "0xabc", Action::Revoke).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::*;
+
+    /// Rule: the name of a manifest is not written raw to a terminal by `csr service list` either.
+    #[test]
+    fn scan_c6_service_list_escapes_control_characters() {
+        let list = vec![json!({"code_hash": "0xaa", "name": "x\x1b[2K\ry\nforged 0xcc", "language": "rust\x07",
+                               "status": "approved", "storage_bytes": 5})];
+        let lines = list_lines(&list);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].chars().any(|c| c.is_control()), "{:?}", lines[0]);
+        assert!(lines[0].ends_with("storage=5B"));
     }
 }

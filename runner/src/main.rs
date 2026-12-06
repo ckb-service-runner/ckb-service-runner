@@ -1227,24 +1227,8 @@ fn main() -> ExitCode {
                         if *json {
                             println!("{v}");
                         } else {
-                            for i in v["items"].as_array().into_iter().flatten() {
-                                println!(
-                                    "{} {} {} {} added={} jobs={} {}",
-                                    i["type_id"].as_str().unwrap_or(""),
-                                    i["name"].as_str().unwrap_or(""),
-                                    i["version"].as_str().unwrap_or(""),
-                                    i["service_id"].as_str().unwrap_or(""),
-                                    i["added"],
-                                    i["open_jobs"],
-                                    i["description"].as_str().unwrap_or("")
-                                );
-                            }
-                            for u in v["unknown"].as_array().into_iter().flatten() {
-                                println!(
-                                    "{} (seen on chain, no manifest) jobs={}",
-                                    u["service_id"].as_str().unwrap_or(""),
-                                    u["open_jobs"]
-                                );
+                            for line in catalog::cli_lines(&v) {
+                                println!("{line}");
                             }
                         }
                         return Ok(());
@@ -1254,15 +1238,8 @@ fn main() -> ExitCode {
                         if *json {
                             println!("{}", serde_json::Value::Array(list));
                         } else {
-                            for s in &list {
-                                println!(
-                                    "{} {} {} {} storage={}B",
-                                    s["code_hash"].as_str().unwrap_or(""),
-                                    s["name"].as_str().unwrap_or(""),
-                                    s["language"].as_str().unwrap_or(""),
-                                    s["status"].as_str().unwrap_or(""),
-                                    s["storage_bytes"]
-                                );
+                            for line in registry::list_lines(&list) {
+                                println!("{line}");
                             }
                         }
                         return Ok(());

@@ -562,6 +562,33 @@ pub fn status_json(db: &Db) -> Value {
 }
 
 /// The body of `GET /api/catalog` and `csr service catalog --json`.
+/// The lines `csr service catalog` prints without `--json`. Text from the chain is made safe for a terminal.
+pub fn cli_lines(v: &Value) -> Vec<String> {
+    use crate::logs::terminal_text as t;
+    let field = |i: &Value, k: &str, max: usize| t(i[k].as_str().unwrap_or(""), max);
+    let mut out = Vec::new();
+    for i in v["items"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} {} {} {} added={} jobs={} {}",
+            field(i, "type_id", 80),
+            field(i, "name", 200),
+            field(i, "version", 80),
+            field(i, "service_id", 80),
+            i["added"],
+            i["open_jobs"],
+            field(i, "description", 1000)
+        ));
+    }
+    for u in v["unknown"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} (seen on chain, no manifest) jobs={}",
+            field(u, "service_id", 80),
+            u["open_jobs"]
+        ));
+    }
+    out
+}
+
 pub fn catalog_json(db: &Db, cfg: &Config) -> Result<Value, String> {
     let reason = off_reason(cfg).unwrap_or_else(|e| Some(e));
     let last: Option<i64> = db.get_setting(LAST_SCAN)?.and_then(|v| v.parse().ok());
@@ -848,3 +875,38 @@ mod tests {
 #[cfg(test)]
 #[path = "../../acceptance/aiworker-csr-service-catalog/service_id_tests.rs"]
 mod aiworker_service_id_tests;
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::*;
+
+    const HOSTILE: &str = "Good\x1b[2A\x1b[2K\rfake row\n\x1b]52;c;AAAA\x07\u{9b}31m\u{202e}rtl\u{200b}z\u{2028}end";
+
+    /// Rule: on-chain text is never written raw to a terminal.
+    #[test]
+    fn scan_c6_catalog_listing_escapes_control_characters() {
+        let v = json!({
+            "items": [{"type_id": "0xaa", "name": HOSTILE, "version": HOSTILE, "service_id": "0xbb",
+                       "added": false, "open_jobs": 0, "description": HOSTILE}],
+            "unknown": [{"service_id": HOSTILE, "open_jobs": 1}],
+        });
+        let lines = cli_lines(&v);
+        assert_eq!(lines.len(), 2, "one line per item, no forged rows: {lines:?}");
+        for l in &lines {
+            assert!(!l.chars().any(|c| c.is_control()), "{l:?}");
+            assert!(!l.contains('\u{202e}') && !l.contains('\u{200b}') && !l.contains('\u{2028}'), "{l:?}");
+        }
+        assert!(lines[0].contains("\\u{1b}[2A"), "escaped, still readable: {}", lines[0]);
+        assert!(lines[0].starts_with("0xaa Good"));
+    }
+
+    /// The same rule for the longest values: a long text is cut.
+    #[test]
+    fn scan_c7_catalog_listing_text_is_cut() {
+        let v = json!({"items": [{"type_id": "0xaa", "name": "n".repeat(100_000), "version": "1", "service_id": "0xbb",
+                       "added": true, "open_jobs": 2, "description": "d".repeat(100_000)}]});
+        let l = &cli_lines(&v)[0];
+        assert!(l.len() < 2000, "{}", l.len());
+        assert!(l.contains("added=true jobs=2"));
+    }
+}

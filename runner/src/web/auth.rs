@@ -685,13 +685,15 @@ pub async fn session(State(s): St, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub struct LogoutBody {
+    #[serde(default)]
+    all: bool,
+}
+
 /// `POST /api/logout`: ends this session, or every session with `{"all": true}`.
-pub async fn logout(State(s): St, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
-    let all = body
-        .as_ref()
-        .and_then(|b| b.get("all"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+pub async fn logout(State(s): St, headers: HeaderMap, body: Option<Json<LogoutBody>>) -> Response {
+    let all = body.as_ref().is_some_and(|b| b.all);
     if all {
         s.sessions.clear();
     } else if let Some(id) = s.session_id(&headers) {
@@ -772,13 +774,24 @@ pub async fn check_password(
     Ok(())
 }
 
+/// The longest body of a login or logout request (the routes set it, before anything is parsed).
+pub const LOGIN_BODY_LIMIT: usize = 4 * 1024;
+
+/// The login body. Only `password` is read; other fields are skipped without being stored, so the body
+/// never becomes a tree in memory.
+#[derive(serde::Deserialize)]
+pub struct LoginBody {
+    #[serde(default)]
+    password: String,
+}
+
 pub async fn login(
     State(s): St,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(body): Json<LoginBody>,
 ) -> Response {
-    let pw = body.get("password").and_then(Value::as_str).unwrap_or("");
+    let pw = body.password.as_str();
     if let Err(r) = check_password(&s, addr, &headers, pw).await {
         return r;
     }
@@ -1435,5 +1448,54 @@ mod tests {
         assert_eq!(state.sessions.total(), 1, "the session of the operator is untouched and no other was made");
         let ok = authed(h.get(format!("{base}/api/settings")), &old, &csrf).header("sec-fetch-site", "same-origin").send().await.unwrap();
         assert_eq!(ok.status(), 200);
+    }
+}
+
+#[cfg(test)]
+mod scan_g5_auth_tests {
+    use crate::web::test_support::*;
+    use serde_json::json;
+
+    fn with_pw(c: &mut crate::config::Config) {
+        c.dashboard.password_hash = crate::password::hash("secret").unwrap();
+    }
+
+    /// Rule: the login body is small and its other fields are never stored.
+    #[tokio::test]
+    async fn scan_c17_login_body_is_limited() {
+        let tmp = crate::test_tmp();
+        let (_state, bind) = serve(tmp.path(), "127.0.0.1", with_pw).unwrap();
+        let (h, base) = (client(), format!("http://{bind}"));
+        // The status; 413 also when the server closes the connection while the body is still coming.
+        let post = |body: Vec<u8>| {
+            let q = h
+                .post(format!("{base}/api/login"))
+                .header("x-csr-request", "1")
+                .header("content-type", "application/json")
+                .body(body);
+            async move { Some(q.send().await.map_or(413, |r| r.status().as_u16())) }
+        };
+        // A large body is refused by its size before it is parsed (flat objects and deep nesting).
+        let flat = format!("{{\"password\":\"x\",\"a\":[{}]}}", "{\"\":0},".repeat(100_000) + "0");
+        assert_eq!(post(flat.into_bytes()).await, Some(413));
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert_eq!(post(deep.into_bytes()).await, Some(413));
+        // A small deeply nested body is refused as well (the parser's depth limit), and wrong types are refused.
+        let deep = format!("{{\"password\":\"x\",\"a\":{}{}}}", "[".repeat(3000), "]".repeat(3000));
+        let st = post(deep.into_bytes()).await.unwrap();
+        assert!((400..500).contains(&st) && st != 401, "{st}");
+        assert!((400..500).contains(&post(b"{\"password\":[1]}".to_vec()).await.unwrap()));
+        // The login itself works, with unknown fields in the body.
+        assert_eq!(post(json!({"password": "secret", "x": {"y": [1]}}).to_string().into_bytes()).await, Some(200));
+        assert_eq!(post(json!({"password": "wrong"}).to_string().into_bytes()).await, Some(401));
+        // The other API bodies have a limit too (64 KiB).
+        let (_, cookie, csrf) = do_login(&h, &base, "secret").await;
+        let big = format!("{{\"logging\":{{\"level\":\"{}\"}}}}", "a".repeat(100_000));
+        let r = authed(h.put(format!("{base}/api/settings")), &cookie, &csrf)
+            .header("content-type", "application/json")
+            .body(big)
+            .send()
+            .await;
+        assert!(r.map_or(true, |r| r.status() == 413));
     }
 }

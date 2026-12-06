@@ -200,6 +200,11 @@ impl Sweeper {
             }
         };
         self.checked = Some(Instant::now());
+        // Like the renewal, only on a synced node (R2 checks the chain and the tip), never on what a stand-in on
+        // the RPC port says.
+        if state.r2_state() != crate::node::r2::R2State::Synced {
+            return;
+        }
         let _wallet = state.wallet_tx.lock().await;
         // One runner transaction at a time: not while keeper transactions, a sweep or a refresh are pending.
         if crate::wallet::busy_reason(&state.db).is_some() {
@@ -692,12 +697,21 @@ pub async fn run(
     }
 
     let app = web::router(state.clone());
+    let dash_proxies: Vec<std::net::IpAddr> = state
+        .config
+        .read()
+        .unwrap()
+        .dashboard
+        .trusted_proxies
+        .iter()
+        .filter_map(|p| p.parse().ok())
+        .collect();
     let mut srv_stop = stop_rx.clone();
     let h = tasks.spawn(async move {
         if let Err(e) = crate::server::serve_with_limits(
             listener,
             app,
-            crate::server::ServerLimits::dashboard(),
+            crate::server::ServerLimits::dashboard().with_proxies(dash_proxies),
             async move {
                 let _ = srv_stop.changed().await;
             },

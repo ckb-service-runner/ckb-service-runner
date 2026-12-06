@@ -1094,8 +1094,11 @@
     function load() {
       loadCatalog();
       Promise.all([api('/api/services'), api('/api/catalog').catch(function () { return { items: [] }; })]).then(function (res) {
-        var list = res[0], byId = {};
-        (res[1].items || []).forEach(function (i) { if (i.added) byId[(i.service_id || '').toLowerCase()] = i; });
+        var list = res[0], byType = {};
+        // A service shows the manifest it was added with: the manifest cell (type ID) the operator approved, and
+        // only while that manifest still names the same service ID. Another publisher's manifest for the same
+        // code is never taken in its place.
+        (res[1].items || []).forEach(function (i) { if (i.added && i.type_id) byType[String(i.type_id).toLowerCase()] = i; });
         clear(c);
         if (!list.length) {
           var p = el('p', 'note', 'Services published on chain appear below. Nothing runs until you approve it. Developers can test locally with ');
@@ -1110,7 +1113,8 @@
         t.appendChild(h);
         list.forEach(function (s) {
           var r = el('tr');
-          var item = byId[(s.service_id || s.code_hash || '').toLowerCase()] || null;
+          var item = s.manifest_type_id ? (byType[String(s.manifest_type_id).toLowerCase()] || null) : null;
+          if (item && String(item.service_id || '').toLowerCase() !== String(s.service_id || s.code_hash || '').toLowerCase()) item = null;
           var mf = item || {};
           var dn = CSRSvc.displayName(s, item);
           var nm = el('td', '', dn.title);

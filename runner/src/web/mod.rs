@@ -19,6 +19,9 @@ use std::sync::Arc;
 #[folder = "assets/"]
 struct Assets;
 
+/// The longest request body of the dashboard API (login and logout have a smaller limit).
+const BODY_LIMIT: usize = 64 * 1024;
+
 const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
 async fn static_file(uri: Uri) -> Response {
@@ -72,6 +75,7 @@ pub use auth::unlock_path;
 
 pub fn router(state: Arc<AppState>) -> Router {
     routes::routes()
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .fallback(static_file)
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn_with_state(
@@ -102,6 +106,7 @@ mod tests {
             header_timeout: Duration::from_millis(300),
             body_timeout: Duration::from_millis(300),
             exempt: vec![],
+            ..crate::server::ServerLimits::dashboard()
         };
         tokio::spawn(crate::server::serve_with_limits(l, router(state), limits, std::future::pending()));
         // Requests whose headers never end are closed by the server.

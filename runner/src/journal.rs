@@ -428,6 +428,27 @@ impl Db {
         })
     }
 
+    /// A block number that a synced node has not reached cannot be the number of a block at which a transaction
+    /// was sent (the node was asked for it, but a stand-in on the RPC port may have made it up). The number
+    /// of every pending transaction and of every settlement being submitted is lowered to the tip, so that
+    /// the waiting times that count from it end.
+    pub fn journal_lower_sent_block(&self, tip: u64) -> Result<(), String> {
+        let tip = tip.min(i64::MAX as u64) as i64;
+        self.locked(|c| {
+            c.execute(
+                "UPDATE wallet_journal SET sent_block = ?1 WHERE state = 'sent' AND sent_block > ?1",
+                params![tip],
+            )
+            .map_err(|e| e.to_string())?;
+            c.execute(
+                "UPDATE job_runs SET submit_block = ?1 WHERE state = 'Submitting' AND submit_block > ?1",
+                params![tip],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+    }
+
     /// Ends a transaction that is final (`CONFIRMED`) or definitely failed, and frees its inputs.
     pub fn journal_end(
         &self,
@@ -491,6 +512,9 @@ pub struct Follow {
 pub async fn follow(db: &Db, chain: &Chain, f: Follow) -> Result<HashSet<String>, String> {
     let mut unknown = HashSet::new();
     let mut blocks: HashMap<u64, Option<String>> = HashMap::new();
+    if f.synced {
+        db.journal_lower_sent_block(f.tip)?;
+    }
     let mut open = db.journal_open()?;
     // A node can be wrong about a rejection: another node may still commit the transaction.
     open.extend(db.journal_failed_since(f.tip.saturating_sub(f.confirmations))?);
@@ -642,6 +666,44 @@ fn never_valid(error: &str) -> bool {
     ["failedtoverify", "minfeerate", "malformed", "sizelimit", "outputsvalidator"]
         .iter()
         .any(|k| e.contains(k))
+}
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::*;
+    use crate::chain::CKB;
+    use crate::testnode::rig;
+
+    /// Rule: a tip number that a synced node does not confirm does not lock the wallet for good.
+    #[tokio::test]
+    async fn scan_c37_made_up_tip_does_not_lock_the_wallet() {
+        let mut r = rig().await;
+        let file = r.tmp.path().join("csr.db");
+        std::sync::Arc::get_mut(&mut r.st).unwrap().db = Db::open(&file).unwrap();
+        for _ in 0..4 {
+            r.add_wallet(200 * CKB);
+        }
+        let db = Db::open(&file).unwrap();
+        let chain = r.chain().await.with_db(db.clone());
+        // Something on the RPC port claims a tip near the largest number while it sends the sweep.
+        r.w.lock().unwrap().tip = 0x7fff_ffff_ffff_fff0;
+        let to = crate::chain::sighash_lock(&[9; 20]);
+        let hash = chain.wallet_send(SWEEP, to, 100 * CKB).await.unwrap();
+        assert!(db.journal_entry(&hash).unwrap().unwrap().sent_block > 1_000_000);
+        // The real node is back, synced, and does not know the transaction.
+        r.w.lock().unwrap().forget(&hash);
+        let before = r.sent().len();
+        for tip in [1000u64, 1001] {
+            r.w.lock().unwrap().tip = tip;
+            crate::wallet::follow(&chain, &r.cfg, &db, true).await.unwrap();
+        }
+        let e = db.journal_entry(&hash).unwrap().unwrap();
+        assert!(e.sent_block <= 1001, "the number is lowered to the real tip: {}", e.sent_block);
+        assert_eq!(r.sent().len(), before + 1, "the transaction is sent again");
+        // And the pending sweep no longer holds the jobs for good: it is given up 500 blocks later.
+        assert!(!crate::keeper::sweep_given_up(e.sent_block, 1001));
+        assert!(crate::keeper::sweep_given_up(e.sent_block, 1001 + crate::keeper::SWEEP_PENDING_AFTER_BLOCKS));
+    }
 }
 
 #[cfg(test)]

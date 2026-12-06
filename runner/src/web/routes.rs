@@ -2,7 +2,7 @@
 
 use crate::app::AppState;
 use crate::logs;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,8 +26,14 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/resources/history", get(history))
         .route("/api/logs", get(logs_route))
         .route("/api/session", get(super::auth::session))
-        .route("/api/login", post(super::auth::login))
-        .route("/api/logout", post(super::auth::logout))
+        .route(
+            "/api/login",
+            post(super::auth::login).layer(DefaultBodyLimit::max(super::auth::LOGIN_BODY_LIMIT)),
+        )
+        .route(
+            "/api/logout",
+            post(super::auth::logout).layer(DefaultBodyLimit::max(super::auth::LOGIN_BODY_LIMIT)),
+        )
         .route(
             "/api/settings",
             get(super::settings::get).put(super::settings::put),
