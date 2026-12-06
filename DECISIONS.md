@@ -28,3 +28,13 @@
 
 ## csr-071-audit
 - All decisions of this project are in `docs/decisions.md` under `## csr-071-audit`.
+
+## csr-071-release
+- RD1 Trusted: root / Administrator, the node operator at the console, the CKB node binary, the GitHub release signer.
+- RD2 Not trusted: other local users; the `csr` service account and anything it can write (`csr` to root is a real escalation); job creators and every on-chain party; remote clients of the ping port; a browser tab with a stolen dashboard session but without the password; data returned by a node RPC that is not on the configured loopback URL.
+- RD3 Mainnet: the Service Runtime stays locked (`mainnet_runtime_unlocked()` is `false`); a candidate that needs the runtime on mainnet still counts on testnet. `config/networks/mainnet.toml` and `deployments/testnet.json` are not changed.
+- RD4 Signed installs: `install.sh` must check the ed25519 signature of `SHA256SUMS` (`SHA256SUMS.sig`) with the same public key as `RELEASE_PUBKEY` in `runner/src/update.rs`, via `openssl` 3.x (`pkeyutl -verify -rawin`), before trusting any hash; stop with a clear message if openssl is missing. The key is a constant; tests call the verification function with their own key.
+- RD5 Lows wait for 0.7.2. Leads other than `L1`…`L13` are out of scope.
+- RD6 No new dependencies unless a phase says so. No new network calls.
+
+Agent decisions:
