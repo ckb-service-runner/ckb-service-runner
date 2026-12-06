@@ -10,7 +10,8 @@
 #   less install.sh          # read it first
 #   sudo bash install.sh
 #
-# What it does: downloads the latest release and checks its SHA-256, installs /usr/local/bin/csr, creates the
+# What it does: downloads the latest release, checks the release signature of SHA256SUMS (needs openssl) and the
+# tarball's SHA-256, installs /usr/local/bin/csr, creates the
 # `csr` system user and /var/lib/csr, writes /var/lib/csr/csr-<network>.toml per node (only if it does not
 # exist yet), sets up the node-identity proof, installs and starts csr@<network> and its signed-update helper,
 # asks for a dashboard password. An older single install (/var/lib/csr/csr.toml, csr.service) is migrated to
@@ -53,6 +54,14 @@ PASSWORD=1
 YES=0
 TMP=""
 
+# Public ed25519 key of the release signer: the same key as RELEASE_PUBKEY in runner/src/update.rs
+# (SubjectPublicKeyInfo DER 302a300506032b6570032100 + the 32 key bytes, base64).
+RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAHEY0w5wS/BwMPdInPnbXwqZcTwqV5h8j6WheYjUaooI=
+-----END PUBLIC KEY-----'
+# The same SubjectPublicKeyInfo with 32 zero bytes: no release key configured.
+NO_RELEASE_KEY_B64='MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+
 # ---------------------------------------------------------------- output helpers
 if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B=""; G=""; Y=""; R=""; N=""; fi
 step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
@@ -86,20 +95,63 @@ parse_args() {
     esac
     shift
   done
-  local u i
+  local i u
   for i in "${!RPCS[@]}"; do
     u="${RPCS[$i]}"
-    case "$u" in
-      http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;;
-      *) die "--rpc must be a loopback http URL (127.0.0.1, localhost or [::1]): $u" ;;
-    esac
-    RPCS[$i]="$(norm_rpc "$u")"
+    RPCS[$i]="$(loopback_rpc_url "$u")" ||
+      die "--rpc must be a loopback http URL (127.0.0.1, localhost or [::1]) with a port 1..65535 and nothing after it: $(printf '%q' "$u")"
   done
 }
 
-norm_rpc() { # localhost is accepted but always connected as the loopback address (never resolved)
-  local rest="${1#http://localhost:}"
-  if [ "$rest" != "$1" ]; then echo "http://127.0.0.1:$rest"; else echo "$1"; fi
+# ---------------------------------------------------------------- value checks and config edits
+# Values from command arguments, a ckb.toml found on disk or a config the csr account owns are checked strictly
+# here, and config files are only edited by toml_edit, which treats every value as data.
+
+valid_port() { # 1 to 5 digits, 1..65535
+  case "$1" in ''|*[!0123456789]*) return 1 ;; esac
+  [ ${#1} -le 5 ] && [ $((10#$1)) -ge 1 ] && [ $((10#$1)) -le 65535 ]
+}
+
+loopback_rpc_url() { # loopback_rpc_url URL: prints http://127.0.0.1:<port> for a loopback http URL, else fails
+  local port   # localhost and [::1] are accepted but always connected as 127.0.0.1 (never resolved)
+  case "$1" in
+    http://127.0.0.1:*) port="${1#http://127.0.0.1:}" ;;
+    http://localhost:*) port="${1#http://localhost:}" ;;
+    'http://[::1]:'*) port="${1#'http://[::1]:'}" ;;
+    *) return 1 ;;
+  esac
+  valid_port "$port" || return 1
+  echo "http://127.0.0.1:$((10#$port))"
+}
+
+safe_key_path() { # an absolute path of the characters A-Z a-z 0-9 . _ / - without // or ..
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in *//*|*..*) return 1 ;; esac
+  case "$1" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*) return 1 ;; esac
+}
+
+# toml_edit FILE replace|after SECTION REGEX TEXT
+#   replace: on each line that matches the awk regex REGEX (a constant of this script), the matched text becomes TEXT
+#            (the rest of the line, such as a comment, is kept)
+#   after:   TEXT is added as a new line after each matching line
+# SECTION limits the edit to the lines of [SECTION] ("" = the whole file). TEXT reaches awk through the environment
+# and is written with printf, so it is always data. A TEXT with a line break is refused.
+toml_edit() {
+  local f="$1" t
+  case "$5" in *$'\n'*|*$'\r'*) warn "refused to write a value with a line break into $f"; return 1 ;; esac
+  t="$(mktemp "$f.XXXXXX")" || return 1
+  if ! TE_MODE="$2" TE_SEC="$3" TE_RE="$4" TE_TEXT="$5" awk '
+    BEGIN { mode = ENVIRON["TE_MODE"]; sec = ENVIRON["TE_SEC"]; re = ENVIRON["TE_RE"]; text = ENVIRON["TE_TEXT"]; in_sec = (sec == "") }
+    sec != "" && /^\[/ { in_sec = (index($0, "[" sec "]") == 1) }
+    in_sec && match($0, re) {
+      if (mode == "after") { print; printf "%s\n", text }
+      else printf "%s%s%s\n", substr($0, 1, RSTART - 1), text, substr($0, RSTART + RLENGTH)
+      next
+    }
+    { print }' "$f" > "$t"; then
+    rm -f "$t"; return 1
+  fi
+  chmod --reference="$f" "$t" && { chown --reference="$f" "$t" 2>/dev/null || true; } && mv -f "$t" "$f" || { rm -f "$t"; return 1; }
 }
 
 check_system() {
@@ -108,7 +160,7 @@ check_system() {
   [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "CSR needs Linux on x86_64 (this is $(uname -s) $(uname -m))"
   command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "systemd is required"
   local missing=() c
-  for c in curl sha256sum tar sudo awk; do command -v "$c" >/dev/null || missing+=("$c"); done
+  for c in curl sha256sum tar sudo awk openssl; do command -v "$c" >/dev/null || missing+=("$c"); done
   if [ "$IDENTITY" = 1 ] && ! command -v setfacl >/dev/null; then missing+=(acl); fi
   if [ ${#missing[@]} -gt 0 ]; then
     command -v apt-get >/dev/null || die "please install: ${missing[*]}"
@@ -144,7 +196,7 @@ rpc_url_from_ckb_toml() { # the node's RPC URL from [rpc] listen_address, if it 
     }' "$1" 2>/dev/null)"
   [ -n "$addr" ] || return 1
   case "${addr%:*}" in
-    127.0.0.1|0.0.0.0|localhost) echo "http://127.0.0.1:${addr##*:}" ;;
+    127.0.0.1|0.0.0.0|localhost) loopback_rpc_url "http://127.0.0.1:${addr##*:}" ;;
     *) return 1 ;;
   esac
 }
@@ -154,7 +206,7 @@ configured_rpc_urls() { # rpc_url of every existing CSR config in $DATA (loopbac
   for f in "$DATA"/csr.toml "$DATA"/csr-*.toml; do
     [ -f "$f" ] || continue
     u="$(sed -nE 's/^rpc_url[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$f" | head -1)"
-    case "$u" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) norm_rpc "$u" ;; esac
+    loopback_rpc_url "$u" || true
   done
 }
 
@@ -239,15 +291,57 @@ release_has_templates() { # release_has_templates DIR: the unpacked release ship
   [ -f "$1/csr@.service" ] && [ -f "$1/csr-update@.path" ] && [ -f "$1/csr-update@.service" ]
 }
 
+verify_sums_signature() { # verify_sums_signature SUMS_FILE SIG_FILE PUBKEY_PEM_FILE: 0 only for a valid ed25519 signature
+  # SIG_FILE holds the 64 raw signature bytes or 128 hex characters (surrounding white space allowed), as in update.rs.
+  local sums="$1" sig="$2" pem="$3" size hex raw i rc
+  command -v openssl >/dev/null 2>&1 || die "openssl is needed to check the release signature (sudo apt-get install openssl)"
+  [ -f "$sums" ] && [ -f "$sig" ] && [ -f "$pem" ] || return 1
+  size="$(wc -c < "$sig")" || return 1
+  raw="$(mktemp)" || return 1
+  if [ "$size" -eq 64 ]; then
+    cat "$sig" > "$raw"
+  else
+    # hex form: at most 1 KiB, no NUL byte, exactly 128 hex digits between optional white space
+    if [ "$size" -gt 1024 ] || ! tr -d '\000' < "$sig" | cmp -s - "$sig"; then rm -f "$raw"; return 1; fi
+    hex="$(cat "$sig")"
+    if ! [[ "$hex" =~ ^[[:space:]]*([0123456789abcdefABCDEF]{128})[[:space:]]*$ ]]; then rm -f "$raw"; return 1; fi
+    hex="${BASH_REMATCH[1]}"
+    for ((i = 0; i < 128; i += 2)); do printf "\\x${hex:i:2}"; done > "$raw"
+  fi
+  rc=0
+  openssl pkeyutl -verify -pubin -inkey "$pem" -rawin -in "$sums" -sigfile "$raw" >/dev/null 2>&1 || rc=1
+  rm -f "$raw"
+  return "$rc"
+}
+
+release_key_configured() { # the release key constant is set (not the all-zero key)
+  case "$RELEASE_PUBKEY_PEM" in *"$NO_RELEASE_KEY_B64"*|'') return 1 ;; esac
+}
+
+release_tarball() { # release_tarball SUMS_FILE: the name of the one Linux tarball listed in a checked SHA256SUMS
+  local name
+  name="$(awk '$2 ~ /linux-x86_64\.tar\.gz$/ {print $2}' "$1")"
+  case "$name" in ''|*$'\n'*|*..*) return 1 ;; esac
+  case "$name" in csr-*) ;; *) return 1 ;; esac
+  case "$name" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;; esac
+  awk -v n="$name" 'NF == 2 && $2 == n && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 {f = 1} END {exit !f}' "$1" || return 1
+  echo "$name"
+}
+
 install_binary() {
   step "Downloading the latest CSR release"
   local tmp tarball dir
   TMP="$(mktemp -d)"; tmp="$TMP"; trap 'rm -rf "$TMP"' EXIT
+  release_key_configured || die "this installer has no release key, so it cannot check a release. Nothing was changed."
   curl -fsSL -o "$tmp/SHA256SUMS" "$BASE/SHA256SUMS" || die "cannot download from GitHub ($BASE)"
-  tarball="$(awk '/linux-x86_64\.tar\.gz$/ {print $2}' "$tmp/SHA256SUMS")"
-  [ -n "$tarball" ] || die "the release has no Linux tarball"
+  curl -fsSL -o "$tmp/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" || die "the release has no signature (SHA256SUMS.sig). Nothing was changed."
+  printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$tmp/release-key.pem"
+  verify_sums_signature "$tmp/SHA256SUMS" "$tmp/SHA256SUMS.sig" "$tmp/release-key.pem" ||
+    die "SHA256SUMS of the latest release does not match the release signature. Nothing was changed."
+  ok "SHA256SUMS: release signature OK"
+  tarball="$(release_tarball "$tmp/SHA256SUMS")" || die "the release does not list exactly one Linux tarball (csr-<version>-linux-x86_64.tar.gz)"
   curl -fsSL -o "$tmp/$tarball" "$BASE/$tarball" || die "download of $tarball failed"
-  (cd "$tmp" && grep "  $tarball\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum of $tarball does not match"
+  (cd "$tmp" && awk -v n="$tarball" '$2 == n' SHA256SUMS | sha256sum -c --quiet -) || die "checksum of $tarball does not match"
   ok "$tarball: checksum OK"
   tar -C "$tmp" -xzf "$tmp/$tarball"
   dir="$tmp/${tarball%.tar.gz}"
@@ -287,22 +381,21 @@ migrate_legacy() { # an older single install: csr.toml + csr.service -> csr-<net
 }
 
 write_instance_config() { # write_instance_config NET URL
-  local net="$1" url="$2" f="$DATA/csr-$1.toml" dp pp
+  local net="$1" url f="$DATA/csr-$1.toml" dp pp
+  url="$(loopback_rpc_url "$2")" || die "not a loopback node RPC URL with a port 1..65535: $(printf '%q' "$2")"
   if [ -f "$f" ]; then
-    sed -i -E "s|^rpc_url[[:space:]]*=[[:space:]]*\"[^\"]*\"|rpc_url = \"$url\"|" "$f"
+    toml_edit "$f" replace "" '^rpc_url[[:space:]]*=[[:space:]]*"[^"]*"' "rpc_url = \"$url\"" || die "cannot update $f"
     ok "keeping your existing $f (rpc_url = $url)"
     return
   fi
   read -r dp pp < <(instance_ports "$net")
   cp "$EXAMPLE" "$f"
-  sed -i \
-    -e "s|^network = \"[^\"]*\"|network = \"$net\"|" \
-    -e "s|^rpc_url = \"[^\"]*\"|rpc_url = \"$url\"|" \
-    -e "/^\[dashboard\]/,/^\[/ s|^bind = \"[^\"]*\"|bind = \"127.0.0.1:$dp\"|" \
-    -e "/^\[ranking\]/,/^\[/ s|^ping_bind = \"[^\"]*\"|ping_bind = \"0.0.0.0:$pp\"|" \
-    -e "s|^ping_mode = \"[^\"]*\"|ping_mode = \"$PING_MODE\"|" \
-    -e "/^\[runtime\]/,/^\[/ s|^enabled = [a-z]*|enabled = $RUNTIME|" \
-    "$f"
+  toml_edit "$f" replace "" '^network = "[^"]*"' "network = \"$net\"" &&
+    toml_edit "$f" replace "" '^rpc_url = "[^"]*"' "rpc_url = \"$url\"" &&
+    toml_edit "$f" replace dashboard '^bind = "[^"]*"' "bind = \"127.0.0.1:$dp\"" &&
+    toml_edit "$f" replace ranking '^ping_bind = "[^"]*"' "ping_bind = \"0.0.0.0:$pp\"" &&
+    toml_edit "$f" replace "" '^ping_mode = "[^"]*"' "ping_mode = \"$PING_MODE\"" &&
+    toml_edit "$f" replace runtime '^enabled = [a-z]*' "enabled = $RUNTIME" || die "cannot write $f"
   own_csr "$f"
   ok "wrote $f ($net, dashboard $dp, ping $pp, ping_mode = \"$PING_MODE\", runtime enabled = $RUNTIME)"
 }
@@ -310,9 +403,9 @@ write_instance_config() { # write_instance_config NET URL
 set_peer_url() { # set_peer_url NET URL: link this instance's dashboard to the other one
   local f="$DATA/csr-$1.toml"
   if awk '/^[[:space:]]*\[/{sec=$0} sec ~ /^\[dashboard\]/ && /^peer_url[[:space:]]*=/ {f=1} END{exit !f}' "$f"; then
-    sed -i "/^\[dashboard\]/,/^\[/ s|^peer_url[[:space:]]*=.*|peer_url = \"$2\"|" "$f"
+    toml_edit "$f" replace dashboard '^peer_url[[:space:]]*=.*' "peer_url = \"$2\""
   else
-    sed -i "/^\[dashboard\]/a peer_url = \"$2\"" "$f"
+    toml_edit "$f" after "" '^\[dashboard\]' "peer_url = \"$2\""
   fi
 }
 
@@ -338,10 +431,11 @@ find_keys() { # prints candidate P2P key files, one per line: running nodes firs
 }
 
 set_key_in_config() { # set_key_in_config PATH
+  safe_key_path "$1" || { warn "refused to write a key path with unexpected characters"; return 1; }
   if grep -qE '^[#[:space:]]*p2p_key_file[[:space:]]*=' "$CONF"; then
-    sed -i -E "s|^[#[:space:]]*p2p_key_file[[:space:]]*=.*|p2p_key_file = \"$1\"|" "$CONF"
+    toml_edit "$CONF" replace "" '^[#[:space:]]*p2p_key_file[[:space:]]*=.*' "p2p_key_file = \"$1\""
   else
-    sed -i -E "s|^(rpc_url[[:space:]]*=.*)$|\1\np2p_key_file = \"$1\"|" "$CONF"
+    toml_edit "$CONF" after "" '^rpc_url[[:space:]]*=.*' "p2p_key_file = \"$1\""
   fi
 }
 
@@ -372,6 +466,8 @@ hidden_by_unit() { # is PATH under a directory that the unit's ProtectHome= hide
 
 write_dropin() { # make the key visible to the instance when it lives under /home or /root
   local dropin="$UNIT_DIR/csr@$NET.service.d/node-key.conf"
+  # BindReadOnlyPaths= splits on spaces and colons and expands % specifiers: only plain key paths are written
+  safe_key_path "$1" || die "refused to write a key path with unexpected characters into a unit file"
   if hidden_by_unit "$1"; then
     install -d -m 0755 "$UNIT_DIR/csr@$NET.service.d"
     printf '# Written by scripts/install.sh: the node key lives under a home directory.\n[Service]\nProtectHome=tmpfs\nBindReadOnlyPaths=%s\n' "$1" > "$dropin"
@@ -400,6 +496,10 @@ setup_identity() {
   fi
   local k state
   for k in "${candidates[@]}"; do
+    if ! safe_key_path "$k"; then
+      warn "skipped the key path $(printf '%q' "$k"): only absolute paths of A-Z a-z 0-9 . _ / - (no // or ..) are used"
+      continue
+    fi
     [ -f "$k" ] || { warn "$k: not a file"; continue; }
     if [ "$(stat -c %a "$k" | cut -c3)" != 0 ]; then
       warn "$k is readable by every user; CSR refuses such a key. Fix with: sudo chmod o-rwx '$k'"; continue

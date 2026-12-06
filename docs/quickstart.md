@@ -39,7 +39,7 @@ less install.sh          # optional: read what it does (q to quit)
 sudo bash install.sh
 ```
 
-The script finds your node(s) and their network, downloads the latest release and verifies its checksum, creates
+The script finds your node(s) and their network, downloads the latest release and verifies its signature (with `openssl`) and checksum, creates
 the `csr` user and one configuration per node: `/var/lib/csr/csr-testnet.toml` (dashboard on port 8130) and/or
 `/var/lib/csr/csr-mainnet.toml` (dashboard on port 8140), with `ping_mode = "outbound"`, which works behind a home
 router, and the service runtime on: it runs only the services you approve. It finds each node's P2P key and proves
