@@ -20,7 +20,7 @@ const UNPUBLISHED = ['P2-3', 'P2-6', 'P2-7', 'P2-9', 'P3-6', 'P4-4', 'P4-5', 'P8
 
 // Statuses after the verification that are not one of the usual ones.
 const VERIFIED = {
-  'P6-6': 'fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (contract redeploy pending)',
+  'P6-6': 'fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (deployed on testnet on 8 Dec 2026)',
   'P6-7': 'mitigated by a deployment rule; contract not changed',
   'P8-2': 'fixed in 0.7.1',
 };
@@ -37,7 +37,7 @@ test('the review report lists every fixed finding with a status, and no open one
     assert.ok(row, `row for ${id}`);
     const status = row.split('|').at(-2).trim();
     if (VERIFIED[id]) assert.equal(status, VERIFIED[id], `status for ${id}`);
-    else assert.match(status, /fixed in 0\.7\.1|redeploy pending/i, `status for ${id}`);
+    else assert.match(status, /fixed in 0\.7\.1|deployed on testnet on 8 Dec 2026/i, `status for ${id}`);
   }
   assert.match(r, /^## Verification$/m);
   for (const id of UNPUBLISHED) assert.doesNotMatch(r, new RegExp(`\\b${id}\\b`), `${id} is not described`);

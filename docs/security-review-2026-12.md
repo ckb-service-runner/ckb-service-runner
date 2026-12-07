@@ -68,8 +68,8 @@ reports and proofs of concept are not published; the fixed findings are covered 
 
 The regression tests of the runner fixes have the `audit_` prefix; the contract tests are in
 `contracts/csr-contract-tests`. Not every test covers the whole scenario of its proof of concept (see "Verification").
-The contract fixes are done in code and tests; they take effect only after the contracts are
-redeployed on testnet (old testnet cells keep the old code).
+The contract fixes are done in code and tests, and the contracts were deployed on testnet on 8 Dec 2026 (old testnet cells
+keep the old code).
 
 ## Findings
 
@@ -78,8 +78,8 @@ redeployed on testnet (old testnet cells keep the old code).
 | P1-1 | High | Invalid enum byte in a skeleton panics the keeper task and ends the daemon | fixed in 0.7.1 |
 | P2-1 | High | Anyone can block the runner wallet with one 69 CKB cell | fixed in 0.7.1 |
 | P5-1 | High | A fake RPC can **steal** wallet cells through a job settlement | fixed in 0.7.1 |
-| P6-1 | High | Anyone can publish a manifest in another publisher's name, with their own data cells and args | fixed in code, contract redeploy pending |
-| P6-2 | High | A registered runner can freeze a job's refund and demand a ransom, by adding a type script to the refund output | fixed in code, contract redeploy pending |
+| P6-1 | High | Anyone can publish a manifest in another publisher's name, with their own data cells and args | fixed in code, deployed on testnet on 8 Dec 2026 |
+| P6-2 | High | A registered runner can freeze a job's refund and demand a ransom, by adding a type script to the refund output | fixed in code, deployed on testnet on 8 Dec 2026 |
 | P1-2 | Medium | `cells_query` with an invalid `hash_type` panics and aborts the whole batch, including other services' jobs | fixed in 0.7.1 |
 | P1-3 | Medium | Unlimited, repeated node requests for skeleton inputs outside all sandbox limits | fixed in 0.7.1 |
 | P1-4 | Medium | `run-local` manifests can read any file and take over another service's storage and signing identity | fixed in 0.7.1 |
@@ -97,9 +97,9 @@ redeployed on testnet (old testnet cells keep the old code).
 | P5-3 | Medium | Jobs that can never be settled run three times for free, and impossible jobs go first | fixed in 0.7.1 |
 | P5-4 | Medium | The skeleton guard does not protect registrations of the old deployment | fixed in 0.7.1 |
 | P5-5 | Medium | Stored run results are loaded on each batch check and can exceed the service's memory limit, also after a restart | fixed in 0.7.1 |
-| P6-3 | Medium | Anyone-can-pay (ACP) locks count as authorisation: expired jobs and operator-owned registrations can be taken without a signature | fixed in code, contract redeploy pending |
-| P6-4 | Medium | The job funding check can be bypassed by an update into the job lock; unfunded jobs with high tips then go first | fixed in code, contract redeploy pending |
-| P6-5 | Medium | One clock update can disable a whole deployment for good | fixed in code, contract redeploy pending |
+| P6-3 | Medium | Anyone-can-pay (ACP) locks count as authorisation: expired jobs and operator-owned registrations can be taken without a signature | fixed in code, deployed on testnet on 8 Dec 2026 |
+| P6-4 | Medium | The job funding check can be bypassed by an update into the job lock; unfunded jobs with high tips then go first | fixed in code, deployed on testnet on 8 Dec 2026 |
+| P6-5 | Medium | One clock update can disable a whole deployment for good | fixed in code, deployed on testnet on 8 Dec 2026 |
 | P8-1 | Medium | A process on the node's RPC port can make CSR sign away the wallet as a fee | fixed in 0.7.1 |
 | P8-2 | Medium | A node whose tip is a year old counts as Synced | fixed in 0.7.1 |
 | P9-1 | Medium | The built-in trust list and certificate check accept emSign intermediates whose private keys are publicly known | fixed in 0.7.1 |
@@ -125,9 +125,9 @@ redeployed on testnet (old testnet cells keep the old code).
 | P5-9 | Low | Job creators can cause many node requests | fixed in 0.7.1 |
 | P5-10 | Low | A registration refresh signs a payout lock that the RPC chose | fixed in 0.7.1 |
 | P5-11 | Low | `Settled` is final after one confirmation | fixed in 0.7.1 |
-| P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (contract redeploy pending) |
+| P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (deployed on testnet on 8 Dec 2026) |
 | P6-7 | Low | Jobs under two job-lock versions can share one tip (F-CON-003 is only partly fixed) | mitigated by a deployment rule; contract not changed |
-| P6-8 | Low | Large `Every` jobs can be created but not settled | fixed in code, contract redeploy pending |
+| P6-8 | Low | Large `Every` jobs can be created but not settled | fixed in code, deployed on testnet on 8 Dec 2026 |
 | P8-4 | Low | The consumed-cell watch deletes secrets whatever the node's chain or sync state | fixed in 0.7.1 |
 | P8-5 | Low | A syncing node turns waiting jobs into Lost for good | fixed in 0.7.1 |
 | P8-6 | Low | After an RPC URL change, the old node's state covers the new node's data until a restart | fixed in 0.7.1 |
@@ -144,9 +144,9 @@ redeployed on testnet (old testnet cells keep the old code).
 | P4-11 | Info | Update downloads are limited, but together they can come close to the memory limit | fixed in 0.7.1 |
 | P5-12 | Info | Interrupted runs do not count as attempts | fixed in 0.7.1 |
 | P5-13 | Info | The mainnet lock does not cover `csr service run-local` or approvals | fixed in 0.7.1 |
-| P6-9 | Info | The config type does not fix the config cell's lock | fixed in code, contract redeploy pending |
-| P6-10 | Info | Publisher binding proves ownership of one copy of the code, not authorship | fixed in code, contract redeploy pending |
-| P6-11 | Info | Two statements in the specs do not match the contracts | fixed in code, contract redeploy pending |
+| P6-9 | Info | The config type does not fix the config cell's lock | fixed in code, deployed on testnet on 8 Dec 2026 |
+| P6-10 | Info | Publisher binding proves ownership of one copy of the code, not authorship | fixed in code, deployed on testnet on 8 Dec 2026 |
+| P6-11 | Info | Two statements in the specs do not match the contracts | fixed in code, deployed on testnet on 8 Dec 2026 |
 | P8-9 | Info | Ranking and attestation requests do not need a synced node locally | fixed in 0.7.1 |
 
 ## Verification
@@ -166,8 +166,8 @@ redeployed on testnet (old testnet cells keep the old code).
   One finding (P6-7) is handled by a deployment rule instead of a contract check.
 - **Open after 0.7.1:** a few Low and Info findings and the remaining scan candidates (planned for 0.7.2), Pass 7,
   confirmation of the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check
-  (P4-7), and the second review with another AI model (see [How CSR is secured](#how-csr-is-secured)). Until the testnet
-  contracts are redeployed, the contract findings remain open on testnet.
+  (P4-7), and the second review with another AI model (see [How CSR is secured](#how-csr-is-secured)).
+  The contract fixes were deployed on testnet on 8 Dec 2026.
 - **What the tests cover and how to run them:** [docs/security-testing.md](security-testing.md).
 
 ### Details
@@ -189,7 +189,7 @@ Changes after that:
 - **P8-2** is fixed. Its PoC was run again on the new code, together with variants, and no longer reproduces. A node that
   was `Synced` can still keep that state for two polls with an old tip; this is intended (AD8).
 - **P6-6:** the expiry of a consent is limited to 30 days. Reuse by the same owner until then is accepted. The contract
-  redeploy is still pending.
+  was deployed on testnet on 8 Dec 2026.
 - **P6-7:** the deployment rule is in `docs/release.md`, and `csr-dev deploy-contracts --keep-config` checks it. The
   contract is unchanged.
 - **P1-4:** on Unix, `run-local` also refuses files with more than one hard link and other names for a key file.
@@ -320,9 +320,9 @@ shown with it. The tests are named `scan_<id>_…` (a few rows also use the test
 | C42 | csr-dev | hardened | Block headers are hashed locally, and timestamps ahead of the local clock are refused. | csr-dev, 1 |
 
 No candidate was rejected outright: every candidate that was not fixed was either already fixed by the earlier review
-or the planned contract redeploy (`KNOWN`), shared a root cause with another row (`DUPLICATE`), or was a review lead
+or the contract redeploy (`KNOWN`), shared a root cause with another row (`DUPLICATE`), or was a review lead
 where nothing needed a change (`NO-ISSUE`). No row was deferred to 0.7.2. The three `KNOWN` rows describe the contract
-binaries of the old testnet deployment, which the 0.7.1 redeploy replaces; the current contract sources stop them.
+binaries of the old testnet deployment, which the 0.7.1 redeploy (8 Dec 2026) replaced; the current contract sources stop them.
 
 The 90 Low candidates were not decided; they are planned for 0.7.2.
 

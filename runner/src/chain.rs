@@ -3058,19 +3058,21 @@ const KNOWN_DUAL_LOCKS: [H256; 2] = [
     h256!("0xe81c8076b9fd9e18e2394a5933f841b6ce924d398d52bdcd26f876378a7feb76"),
     h256!("0x1d934fbd6f1e7bf0bfe39119f321c625659e61c479f2b1740f30d790ebf1c2d5"),
 ];
-const KNOWN_REGISTRIES: [H256; 4] = [
+const KNOWN_REGISTRIES: [H256; 5] = [
     h256!("0x47fee83ea91eabdfc8827045f63fe051b8fee5c05b9280a35f42f2e3597d3f36"),
     h256!("0x4796879ebfc99db2cfd6205545382ab81a662bfdac7cc276d438f8aaef1788eb"),
     h256!("0x411aceb357a61684226169902cab2ccf64f470f0aaf93687d7cd2904f3c741d8"),
     h256!("0xc047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067"),
+    h256!("0xfc793a6a201037498630f6c8ce5aa263316f44d032d44889553d3c14384e13c9"),
 ];
 /// The registry (contracts v3) that checks `CSR-STAKE-CONSENT-v1`; later ones check v2.
 const V1_CONSENT_REGISTRY: H256 =
     h256!("0xc047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067");
-const KNOWN_JOB_LOCKS: [H256; 3] = [
+const KNOWN_JOB_LOCKS: [H256; 4] = [
     h256!("0x7dc04432bf57078a8865e119aae43644adee88f3098467375939eb4c9364a66b"),
     h256!("0x93122d3717533f248c22b7a4cf208f1bcf5226799b890fc758dc494e9d3d0657"),
     h256!("0x74f086bb31e2499b0674667639049a8e866e9fdb96fb8986b67d51a1356517c7"),
+    h256!("0x53acb984728884282457ac353173bb806a96e14e26a58d0af6ad23565b5fae2b"),
 ];
 /// The float lock of the first deployment; its args can name the runner as well.
 const KNOWN_FLOAT_LOCK: H256 =
@@ -3081,11 +3083,21 @@ const REGISTRY_ARGS_V2: H256 =
     h256!("0x581bc7bfe6c621361d665f79452e4ce3c8644d134980c0d29ca5302cd6b37439");
 const REGISTRY_ARGS_V3: H256 =
     h256!("0x912124d6e825500f3ef8b5d91f213d637e4b23ddf9f44a8142ed9a5e70678bc2");
+/// The config Type ID of the 0.7.1 redeploy (Dec 2026), which has a new config cell.
+const REGISTRY_ARGS_V3_071: H256 =
+    h256!("0x72358e59950186239e9f45bc8bf2c7e3121486130ca871a5ad401076c9004f80");
+/// The registry args of each entry of `KNOWN_REGISTRIES`, in the same order.
+const KNOWN_REGISTRY_ARGS: [H256; 5] = [
+    REGISTRY_ARGS_V2,
+    REGISTRY_ARGS_V2,
+    REGISTRY_ARGS_V2,
+    REGISTRY_ARGS_V3,
+    REGISTRY_ARGS_V3_071,
+];
 
 /// The registry type scripts of the testnet deployments, oldest first.
 fn known_registry_types() -> impl Iterator<Item = Script> {
-    KNOWN_REGISTRIES.iter().enumerate().map(|(i, code_hash)| {
-        let args = if i < 3 { REGISTRY_ARGS_V2 } else { REGISTRY_ARGS_V3 };
+    KNOWN_REGISTRIES.iter().zip(KNOWN_REGISTRY_ARGS.iter()).map(|(code_hash, args)| {
         Script::new_builder()
             .code_hash(code_hash.pack())
             .hash_type(packed::Byte::new(ScriptHashType::Data2 as u8))
@@ -3273,6 +3285,8 @@ mod audit_guard_tests {
         assert!(KNOWN_DUAL_LOCKS.contains(&hash("dual_lock")));
         assert!(KNOWN_REGISTRIES.contains(&hash("registry")));
         assert!(KNOWN_JOB_LOCKS.contains(&hash("job_lock")));
+        // ... with the args of the current deployment, so `list-old` leaves it out.
+        assert!(known_registry_types().any(|t| t == crate::testnode::registry_type()));
 
         // Control: a cell that has nothing to do with CSR can be spent.
         let tx = settle(&r, &other(), None).await.unwrap();
@@ -3312,7 +3326,8 @@ mod audit_guard_tests {
         let r = ready().await;
         let me = r.runner_lock.calc_script_hash().as_slice().to_vec();
         let foreign = vec![0x55u8; 32];
-        let old: Vec<Script> = known_registry_types().take(3).collect();
+        // Every deployment before the current one, the Oct 2026 contracts v3 included.
+        let old: Vec<Script> = known_registry_types().take(KNOWN_REGISTRIES.len() - 1).collect();
         let add = |args: Vec<u8>, type_: &Script| {
             let lock = data2(&KNOWN_DUAL_LOCKS[0], &args);
             r.w.lock().unwrap().add(output(543 * CKB, &lock, Some(type_)), &[0; 10])
@@ -3320,10 +3335,14 @@ mod audit_guard_tests {
         let mine = add([me.clone(), me.clone()].concat(), &old[2]);
         let operated = add([foreign.clone(), me.clone()].concat(), &old[0]);
         add([foreign.clone(), foreign].concat(), &old[2]);
+        let v3 = add([me.clone(), me.clone()].concat(), &old[3]);
         let found = r.chain().await.old_registrations().await.unwrap();
         let found = found["old_registrations"].as_array().unwrap().clone();
         let seen: Vec<_> = found.iter().map(|c| (c["outpoint"].clone(), c["owned"].clone())).collect();
-        assert_eq!(seen, [(json!(operated), json!(false)), (json!(mine), json!(true))]);
+        assert_eq!(
+            seen,
+            [(json!(operated), json!(false)), (json!(mine), json!(true)), (json!(v3), json!(true))]
+        );
         assert_eq!(found[1]["capacity_shannons"], 543 * CKB);
     }
 }
@@ -3364,10 +3383,10 @@ mod tests {
     #[test]
     fn embedded_testnet_deployment_parses() {
         let d = parse_deployments(TESTNET_DEPLOYMENTS, "deployments/testnet.json").unwrap();
-        // contracts v3 on testnet (Oct 2026)
+        // contracts v3 on testnet, 0.7.1 redeploy (Dec 2026)
         assert_eq!(
             format!("{:x}", d.registry.code_hash),
-            "c047d4036a79f38535eb8560f17b79aea100f9e27c2f9267c9fa333d4ebd5067"
+            "fc793a6a201037498630f6c8ce5aa263316f44d032d44889553d3c14384e13c9"
         );
         assert_eq!(d.registry.dep_type, DepType::Code);
         assert!(d.config_type.is_some(), "the testnet file is a contracts v3 deployment");

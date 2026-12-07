@@ -122,7 +122,7 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
 - **Node checks.** A node is not `Synced` with a stale or future tip, a `best_known` far below the tip, or a wrong
   genesis hash (testnet and mainnet).
 - **Contracts.** Registry owner and stake consent count only for signing locks; stake consent v2 names owner, registry and
-  expiry. These rules apply after the testnet redeploy.
+  expiry. These rules apply since the testnet redeploy on 8 Dec 2026.
 
 ## Known gaps
 

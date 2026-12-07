@@ -56,7 +56,7 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
 - **0.7.1** contains fixes for the findings, grouped into: transaction signing, runner wallet, dashboard login and
   sessions, service sandbox and storage, job handling and settlement, node checks, ping listener and monitor client,
   installers, and the testnet contracts. Dependency updates include the TLS certificate libraries. The contract fixes
-  take effect only after a testnet redeploy, which is planned together with the 0.7.1 release.
+  were deployed on testnet on 8 Dec 2026.
 - **Verification:** after the fixes, the 57 proof-of-concepts that are code tests were run again against the fixed
   code and against 0.7.0 as a control (two findings have no code proof-of-concept: a Windows installer issue and a
   dependency advisory). All 57 reproduce on 0.7.0. On the fixed code, 50 no longer worked. Of the other seven, two
@@ -69,8 +69,8 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
   One finding is handled by a deployment rule instead of a contract check.
 - **Open after 0.7.1:** a few Low and Info findings and the remaining scan candidates (planned for 0.7.2), Pass 7,
   confirmation of the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check,
-  and the second review with another AI model (see below). Until the testnet contracts are redeployed, the contract findings remain
-  open on testnet.
+  and the second review with another AI model (see below).
+  The contract fixes were deployed on testnet on 8 Dec 2026.
 
 An additional automated scan with the Claude Security plugin was run on the fixed code. Its High and Medium candidates
 were checked one by one with tests, and 56 of them were **fixed or hardened** in 0.7.1: 46 fixed (a test showed the
