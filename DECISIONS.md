@@ -104,3 +104,9 @@ Agent decisions:
 - Catalog limits: 2000 rows, removed rows kept 14 days, lock args up to 128 bytes. A scan with more cells than the table holds keeps the first 2000 and does not mark anything removed. One transaction per scan / spawn_blocking were not added; the bounded table makes that unnecessary.
 - csr-dev pins the public testnet genesis hash (0x10639e08…9606) for chain name `ckb_testnet`; devnet has no fixed genesis. Please confirm the constant against a real testnet node.
 - csr-dev header timestamps more than 10 minutes ahead of the local clock are refused.
+
+### Phase 9 (group 9: testnet contracts and deployment)
+- No contract source changed: C5, C9 and C21 are stopped by the current sources (review P6-3/P6-2, P6-1, P6-5/P6-9), and the existing contract tests cover the exact scan scenarios (ACP refund lock with an ACP input, typed refund at the job index, manifest funded and signed only by an attacker, clock u64::MAX on update and creation). So no `scan_c*` contract tests were added, no code hash changed, and the runner pins (AD14) stay as they are. `scripts/build-contracts.sh` produced no diff.
+- The redeploy (manual release step) must include all four changed contracts: csr-config-type, csr-registry and csr-job-lock together (they embed each other's hashes), and csr-service-manifest; then `deployments/testnet.json` is updated by the owner. Until then the catalog keeps `publisher_verified: false`. No SDK/README warning text was added (confidentiality rule: no attack descriptions in README); the release text should tell creators to refund old expired jobs.
+- C9 asked for a warning in `csr service add-onchain`: not added, the command prints no publisher, so it makes no claim to warn about.
+- Leads L8–L11 (stake out point match, DAO deposit data, endpoint check, timestamp trigger): reviewed, NO-ISSUE with the existing tests.
