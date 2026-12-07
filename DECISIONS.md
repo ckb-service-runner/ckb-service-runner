@@ -110,3 +110,7 @@ Agent decisions:
 - The redeploy (manual release step) must include all four changed contracts: csr-config-type, csr-registry and csr-job-lock together (they embed each other's hashes), and csr-service-manifest; then `deployments/testnet.json` is updated by the owner. Until then the catalog keeps `publisher_verified: false`. No SDK/README warning text was added (confidentiality rule: no attack descriptions in README); the release text should tell creators to refund old expired jobs.
 - C9 asked for a warning in `csr service add-onchain`: not added, the command prints no publisher, so it makes no claim to warn about.
 - Leads L8–L11 (stake out point match, DAO deposit data, endpoint check, timestamp trigger): reviewed, NO-ISSUE with the existing tests.
+
+### Phase 10 (report)
+- Report, checklist and changelog written from `security/scan-verdicts.md`; no code changed. Counts: FIXED 56, DUPLICATE 13, NO-ISSUE 9, KNOWN 3. No REJECTED/DEFERRED rows, so the checklist lists no deferred IDs.
+- CHANGELOG heading is `## Unreleased (0.7.1)` so both the old p14 gate (needs `## Unreleased`) and the new report gate (needs 0.7.1) match.

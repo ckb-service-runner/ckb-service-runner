@@ -72,6 +72,9 @@ The review ran in nine passes over the runner, the contracts and the tools aroun
   review with another AI model (see below). Until the testnet contracts are redeployed, the contract findings remain
   open on testnet.
 
+An additional automated scan with the Claude Security plugin was run on the fixed code. Its candidates were checked
+one by one with tests; the confirmed issues are fixed in 0.7.1. The Low-rated candidates follow in 0.7.2.
+
 ## How CSR is secured
 
 CSR has no budget for a commercial audit. Security rests on four layers:

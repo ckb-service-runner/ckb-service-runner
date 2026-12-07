@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.7.1)
 - **Security fixes from the review of 0.7.0** (release 0.7.1; report in `docs/security-review-2026-12.md`; not an independent audit):
   - Wallet: one pre-signing check verifies every input against its creating transaction before any key signs; exact lock and type per role; fee limits; exact-match cell searches; shared transaction journal.
   - Dashboard: password for every write by default, again for sending, sweep address and updates; login per tab, logout, growing waits, limits for logins, connections and timeouts; the password prompt uses the terminal functions of the system; only the dashboard's own page names are accepted in the URL (CodeQL).
@@ -10,6 +10,15 @@
   - Ping and monitor: one size-limited answer reader, fixed-size rate limit, connection limits, escaped and limited text from the monitor, public IPs only for `add_node`, update download limits.
   - Contracts: see the Contracts entry above.
   - Installers: the Windows installer creates the data folder with its final owner and refuses an untrusted existing one; the installer prefers the RPC from the node's `ckb.toml`.
+  - Additional scan (Claude Security plugin) of the fixed code; confirmed issues fixed:
+    - Installer: checks the signature of the release checksums (`SHA256SUMS.sig`) before installing; a release without it is refused.
+    - Installer: stricter handling of discovered paths and addresses (node RPC address and key paths are validated and written as data).
+    - Installer and updater: no root file operations through links in service-writable folders; the updater uses a fixed account and size limits.
+    - Windows installer and uninstaller: whole-tree checks of the data folder, no access to network paths, safer start of PowerShell.
+    - Runner: manifest paths must be local; dashboard settings body is strict; limits for login bodies, ping connections and unread responses.
+    - Runner: job and registry discovery and wallet listings keep working under many unrelated cells; immature rewards are not used as wallet inputs.
+    - Runner: failing jobs of one creator no longer lock a service; storage of aborted runs is rolled back; cached data no longer keeps whole transactions in memory.
+    - Catalog and `csr-dev`: bounded catalog table and lock data; exact cell searches and locally verified inputs and headers.
   - How CSR is secured (`docs/security-review.md`): no paid, independent audit (open-source project without a budget). Security rests on AI-assisted reviews with two models (this review used Claude; a second review with an OpenAI GPT model is planned, to check the results independently and to complete Pass 7), evidence and regression tests, a public testnet phase of at least four months before the Service Runtime can be unlocked on mainnet, and community review. Later releases that change security-relevant code are reviewed in the same way before they are released. AI review is not complete, and the other layers do not close the gap completely: treat CSR as pre-alpha software and keep the amounts at stake small. An independent audit may follow later through Community Fund DAO funding, once developer adoption and the number of nodes justify it (no timeline).
   - Not done here: the next monitor protocol version; Pass 7 (installers and update) of the review; Windows tests of the installer and password prompt.
   - **Operator note:** check your approved services after the update (`csr service list`); remove old testnet registrations with `csr register list-old`; the contracts need a testnet redeploy before registrations and stake changes work again; every dashboard tab needs its own login.
