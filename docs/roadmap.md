@@ -4,6 +4,13 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 
 ## Current phase: Phase 2 – Service Runtime on testnet (A8b polish done)
 
+## Runner release 0.7.2: open security items (planned)
+
+- [ ] Remaining Low and Info findings of the v0.7.0 review (details are published once they are fixed)
+- [ ] Low-rated candidates of the Claude Security plugin scan, and the open points found while checking it
+- [ ] Remaining review passes (installers and update), with the second AI-assisted review
+- [ ] Confirm the Windows installer fixes on a real Windows machine
+
 ## Runner release 0.7.1: CrowdCell auto-finalize
 
 - [x] `crowdcell-finalize` service (logic crate `crowdcell-finalize-logic` + RISC-V binary), D54
@@ -19,9 +26,10 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 
 ### 0.7.1 also: hardening from the AI-assisted security review of v0.7.0
 
-A structured, AI-assisted security review of v0.7.0 (commit `78a411b`) is in progress (summary:
-`docs/security-review.md`). CSR has no budget for a paid audit; reviews are done with AI models and the public testnet. Its findings are fixed in 0.7.1. Details stay private until the fixed release is out;
-the full report is then published as `docs/security-review-2026-12.md`.
+A structured, AI-assisted security review of v0.7.0 (commit `78a411b`), followed by a Claude Security plugin scan of
+the fixed code. CSR has no budget for a paid audit; reviews are done with AI models and the public testnet. Summary:
+`docs/security-review.md`; report of the findings fixed in 0.7.1: `docs/security-review-2026-12.md`; what the tests
+cover: `docs/security-testing.md`. The open items moved to 0.7.2.
 
 Runner wallet
 - [x] Wallet cell selection: query cells by exact lock, keep only cells whose lock equals the runner lock, and refuse to
@@ -125,14 +133,10 @@ Ping listener and monitor client
 - [x] Overflow-safe challenge time check; inbound requests refused when inbound mode or ranking is off
 - [x] Update download: small limits for `SHA256SUMS` and signature, signature checked before the program is downloaded
 
-Monitor protocol (with the monitor repository)
-- [ ] One new protocol version: signed attestation request (stake, monitor, time, nonce); node-identity proof, check-in and
-      answer name the monitor; challenges name the runner (network, peer ID, service key, mode); end date for v1
-
 Dependencies and release
 - [x] Update dependencies with security advisories (TLS certificate checks, SQLite, URL parsing, curve25519)
-- [ ] Items from the remaining review passes (installers and update) are added here when those passes are done
-- [ ] Publish the review report with the 0.7.1 release
+- [x] Fixes from the Claude Security plugin scan of the fixed code (High and Medium candidates checked with tests)
+- [x] Publish the review report with the 0.7.1 release
 
 ## Runner release 0.7.0: security hardening (merged 27 Nov 2026, release pending)
 

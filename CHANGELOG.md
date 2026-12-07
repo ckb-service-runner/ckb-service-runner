@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased (0.7.1)
+## Unreleased
+
+## 0.7.1 (2026-12-07)
+- **Upgrade notes:**
+  - Run the installer again to get the installer and update-helper fixes: on Linux `sudo bash install.sh`, on Windows
+    `install.cmd` from the new zip. The self-update from the dashboard replaces only the `csr` program.
+  - RPC URLs with `[::1]` are written as `127.0.0.1`.
+  - A `p2p_key_file` in the config that the installer does not find in its own search gets no access for the `csr`
+    account; give the key with `--key` instead.
+  - Windows: the installer accepts only local paths on a fixed drive for the node key and node folders (no network
+    shares or device paths); service manifests may not name network shares, devices or drives on any system.
+  - Jobs that fail under their own cycle limit end without counting against the service.
+  - The testnet contracts are redeployed, so testnet runners register again: list the old registrations with
+    `csr register list-old`, then remove them.
 - **Security fixes from the review of 0.7.0** (release 0.7.1; report in `docs/security-review-2026-12.md`; not an independent audit):
   - Wallet: one pre-signing check verifies every input against its creating transaction before any key signs; exact lock and type per role; fee limits; exact-match cell searches; shared transaction journal.
   - Dashboard: password for every write by default, again for sending, sweep address and updates; login per tab, logout, growing waits, limits for logins, connections and timeouts; the password prompt uses the terminal functions of the system; only the dashboard's own page names are accepted in the URL (CodeQL).
@@ -10,7 +23,7 @@
   - Ping and monitor: one size-limited answer reader, fixed-size rate limit, connection limits, escaped and limited text from the monitor, public IPs only for `add_node`, update download limits.
   - Contracts: see the Contracts entry above.
   - Installers: the Windows installer creates the data folder with its final owner and refuses an untrusted existing one; the installer prefers the RPC from the node's `ckb.toml`.
-  - Additional scan (Claude Security plugin) of the fixed code; confirmed issues fixed:
+  - Additional scan (Claude Security plugin) of the fixed code; confirmed issues fixed or hardened:
     - Installer: checks the signature of the release checksums (`SHA256SUMS.sig`) before installing; a release without it is refused.
     - Installer: stricter handling of discovered paths and addresses (node RPC address and key paths are validated and written as data).
     - Installer and updater: no root file operations through links in service-writable folders; the updater uses a fixed account and size limits.
@@ -20,7 +33,7 @@
     - Runner: failing jobs of one creator no longer lock a service; storage of aborted runs is rolled back; cached data no longer keeps whole transactions in memory.
     - Catalog and `csr-dev`: bounded catalog table and lock data; exact cell searches and locally verified inputs and headers.
   - How CSR is secured (`docs/security-review.md`): no paid, independent audit (open-source project without a budget). Security rests on AI-assisted reviews with two models (this review used Claude; a second review with an OpenAI GPT model is planned, to check the results independently and to complete Pass 7), evidence and regression tests, a public testnet phase of at least four months before the Service Runtime can be unlocked on mainnet, and community review. Later releases that change security-relevant code are reviewed in the same way before they are released. AI review is not complete, and the other layers do not close the gap completely: treat CSR as pre-alpha software and keep the amounts at stake small. An independent audit may follow later through Community Fund DAO funding, once developer adoption and the number of nodes justify it (no timeline).
-  - Not done here: the next monitor protocol version; Pass 7 (installers and update) of the review; Windows tests of the installer and password prompt.
+  - Not done here: Pass 7 (installers and update) of the review; confirmation of the Windows fixes on a real Windows machine; a few Low and Info findings and the Low-rated scan candidates (planned for 0.7.2). What the security tests cover: `docs/security-testing.md`.
   - **Operator note:** check your approved services after the update (`csr service list`); remove old testnet registrations with `csr register list-old`; the contracts need a testnet redeploy before registrations and stake changes work again; every dashboard tab needs its own login.
 - **Contracts** (0.7.1; not deployed yet, `deployments/testnet.json` is unchanged): manifest creation is signed by the manifest publisher; refund and tip outputs must be plain cells; a refund after the expiry needs no signature but must pay the job capacity minus `max_fee_shannons` at the job input's index; job updates keep the lock and the full funding; payloads of at most 65,536 bytes (also in the JS SDK); the registry owner and the stake owner's input need a sighash or multisig lock (`hash_type type`); the config cell's lock is fixed, and its creation and clock increases need a header dep; every new job lock needs a new registry type hash. **Stake consent v2** (`CSR-STAKE-CONSENT-v2`: owner, registry and expiry, at most 30 days after the config clock, error 27): `csr register create` needs `--consent-expiry`, `POST /api/registry/create` needs `consent_expiry_ms`, and `verify-consent` shows the terms. Until the redeploy, new registrations and stake changes on testnet are refused. Before the redeploy, the monitor must add a header dep to its clock updates.
 - **`run-local`** (0.7.1): temporary data root with new keys by default (`--use-real-data` for the real one), manifest files only inside the manifest folder or `--allow-dir` and (Linux) with a single hard link (`build-services.sh` copies cargo's linked outputs), service ID from the running code, refused on mainnet while the lock is on; service approvals are refused on mainnet while the lock is on. The node's P2P key is read only when a proof is due (`csr check --check-key` for the check).

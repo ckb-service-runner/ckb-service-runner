@@ -44,7 +44,10 @@ test('the review report lists every fixed finding with a status, and no open one
 });
 
 test('changelog, version and roadmap', () => {
-  const c = read('CHANGELOG.md').split(/^## Unreleased/m)[1].split(/^## /m)[0];
+  const log = read('CHANGELOG.md');
+  assert.match(log, /^## Unreleased\s*\n\s*## 0\.7\.1 \(\d{4}-\d{2}-\d{2}\)/m);
+  const c = log.split(/^## 0\.7\.1/m)[1].split(/^## /m)[0];
+  assert.match(c, /Upgrade notes/);
   assert.match(c, /Security fixes from the review of 0\.7\.0/);
   assert.match(c, /list-old/);
   assert.match(read('runner', 'Cargo.toml'), /^version = "0\.7\.1"/m);
@@ -55,9 +58,14 @@ test('changelog, version and roadmap', () => {
   const done = (body.match(/^- \[x\]/gm) || []).length;
   const open = body.split('\n').filter((l) => /^- \[ \]/.test(l)).join('\n');
   assert.ok(done >= 55, `${done} items ticked`);
-  assert.match(open, /protocol version/);
-  assert.match(open, /remaining review passes/);
-  assert.match(open, /Publish the review report/);
+  // Release 0.7.1: the open items moved to the 0.7.2 section, in generic words.
+  assert.equal(open, '', 'no open item left in the 0.7.1 hardening section');
+  assert.match(body, /^- \[x\] Publish the review report/m);
+  const next = road.split(/^## Runner release 0\.7\.2[^\n]*$/m)[1];
+  assert.ok(next, 'roadmap section for 0.7.2');
+  const nextOpen = next.split(/^## /m)[0];
+  assert.match(nextOpen, /^- \[ \][^\n]*Low/m);
+  assert.match(nextOpen, /^- \[ \][^\n]*review passes/m);
 });
 
 test('security model links the report', () => {
