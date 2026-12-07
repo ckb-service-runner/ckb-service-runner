@@ -10,6 +10,10 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 - [ ] Low-rated candidates of the Claude Security plugin scan, and the open points found while checking it
 - [ ] Remaining review passes (installers and update), with the second AI-assisted review
 - [ ] Confirm the Windows installer fixes on a real Windows machine
+- [ ] One service account and data folder per network (Linux and Windows), with migration
+- [ ] Refuse a non-loopback dashboard bind unless explicitly allowed
+- [ ] `install.sh` as a signed release asset, with verification steps
+- [ ] Time limit for the update helper
 
 ## Runner release 0.7.1: CrowdCell auto-finalize
 

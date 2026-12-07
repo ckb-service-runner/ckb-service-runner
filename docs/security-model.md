@@ -133,7 +133,12 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
   funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on
   AI-assisted reviews with two models, regression tests, a public testnet phase of at least four months and community
   review; see [docs/security-review.md](security-review.md) for the approach and its limits.
-- Testnet and mainnet services of one machine share one data root (as on Linux).
+- On one machine the testnet and mainnet instances share one service account and one data folder (Linux: user `csr`,
+  `/var/lib/csr`), and that account can read both node keys. A fault in the testnet instance, where third-party
+  services run, could therefore reach the mainnet instance's files. One account and folder per network is planned for
+  0.7.2. Until then, to keep the two fully apart, run the testnet runner on another machine.
+- The dashboard uses plain HTTP. For remote access use an SSH tunnel or an HTTPS reverse proxy; never bind the dashboard
+  directly to a non-loopback address.
 - The monitor is trusted for ranking; CSR cannot verify its ranking.
 - A compromised service account can read the node key for as long as CSR is installed.
 - CSR does not tighten the permissions of the node's own files. A node folder created in the root of a drive (for

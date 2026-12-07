@@ -329,3 +329,10 @@ The 90 Low candidates were not decided; they are planned for 0.7.2.
 Limits: the plugin and these checks read and tested code; they are not a proof of absence of faults. The Windows fixes
 are content-tested only (the tests read the PowerShell and command files) until the owner's Windows VM test. Candidates
 that need the runtime on mainnet were judged on testnet because the mainnet runtime stays locked.
+
+## Independent reading with another AI model
+
+On 6 Dec 2026 a community member ran a targeted reading of `main` (`980429d`) with another AI model and reported five
+points. Three were already fixed in 0.7.1: the release signature check in the Linux installer, the Windows installer
+stopping on permission errors, and size limits in the update helper. Two are planned for 0.7.2: separate accounts per
+network, and refusing a plain-HTTP remote dashboard.
