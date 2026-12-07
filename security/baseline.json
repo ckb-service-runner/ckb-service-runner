@@ -1,8 +1,0 @@
-{
-  "acceptance/aiworker-installer-fixes/fixes.test.mjs": true,
-  "acceptance/aiworker-csr-windows/p1.test.mjs": true,
-  "acceptance/aiworker-csr-windows/p2.test.mjs": true,
-  "acceptance/aiworker-csr-windows/p3.test.mjs": true,
-  "acceptance/windows-installer/ux.test.mjs": true,
-  "acceptance/aiworker-csr-update-check/wiring.test.mjs": true
-}

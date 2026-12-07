@@ -112,5 +112,5 @@ Agent decisions:
 - Leads L8–L11 (stake out point match, DAO deposit data, endpoint check, timestamp trigger): reviewed, NO-ISSUE with the existing tests.
 
 ### Phase 10 (report)
-- Report, checklist and changelog written from `security/scan-verdicts.md`; no code changed. Counts: FIXED 56, DUPLICATE 13, NO-ISSUE 9, KNOWN 3. No REJECTED/DEFERRED rows, so the checklist lists no deferred IDs.
+- Report, checklist and changelog written from the internal verdict list (not published); no code changed. Counts: FIXED 56, DUPLICATE 13, NO-ISSUE 9, KNOWN 3. No REJECTED/DEFERRED rows, so the checklist lists no deferred IDs.
 - CHANGELOG heading is `## Unreleased (0.7.1)` so both the old p14 gate (needs `## Unreleased`) and the new report gate (needs 0.7.1) match.

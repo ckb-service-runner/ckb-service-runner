@@ -265,7 +265,7 @@ The Claude Security plugin (version 0.13.1, effort medium) scanned `dfcee63` on 
 proposed 155 candidates (2 High, 63 Medium, 90 Low by its own rating). Its verification stage could not finish on the
 available plan, so all 155 were **unverified**. The plugin also had no conclusion for the self-updater and the Windows
 installer. The High and Medium candidates (65) and 13 review leads were then checked one by one with tests: a candidate
-counted as real only when a test reproduced it on the unchanged code. The verdicts are in `security/scan-verdicts.md`.
+counted as real only when a test reproduced it on the unchanged code.
 
 | Verdict | Count |
 |---|---|
@@ -342,8 +342,7 @@ where nothing needed a change (`NO-ISSUE`). No row was deferred to 0.7.2. The th
 binaries pinned in the old testnet deployment; the current sources already stop them, and they stay exploitable on the
 live testnet deployment until the redeploy.
 
-The 90 Low candidates were not decided; they wait for 0.7.2 (`security/scan-verdicts.md` notes the Lows that share a
-cause with a fixed row, and open points for the owner).
+The 90 Low candidates were not decided; they wait for 0.7.2.
 
 Limits: the plugin and these checks read and tested code; they are not a proof of absence of faults. The Windows fixes
 are content-tested only (the tests read the PowerShell and command files) until the owner's Windows VM test. Candidates

@@ -1,5 +1,5 @@
-// Scan verification, group 4: Windows installer, uninstaller and launchers. Internal regression tests (see
-// security/scan-verdicts.md). Run: node --test tests/scan/
+// Scan verification, group 4: Windows installer, uninstaller and launchers. Regression tests (see
+// docs/security-testing.md). Run: node --test tests/scan/
 // There is no Windows here: these are content tests. They read the scripts, cut out whole function bodies by brace
 // matching and check what the bodies do and in which order. Each fails on the scripts of the scanned commit.
 import { test } from 'node:test';
