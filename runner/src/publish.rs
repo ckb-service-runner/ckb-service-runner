@@ -95,22 +95,25 @@ async fn plain_cells(rpc: &RpcClient, lock: &Script) -> Result<Vec<Cell>, String
         "script": json::Script::from(lock.clone()),
         "script_type": "lock",
         "script_search_mode": "exact",
+        "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
         "with_data": true,
     });
     let mut out = Vec::new();
     let mut cursor = Value::Null;
+    // The list may stop at the page limit: the publisher needs enough cells, not all of them.
     for _ in 0..400 {
         let r = rpc
             .call("get_cells", json!([key, "asc", "0x40", cursor]))
             .await
             .map_err(|e| rpc_err("get_cells", e))?;
         let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
-        for c in page {
-            let cell = chain::parse_cell(c)?;
-            if cell.is_plain(lock) {
-                out.push(cell);
-            }
-        }
+        let found: Vec<Cell> = page
+            .iter()
+            .filter_map(|c| chain::parse_cell(c).ok())
+            .filter(|c| c.is_plain(lock))
+            .collect();
+        // A block reward that has not matured cannot be spent.
+        out.extend(chain::mature_cells(rpc, found).await?);
         cursor = r["last_cursor"].clone();
         if page.len() < 0x40 || cursor.is_null() {
             break;

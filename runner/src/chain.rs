@@ -148,6 +148,29 @@ pub(crate) fn out_point_from(tx_hash: &str, index: u32) -> Result<OutPoint, Stri
         .build())
 }
 
+/// How cell listings are read. No function may need a complete listing of cells that strangers can create:
+/// pages are small, a page that is too big is read again with fewer cells, a listing stops after `pages`
+/// pages, and a caller that has found what it needs stops earlier.
+#[derive(Clone, Copy, Debug)]
+pub struct ListLimits {
+    /// Cells per request.
+    pub page: u64,
+    /// Pages of a wallet or registry listing.
+    pub pages: usize,
+    /// Pages of the job listing (newest cells first).
+    pub job_pages: usize,
+}
+
+impl Default for ListLimits {
+    fn default() -> ListLimits {
+        ListLimits { page: 64, pages: 320, job_pages: 400 }
+    }
+}
+
+/// The largest data of a job cell that is listed. A job above `JOB_PAYLOAD_MAX` is shown with its reason but
+/// never run; cells beyond this size are not listed at all. A page of such cells is read in smaller pages.
+const JOB_DATA_MAX: usize = 1024 * 1024;
+
 /// A cell as the node's indexer reports it. It is only a claim: before a key signs, `verified_claim` replaces
 /// it by the verified cell.
 #[derive(Clone)]
@@ -157,6 +180,9 @@ pub struct Cell {
     pub lock: Script,
     pub type_: Option<Script>,
     pub data: Vec<u8>,
+    /// Block that created the cell, and the index of the creating transaction in it (0 = block reward).
+    pub block_number: u64,
+    pub tx_index: Option<u64>,
 }
 
 impl Cell {
@@ -204,7 +230,61 @@ pub(crate) fn parse_cell(c: &Value) -> Result<Cell, String> {
             .as_str()
             .map(|d| hex::decode(d.trim_start_matches("0x")).unwrap_or_default())
             .unwrap_or_default(),
+        block_number: hex_u64(&c["block_number"]).unwrap_or(0),
+        tx_index: hex_u64(&c["tx_index"]),
     })
+}
+
+/// A block reward (output of transaction 0 of a block) cannot be spent before this many epochs have passed.
+const CELLBASE_MATURITY_EPOCHS: u64 = 4;
+
+/// Whether a block reward of a block in `block_epoch` (packed `number | index << 24 | length << 40`) can be
+/// spent when the tip is in `tip_epoch`. An epoch without a length is never mature.
+fn cellbase_mature(block_epoch: u64, tip_epoch: u64) -> bool {
+    let parts = |e: u64| (i128::from(e & 0xff_ffff), i128::from((e >> 24) & 0xffff), i128::from(e >> 40));
+    let ((bn, bi, bl), (tn, ti, tl)) = (parts(block_epoch), parts(tip_epoch));
+    if bl == 0 || tl == 0 {
+        return false;
+    }
+    // tip >= block + 4 epochs, as fractions n + i / l.
+    (tn - bn - i128::from(CELLBASE_MATURITY_EPOCHS)) * tl * bl + ti * bl - bi * tl >= 0
+}
+
+/// `cells` without the block rewards that cannot be spent yet (or whose block cannot be read). Other cells
+/// pass: a plain cell is spendable at once.
+pub(crate) async fn mature_cells(rpc: &RpcClient, cells: Vec<Cell>) -> Result<Vec<Cell>, String> {
+    if cells.iter().all(|c| c.tx_index != Some(0)) {
+        return Ok(cells);
+    }
+    let tip = rpc
+        .call("get_tip_header", json!([]))
+        .await
+        .map_err(|e| format!("get_tip_header: {e}"))?;
+    let tip = hex_u64(&tip["epoch"]).ok_or("bad tip epoch")?;
+    let mut known: std::collections::HashMap<u64, bool> = Default::default();
+    let mut out = Vec::new();
+    for c in cells {
+        if c.tx_index != Some(0) {
+            out.push(c);
+            continue;
+        }
+        let ok = match known.get(&c.block_number) {
+            Some(ok) => *ok,
+            None => {
+                let h = rpc
+                    .call("get_header_by_number", json!([format!("0x{:x}", c.block_number)]))
+                    .await
+                    .map_err(|e| format!("get_header_by_number: {e}"))?;
+                let ok = hex_u64(&h["epoch"]).is_some_and(|e| cellbase_mature(e, tip));
+                known.insert(c.block_number, ok);
+                ok
+            }
+        };
+        if ok {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 /// A deployed script: how to reference it and where its code cell (or dep group) is.
@@ -889,6 +969,8 @@ pub struct Chain {
     registry_args: Vec<u8>,
     /// Type script of the monitor config cell (`csr-config-type` since v3).
     config_type: Script,
+    /// How cell listings are paged.
+    limits: ListLimits,
     /// The deployment is contracts v3 (`csr-config-type`, Registry v3, `CSR-ATTEST-v2`).
     v3: bool,
     /// `ranking.public_endpoint`, written into the registry cell.
@@ -929,6 +1011,19 @@ impl SpenderSearch {
     pub fn has_more(&self) -> bool {
         !self.cursor.is_null()
     }
+}
+
+/// One `get_cells` answer.
+struct Page {
+    objects: Vec<Value>,
+    cursor: Value,
+    end: bool,
+}
+
+/// Wallet cells read; `complete` is false when the listing stopped before its end.
+struct Listing {
+    cells: Vec<Cell>,
+    complete: bool,
 }
 
 pub struct TipInfo {
@@ -1020,6 +1115,7 @@ impl Chain {
             service_key: None,
             service_pubkey: pk,
             db: None,
+            limits: ListLimits::default(),
         })
     }
 
@@ -1085,77 +1181,165 @@ impl Chain {
         })
     }
 
-    /// All live cells matching the search key (at most 320 pages of 64).
-    async fn get_cells(&self, key: Value) -> Result<Vec<Cell>, String> {
+    /// Another page size or page count, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_list_limits(mut self, limits: ListLimits) -> Chain {
+        self.limits = limits;
+        self
+    }
+
+    /// One `get_cells` page. An answer over the RPC limit is requested again with half the cells; a single
+    /// cell that is still too big is skipped (its data is not asked for, and the cell is not returned).
+    async fn get_page(
+        &self,
+        key: &Value,
+        order: &str,
+        limit: &mut u64,
+        cursor: &Value,
+    ) -> Result<Page, String> {
+        let too_big = |e: &Failure| e.text.contains("larger than the limit");
+        loop {
+            let asked = *limit;
+            match self.call("get_cells", json!([key, order, format!("0x{asked:x}"), cursor])).await {
+                Ok(r) => {
+                    let objects = r["objects"].as_array().ok_or("get_cells: no objects")?.clone();
+                    let cursor = r["last_cursor"].clone();
+                    let end = (objects.len() as u64) < asked || cursor.is_null();
+                    return Ok(Page { objects, cursor, end });
+                }
+                Err(e) if too_big(&e) && asked > 1 => *limit = asked / 2,
+                Err(e) if too_big(&e) => {
+                    let mut k = key.clone();
+                    k["with_data"] = json!(false);
+                    let r = self.call("get_cells", json!([k, order, "0x1", cursor])).await?;
+                    let n = r["objects"].as_array().ok_or("get_cells: no objects")?.len();
+                    let cursor = r["last_cursor"].clone();
+                    tracing::warn!("a cell that is too big to read was skipped");
+                    return Ok(Page { objects: vec![], end: n < 1 || cursor.is_null(), cursor });
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Live cells matching the search key, at most `pages` pages. `complete` is false when the cursor had not
+    /// ended by then. Cells that cannot be parsed are dropped.
+    async fn list_cells(
+        &self,
+        key: Value,
+        order: &str,
+        pages: usize,
+    ) -> Result<(Vec<Cell>, bool), String> {
         self.wait_indexer().await?;
         let mut cells = Vec::new();
         let mut cursor = Value::Null;
-        for _ in 0..320 {
-            let r = self
-                .call("get_cells", json!([key, "asc", "0x40", cursor]))
-                .await?;
-            let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
-            for c in page {
-                cells.push(parse_cell(c)?);
-            }
-            cursor = r["last_cursor"].clone();
-            if page.len() < 0x40 || cursor.is_null() {
-                return Ok(cells);
+        let mut limit = self.limits.page;
+        for _ in 0..pages {
+            let page = self.get_page(&key, order, &mut limit, &cursor).await?;
+            cells.extend(page.objects.iter().filter_map(|c| parse_cell(c).ok()));
+            cursor = page.cursor;
+            if page.end {
+                return Ok((cells, true));
             }
         }
-        Err("get_cells: more than 320 pages of cells, the list would be incomplete".into())
+        Ok((cells, false))
     }
 
-    /// Cells without type script and data under exactly this lock; any other cell in the answer is dropped.
-    async fn plain_cells(&self, lock: &Script) -> Result<Vec<Cell>, String> {
-        let mut cells = self
-            .get_cells(json!({
-                "script": json::Script::from(lock.clone()),
-                "script_type": "lock",
-                "script_search_mode": "exact",
-                "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
-            }))
-            .await?;
-        cells.retain(|c| c.is_plain(lock));
-        Ok(cells)
+    /// Spendable cells without type script and data under exactly this lock, oldest first; any other cell in
+    /// the answer is dropped, and so is a block reward that has not matured. With `enough = (need, taken)` the
+    /// listing stops as soon as the cells not in `taken` add up to `need`; otherwise, or when that never
+    /// happens, after `pages` pages (`complete` = false).
+    async fn plain_cells(
+        &self,
+        lock: &Script,
+        enough: Option<(u64, &std::collections::HashMap<String, String>)>,
+    ) -> Result<Listing, String> {
+        self.wait_indexer().await?;
+        let key = json!({
+            "script": json::Script::from(lock.clone()),
+            "script_type": "lock",
+            "script_search_mode": "exact",
+            "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
+        });
+        let mut cells: Vec<Cell> = Vec::new();
+        let mut free = 0u64;
+        let mut cursor = Value::Null;
+        let mut limit = self.limits.page;
+        for _ in 0..self.limits.pages {
+            let page = self.get_page(&key, "asc", &mut limit, &cursor).await?;
+            let found: Vec<Cell> = page
+                .objects
+                .iter()
+                .filter_map(|c| parse_cell(c).ok())
+                .filter(|c| c.is_plain(lock))
+                .collect();
+            for c in mature_cells(&self.rpc, found).await? {
+                if let Some((_, taken)) = enough {
+                    if !taken.contains_key(&out_point_str(&c.out_point)) {
+                        free = free.saturating_add(c.capacity);
+                    }
+                }
+                cells.push(c);
+            }
+            cursor = page.cursor;
+            if page.end {
+                return Ok(Listing { cells, complete: true });
+            }
+            if enough.is_some_and(|(need, _)| free >= need) {
+                return Ok(Listing { cells, complete: false });
+            }
+        }
+        Ok(Listing { cells, complete: false })
     }
 
-    /// Cells with exactly this type script; any other cell in the answer is dropped.
-    async fn cells_of_type(&self, type_: &Script) -> Result<Vec<Cell>, String> {
-        let mut cells = self
-            .get_cells(json!({
-                "script": json::Script::from(type_.clone()),
-                "script_type": "type",
-                "script_search_mode": "exact",
-            }))
-            .await?;
+    /// Cells with exactly this type script (at most `pages` pages); any other cell in the answer is dropped.
+    /// `filter` is an indexer filter that only makes the node answer less; the cells are checked here.
+    async fn cells_of_type(
+        &self,
+        type_: &Script,
+        filter: Option<Value>,
+        pages: usize,
+    ) -> Result<(Vec<Cell>, bool), String> {
+        let mut key = json!({
+            "script": json::Script::from(type_.clone()),
+            "script_type": "type",
+            "script_search_mode": "exact",
+        });
+        if let Some(f) = filter {
+            key["filter"] = f;
+        }
+        let (mut cells, complete) = self.list_cells(key, "asc", pages).await?;
         cells.retain(|c| c.type_.as_ref() == Some(type_));
-        Ok(cells)
+        Ok((cells, complete))
     }
 
-    pub async fn runner_cells(&self) -> Result<Vec<Cell>, String> {
-        self.plain_cells(&self.runner_lock).await
+    /// The wallet cells that can be spent now, from the start of the listing (see `plain_cells`).
+    async fn wallet_listing(&self) -> Result<Listing, String> {
+        self.plain_cells(&self.runner_lock, None).await
     }
 
     pub async fn runner_cell_status(&self) -> Result<Value, String> {
-        let cells = self.runner_cells().await?;
+        let Listing { cells, complete } = self.wallet_listing().await?;
         let total = sum_capacity(cells.iter().map(|c| c.capacity))?;
         Ok(json!({
             "found": !cells.is_empty(),
             "outpoint": cells.first().map(|c| out_point_str(&c.out_point)),
             "capacity_shannons": total,
+            // When the cell list was cut off the total is a lower bound.
+            "incomplete": !complete,
             "runner_address": self.runner_address(),
         }))
     }
 
-    /// Capacity of the runner wallet: the sum of all plain runner-lock cells.
+    /// Capacity of the runner wallet: the sum of the plain runner-lock cells that can be spent, as far as the
+    /// listing goes (a lower bound if it was cut off).
     pub async fn wallet_capacity(&self) -> Result<u64, String> {
-        sum_capacity(self.runner_cells().await?.iter().map(|c| c.capacity))
+        sum_capacity(self.wallet_listing().await?.cells.iter().map(|c| c.capacity))
     }
 
     /// The part of the wallet that no transaction in the journal uses.
     pub async fn spendable_capacity(&self) -> Result<u64, String> {
-        let cells = self.runner_cells().await?;
+        let cells = self.wallet_listing().await?.cells;
         let taken = self.reserved()?;
         let free = cells.iter().filter(|c| !taken.contains_key(&out_point_str(&c.out_point)));
         sum_capacity(free.map(|c| c.capacity))
@@ -1215,12 +1399,16 @@ impl Chain {
         // Again if another process takes one of the cells before they are chosen.
         for _ in 0..WALLET_TRIES {
             let taken = self.reserved()?;
-            let mut free = self.runner_cells().await?;
+            // Stops at the first page that has enough: stranger cells further on do not matter.
+            let Listing { cells: mut free, complete } = self.plain_cells(&self.runner_lock, Some((need, &taken))).await?;
             let total = sum_capacity(free.iter().map(|c| c.capacity))?;
             free.retain(|c| !taken.contains_key(&out_point_str(&c.out_point)));
             let free_total = sum_capacity(free.iter().map(|c| c.capacity))?;
             if free.is_empty() || free_total < need {
-                let short = self.wallet_short(free_total, need.max(change_min));
+                let mut short = self.wallet_short(free_total, need.max(change_min));
+                if !complete {
+                    short.push_str(" (only the first cells of the wallet were read)");
+                }
                 return Err(match total.saturating_sub(free_total) {
                     0 => short,
                     used => format!(
@@ -1391,31 +1579,42 @@ impl Chain {
         hex_u64(&n).ok_or_else(|| "bad tip number".into())
     }
 
-    /// Live cells with this deployment's job lock, restricted to the job type.
-    /// Reads up to 200 pages; `complete` is false when the cursor had not ended by then.
+    /// Live cells with this deployment's job lock, restricted to the job type, newest first. The node is
+    /// asked only for cells with the job type and a size a job can have, so cells that strangers put under
+    /// the job lock without a job (or with huge data) do not come back, and jobs that are created later are
+    /// always among the first cells read. At most `job_pages` pages; `complete` is false when the cursor had
+    /// not ended by then.
     pub async fn job_cells(&self) -> Result<JobCells, String> {
         self.wait_indexer().await?;
         let lock = self.job_lock_script();
+        let type_prefix = Script::new_builder()
+            .code_hash(self.job_type.code_hash.pack())
+            .hash_type(packed::Byte::new(self.job_type.hash_type as u8))
+            .build();
         let key = json!({
             "script": json::Script::from(lock.clone()),
             "script_type": "lock",
             "script_search_mode": "exact",
+            "filter": {
+                "script": json::Script::from(type_prefix),
+                "output_data_len_range": ["0x0", format!("0x{:x}", JOB_DATA_MAX + 1)],
+            },
             "with_data": true,
         });
         let mut out = Vec::new();
         let mut cursor = Value::Null;
+        let mut limit = self.limits.page;
         let mut complete = false;
-        for _ in 0..3200 {
-            let r = self
-                .call("get_cells", json!([key, "asc", "0x40", cursor]))
-                .await?;
-            let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
-            for c in page {
+        for _ in 0..self.limits.job_pages {
+            let page = self.get_page(&key, "desc", &mut limit, &cursor).await?;
+            for c in &page.objects {
+                // The node's answer is checked again: it may not apply the filter.
                 let Some(t) = c["output"]["type"].as_object() else {
                     continue;
                 };
-                let ty: json::Script =
-                    serde_json::from_value(Value::Object(t.clone())).map_err(|e| e.to_string())?;
+                let Ok(ty) = serde_json::from_value::<json::Script>(Value::Object(t.clone())) else {
+                    continue;
+                };
                 let ty: Script = ty.into();
                 let args = ty.args().raw_data();
                 if ty.code_hash() != self.job_type.code_hash.pack()
@@ -1424,26 +1623,31 @@ impl Chain {
                 {
                     continue;
                 }
-                let cell = parse_cell(c)?;
-                if cell.lock != lock {
+                let Ok(cell) = parse_cell(c) else {
+                    continue;
+                };
+                if cell.lock != lock || cell.data.len() > JOB_DATA_MAX {
                     continue;
                 }
                 out.push(RawJob {
                     outpoint: out_point_str(&cell.out_point),
                     service_code_hash: hx(&args),
                     capacity: cell.capacity,
-                    block: hex_u64(&c["block_number"]).unwrap_or(0),
+                    block: cell.block_number,
                     data: cell.data,
                 });
             }
-            cursor = r["last_cursor"].clone();
-            if page.len() < 0x40 || cursor.is_null() {
+            cursor = page.cursor;
+            if page.end {
                 complete = true;
                 break;
             }
         }
         if !complete && !JOB_LIST_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::warn!("job discovery: more than 200 pages of job cells, the list is incomplete");
+            tracing::warn!(
+                "job discovery: more than {} pages of job cells, only the newest were read",
+                self.limits.job_pages
+            );
         }
         Ok(JobCells { jobs: out, complete })
     }
@@ -1458,7 +1662,7 @@ impl Chain {
 
     /// The monitor config cell (found by its type script, `csr-config-type` since v3) and its `clock_ms`.
     async fn config_cell(&self) -> Result<(Cell, u64), String> {
-        let cells = self.cells_of_type(&self.config_type).await?;
+        let (cells, _) = self.cells_of_type(&self.config_type, None, 4).await?;
         let cell = cells
             .into_iter()
             .next()
@@ -1472,15 +1676,24 @@ impl Chain {
 
     /// Registry cells of this service key; the one with the latest attestation wins (audit F8).
     async fn registry_cell(&self) -> Result<Option<(Cell, RegistryData)>, String> {
-        let cells = self.cells_of_type(&self.registry_type()).await?;
+        // Only the cells that hold this runner's key are asked for. A node that ignores the filter returns
+        // other cells too; they are dropped below, and a cut-off listing is not a failure if the cell was found.
+        let filter = json!({"output_data": hx(&self.service_pubkey), "output_data_filter_mode": "partial"});
+        let (cells, complete) = self
+            .cells_of_type(&self.registry_type(), Some(filter), self.limits.pages)
+            .await?;
         let mine = &self.service_pubkey;
-        Ok(cells
+        let found = cells
             .into_iter()
             .filter_map(|c| {
                 let r = parse_registry_data(&c.data)?;
                 (r.service_pubkey == *mine).then_some((c, r))
             })
-            .max_by_key(|(_, r)| r.expiry_ms))
+            .max_by_key(|(_, r)| r.expiry_ms);
+        if found.is_none() && !complete {
+            return Err("the registry list was cut off before this runner's registration was found".into());
+        }
+        Ok(found)
     }
 
     /// The registration's stake now: `deposited` (stake rules 2–3 hold), `withdrawn` (the cell is dead)
@@ -1894,7 +2107,8 @@ impl Chain {
         let me = self.runner_lock_hash();
         let mut found = Vec::new();
         for registry in known_registry_types().filter(|r| *r != current) {
-            for c in self.cells_of_type(&registry).await? {
+            // Read only; a list cut off at the page limit shows what was read.
+            for c in self.cells_of_type(&registry, None, self.limits.pages).await?.0 {
                 let lock = script_ref(&c.lock);
                 let args = &lock.args;
                 if !KNOWN_DUAL_LOCKS.iter().any(|k| k.0 == lock.code_hash)
@@ -2030,8 +2244,8 @@ impl Chain {
 
     /// The first wallet cell, verified, that no transaction in the journal uses.
     async fn free_wallet_cell(&self) -> Result<presign::VerifiedCell, String> {
-        let cells = self.runner_cells().await?;
         let taken = self.reserved()?;
+        let cells = self.plain_cells(&self.runner_lock, Some((1, &taken))).await?.cells;
         let free = |c: &Cell| !taken.contains_key(&out_point_str(&c.out_point));
         let runner = match cells.iter().find(|c| free(c)) {
             Some(c) => c.clone(),
@@ -3302,6 +3516,7 @@ mod tests {
             service_key: Some(key),
             service_pubkey: pk,
             db: None,
+            limits: ListLimits::default(),
         }
     }
 
@@ -3705,6 +3920,210 @@ mod tests {
     fn wallet_cell_occupies_61_ckb() {
         let l = sighash_lock(&[0; 20]);
         assert_eq!(occupied(&l, None, 0), 61 * CKB);
+    }
+
+    // ---- scan group 6: listings of cells that strangers can create, and wallet inputs ----
+
+    fn small_lists() -> ListLimits {
+        ListLimits { page: 4, pages: 3, job_pages: 2 }
+    }
+
+    /// A cell under the job lock that is no job: no type script, `bytes` of data.
+    fn flood_under_job_lock(r: &crate::testnode::Rig, n: usize, bytes: usize) {
+        let o = crate::testnode::output(300 * CKB, &r.job_output(1).lock(), None);
+        let mut w = r.w.lock().unwrap();
+        for i in 0..n {
+            let mut data = vec![7u8; bytes];
+            data.extend((i as u32).to_le_bytes());
+            w.add(o.clone(), &data);
+        }
+    }
+
+    fn a_job(r: &crate::testnode::Rig) -> String {
+        let refund = sighash_lock(&[7u8; 20]);
+        let data = crate::testnode::job_data(CKB, CKB, 1000, 5000, &refund, 1);
+        r.add_job(500 * CKB, &data, &refund)
+    }
+
+    #[tokio::test]
+    async fn scan_c10_large_untyped_cells_do_not_stop_job_discovery() {
+        for ignore_filter in [false, true] {
+            let r = crate::testnode::rig().await;
+            // Cells of 9000 bytes: a page of four is over the answer limit of this node.
+            flood_under_job_lock(&r, 12, 9000);
+            let job = a_job(&r);
+            {
+                let mut w = r.w.lock().unwrap();
+                w.answer_limit = Some(30_000);
+                w.ignore_filter = ignore_filter;
+            }
+            let c = r.chain().await.with_list_limits(ListLimits { page: 4, pages: 3, job_pages: 20 });
+            let jobs = c.job_cells().await.unwrap().jobs;
+            assert_eq!(jobs.iter().map(|j| &j.outpoint).collect::<Vec<_>>(), [&job], "{ignore_filter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_c55_old_cells_under_the_job_lock_do_not_hide_new_jobs() {
+        for ignore_filter in [false, true] {
+            let r = crate::testnode::rig().await;
+            // Far more old cells than the listing reads (2 pages of 4); the job is newer than all of them.
+            flood_under_job_lock(&r, 30, 0);
+            let job = a_job(&r);
+            r.w.lock().unwrap().ignore_filter = ignore_filter;
+            let c = r.chain().await.with_list_limits(small_lists());
+            let jobs = c.job_cells().await.unwrap();
+            assert_eq!(jobs.jobs.iter().map(|j| &j.outpoint).collect::<Vec<_>>(), [&job], "{ignore_filter}");
+            // With a node that ignores the filter the listing is cut off, which the keeper is told.
+            assert_eq!(jobs.complete, !ignore_filter);
+        }
+    }
+
+    /// A registration of another runner.
+    fn other_registration(r: &crate::testnode::Rig, i: u8, endpoint: &str) -> Vec<u8> {
+        let mut reg = r.registration();
+        reg.service_pubkey = [i; 33];
+        reg.endpoint = endpoint.into();
+        reg.encode()
+    }
+
+    #[tokio::test]
+    async fn scan_c59_many_registry_cells_do_not_stop_the_registration_lookup() {
+        for ignore_filter in [false, true] {
+            let r = crate::testnode::rig().await;
+            let mine = r.add_registration(&r.registration());
+            {
+                let owner = hx(r.runner_lock.calc_script_hash().as_slice());
+                let o = crate::testnode::output(
+                    500 * CKB,
+                    &crate::testnode::deployed("dual_lock", &owner),
+                    Some(&crate::testnode::registry_type()),
+                );
+                let mut w = r.w.lock().unwrap();
+                // More cells than the 320 pages of 64 that a complete listing used to allow.
+                for i in 0..20_500u32 {
+                    let data = other_registration(&r, 10 + (i % 200) as u8, "");
+                    w.list(&format!("0x{:064x}", i + 1), 0, &o, &data);
+                }
+                w.ignore_filter = ignore_filter;
+            }
+            let c = r.chain().await;
+            let (cell, _) = c.registry_cell().await.unwrap().expect("own registration found");
+            assert_eq!(out_point_str(&cell.out_point), mine, "{ignore_filter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_c63_large_registry_cells_do_not_stop_the_registration_lookup() {
+        for ignore_filter in [false, true] {
+            let r = crate::testnode::rig().await;
+            let mine = r.add_registration(&r.registration());
+            {
+                let owner = hx(r.runner_lock.calc_script_hash().as_slice());
+                let o = crate::testnode::output(
+                    500 * CKB,
+                    &crate::testnode::deployed("dual_lock", &owner),
+                    Some(&crate::testnode::registry_type()),
+                );
+                let mut w = r.w.lock().unwrap();
+                let big = "x".repeat(9000);
+                for i in 0..6u8 {
+                    w.add(o.clone(), &other_registration(&r, 10 + i, &big));
+                }
+                w.answer_limit = Some(30_000);
+                w.ignore_filter = ignore_filter;
+            }
+            let c = r.chain().await.with_list_limits(ListLimits { page: 4, pages: 10, job_pages: 2 });
+            let (cell, _) = c.registry_cell().await.unwrap().expect("own registration found");
+            assert_eq!(out_point_str(&cell.out_point), mine, "{ignore_filter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_c29_many_small_wallet_cells_do_not_disable_the_wallet() {
+        let r = crate::testnode::rig().await;
+        r.add_registration(&r.registration());
+        // 30 minimal cells; the wallet reads 3 pages of 4 and needs only what it spends.
+        for _ in 0..30 {
+            r.add_wallet(61 * CKB);
+        }
+        let c = r.chain().await.with_list_limits(small_lists());
+        assert_eq!(c.wallet_capacity().await.unwrap(), 12 * 61 * CKB);
+        assert_eq!(c.runner_cell_status().await.unwrap()["incomplete"], true);
+        c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+        assert_eq!(r.sent().len(), 1);
+        c.run_context().await.expect("settlement can still pick a wallet cell");
+    }
+
+    #[tokio::test]
+    async fn scan_c29_wallet_listing_stops_when_enough_cells_are_found() {
+        let r = crate::testnode::rig().await;
+        for _ in 0..30 {
+            r.add_wallet(500 * CKB);
+        }
+        let c = r.chain().await.with_list_limits(ListLimits { page: 4, pages: 50, job_pages: 2 });
+        let before = r.w.lock().unwrap().calls.get("get_cells").copied().unwrap_or(0);
+        c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+        let used = r.w.lock().unwrap().calls["get_cells"] - before;
+        assert!(used <= 2, "{used} get_cells requests");
+    }
+
+    #[test]
+    fn scan_c18_cellbase_maturity_is_four_epochs() {
+        let e = |n: u64, i: u64, l: u64| n | i << 24 | l << 40;
+        assert!(!cellbase_mature(e(10, 0, 1800), e(13, 1799, 1800)));
+        assert!(cellbase_mature(e(10, 0, 1800), e(14, 0, 1800)));
+        assert!(!cellbase_mature(e(10, 900, 1800), e(14, 0, 1800)));
+        assert!(cellbase_mature(e(10, 900, 1800), e(14, 900, 1800)));
+        assert!(!cellbase_mature(e(10, 0, 0), e(40, 0, 1800)), "no length: never mature");
+    }
+
+    /// Makes the listed cell `op` the output of the block reward of block 5, in epoch 10.
+    fn make_block_reward(r: &crate::testnode::Rig, op: &str) {
+        let mut w = r.w.lock().unwrap();
+        let c = w.listed(op);
+        c["tx_index"] = json!("0x0");
+        c["block_number"] = json!("0x5");
+        w.block_epochs.insert(5, 10 | 1800 << 40);
+    }
+
+    #[tokio::test]
+    async fn scan_c18_immature_block_reward_is_not_a_wallet_input() {
+        let r = crate::testnode::rig().await;
+        r.add_registration(&r.registration());
+        // The reward is the oldest cell, as in the attack: the wallet starts with it.
+        let reward = r.add_wallet(500 * CKB);
+        let own = r.add_wallet(5000 * CKB);
+        make_block_reward(&r, &reward);
+        // Epoch 13 of the tip: 3 epochs after the reward's block.
+        r.w.lock().unwrap().tip_epoch = 13 | 1800 << 40;
+        let c = r.chain().await;
+        assert_eq!(c.wallet_capacity().await.unwrap(), 5000 * CKB);
+        let ctx = c.run_context().await.unwrap();
+        assert_eq!(out_point_str(ctx.runner.out_point()), own);
+        c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+        let tx = r.sent()[0].clone();
+        let inputs: Vec<String> = tx["inputs"].as_array().unwrap().iter()
+            .map(|i| format!("{}:0", i["previous_output"]["tx_hash"].as_str().unwrap()))
+            .collect();
+        assert_eq!(inputs, [own]);
+    }
+
+    #[tokio::test]
+    async fn scan_c34_one_immature_block_reward_does_not_block_the_wallet() {
+        let r = crate::testnode::rig().await;
+        // Only the reward is there: nothing can be spent, and the message says so.
+        let reward = r.add_wallet(500 * CKB);
+        make_block_reward(&r, &reward);
+        r.w.lock().unwrap().tip_epoch = 13 | 1800 << 40;
+        let c = r.chain().await;
+        assert!(c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.is_err());
+        assert!(r.sent().is_empty());
+        // Four epochs later it is an ordinary cell.
+        r.w.lock().unwrap().tip_epoch = 14 | 1800 << 40;
+        assert_eq!(c.wallet_capacity().await.unwrap(), 500 * CKB);
+        c.wallet_send(journal::SEND, sighash_lock(&[9u8; 20]), 100 * CKB).await.unwrap();
+        assert_eq!(r.sent().len(), 1);
     }
 }
 

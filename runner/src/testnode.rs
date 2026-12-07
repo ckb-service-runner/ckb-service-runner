@@ -213,6 +213,14 @@ pub struct World {
     pub instead: Option<Box<dyn Fn(&str, usize) -> Option<Value> + Send>>,
     /// Main chain block hashes that differ from `block_hash`.
     pub blocks: HashMap<u64, String>,
+    /// A `get_cells` answer with more serialized bytes than this fails like an answer over the client limit.
+    pub answer_limit: Option<usize>,
+    /// A node that does not apply `filter` of a search key.
+    pub ignore_filter: bool,
+    /// The packed epoch of the tip header.
+    pub tip_epoch: u64,
+    /// The packed epoch of block `n` for `get_header_by_number` (the tip's epoch if absent).
+    pub block_epochs: HashMap<u64, u64>,
 }
 
 /// The default hash of block `n`.
@@ -242,6 +250,10 @@ impl World {
             tx_calls: HashMap::new(),
             instead: None,
             blocks: HashMap::new(),
+            answer_limit: None,
+            ignore_filter: false,
+            tip_epoch: 0x7080018000001,
+            block_epochs: HashMap::new(),
         }
     }
 
@@ -354,7 +366,7 @@ impl World {
         let o = ckb_jsonrpc_types::CellOutput::from(o.clone());
         self.cells.push(json!({
             "out_point": {"tx_hash": hash, "index": format!("0x{index:x}")},
-            "output": o, "output_data": hx(data), "block_number": "0x1",
+            "output": o, "output_data": hx(data), "block_number": "0x1", "tx_index": "0x1",
         }));
         format!("{hash}:{index}")
     }
@@ -376,14 +388,38 @@ impl World {
         let field = key["script_type"].as_str().unwrap();
         let want = &key["script"];
         let exact = key["script_search_mode"] == "exact" && !self.ignore_search_mode;
-        let plain = !key["filter"].is_null();
+        let f = &key["filter"];
+        let number = crate::node::rpc::hex_u64;
+        let in_range = |r: &Value, n: u64| {
+            r.is_null() || (n >= number(&r[0]).unwrap() && n < number(&r[1]).unwrap())
+        };
+        let filtered = |c: &&Value| {
+            if self.ignore_filter {
+                return true;
+            }
+            let data = c["output_data"].as_str().unwrap_or("0x");
+            let ty = &c["output"]["type"];
+            // Size of the molecule `Script`: 4 + 3 * 4 + 32 + 1 + 4 + args.
+            let tlen = if ty.is_null() { 0 } else { 53 + (ty["args"].as_str().unwrap().len() as u64 - 2) / 2 };
+            let by_type = f["script"].is_null()
+                || (!ty.is_null()
+                    && ty["code_hash"] == f["script"]["code_hash"]
+                    && ty["hash_type"] == f["script"]["hash_type"]
+                    && ty["args"].as_str().unwrap().starts_with(f["script"]["args"].as_str().unwrap()));
+            let by_data = f["output_data"].is_null()
+                || data.contains(f["output_data"].as_str().unwrap().trim_start_matches("0x"));
+            in_range(&f["script_len_range"], tlen)
+                && in_range(&f["output_data_len_range"], (data.len() as u64 - 2) / 2)
+                && by_type
+                && by_data
+        };
         let fits = |c: &&Value| {
             let s = &c["output"][field];
             let (have, args) = (s["args"].as_str().unwrap_or(""), want["args"].as_str().unwrap());
             s["code_hash"] == want["code_hash"]
                 && s["hash_type"] == want["hash_type"]
                 && if exact { have == args } else { have.starts_with(args) }
-                && (!plain || c["output"]["type"].is_null() && c["output_data"] == "0x")
+                && filtered(c)
         };
         self.cells.iter().filter(fits).cloned().collect()
     }
@@ -401,7 +437,7 @@ impl World {
         Ok(match m {
             "get_blockchain_info" => json!({"chain": self.chain, "is_initial_block_download": self.ibd}),
             "get_tip_header" => json!({"number": hex(self.tip), "hash": hx([0xab; 32]),
-                                       "epoch": "0x7080018000001", "timestamp": hex(crate::node::r2::now_ms())}),
+                                       "epoch": hex(self.tip_epoch), "timestamp": hex(crate::node::r2::now_ms())}),
             "get_tip_block_number" => hex(self.tip),
             "get_block_hash" => match crate::node::rpc::hex_u64(&p[0]).unwrap() {
                 0 if crate::node::r2::expected_genesis(&self.chain).is_some() => {
@@ -429,9 +465,26 @@ impl World {
                 // The cursor is the number of cells already returned.
                 let number = crate::node::rpc::hex_u64;
                 let (limit, from) = (number(&p[2]).unwrap(), number(&p[3]).unwrap_or(0));
-                let all = self.search(&p[0]).into_iter();
-                let page: Vec<Value> = all.skip(from as usize).take(limit as usize).collect();
-                json!({"last_cursor": hex(from + page.len() as u64), "objects": page})
+                let mut all = self.search(&p[0]);
+                if p[1] == "desc" {
+                    all.reverse();
+                }
+                let mut page: Vec<Value> = all.into_iter().skip(from as usize).take(limit as usize).collect();
+                if p[0]["with_data"] == false {
+                    for c in &mut page {
+                        c.as_object_mut().unwrap().remove("output_data");
+                    }
+                }
+                let answer = json!({"last_cursor": hex(from + page.len() as u64), "objects": page});
+                if self.answer_limit.is_some_and(|n| answer.to_string().len() > n) {
+                    return Err("answer is larger than the limit of the mock node".into());
+                }
+                answer
+            }
+            "get_header_by_number" => {
+                let n = crate::node::rpc::hex_u64(&p[0]).unwrap();
+                let epoch = self.block_epochs.get(&n).copied().unwrap_or(self.tip_epoch);
+                json!({"number": hex(n), "epoch": hex(epoch)})
             }
             "get_live_cell" => {
                 self.data_calls += usize::from(p[1] == true);
