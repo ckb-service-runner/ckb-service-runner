@@ -262,8 +262,9 @@ fn config_type_with(code_hash: &[u8], args: &[u8]) -> Script {
         .build()
 }
 
-/// Deploys a binary as a code cell of the funder; returns `(data hash, tx hash)`.
-fn deploy_code(ctx: &Ctx, bin: Vec<u8>) -> Result<(String, String), String> {
+/// Deploys a binary as a code cell of the funder; returns `(data hash, tx hash)`. `step` names the
+/// transaction in the progress lines on stderr.
+fn deploy_code(ctx: &Ctx, step: &str, bin: Vec<u8>) -> Result<(String, String), String> {
     let lock = ctx.funder.lock();
     let cap = occupied(&lock, &None, bin.len()) * CKB;
     let code_hash = h(data_hash(&bin));
@@ -278,7 +279,10 @@ fn deploy_code(ctx: &Ctx, bin: Vec<u8>) -> Result<(String, String), String> {
         }],
         vec![],
     )?;
-    Ok((code_hash, ctx.chain.send_and_wait(&tx)?))
+    let tx_hash = ctx
+        .chain
+        .send_and_wait_reporting(&tx, step, 0, &mut std::io::stderr())?;
+    Ok((code_hash, tx_hash))
 }
 
 /// `scripts.anyone_can_pay`: the vendored binary as a code cell on the devnet, the public
@@ -298,7 +302,7 @@ fn deploy_acp(ctx: &Ctx, acp: &Path) -> Result<Value, String> {
             acp.display()
         ));
     }
-    let (code_hash, tx_hash) = deploy_code(ctx, bin)?;
+    let (code_hash, tx_hash) = deploy_code(ctx, "code cell anyone-can-pay", bin)?;
     Ok(json!({
         "code_hash": code_hash, "hash_type": "data1", "tx_hash": tx_hash, "index": 0, "dep_type": "code",
     }))
@@ -387,7 +391,8 @@ fn deploy(
                 }
             }
         }
-        let (code_hash, tx_hash) = deploy_code(ctx, bin)?;
+        let file = CONTRACTS.iter().find(|(n, _)| *n == name).expect("listed").1;
+        let (code_hash, tx_hash) = deploy_code(ctx, &format!("code cell {file}"), bin)?;
         hashes.insert(name, code_hash.clone());
         scripts.insert(
             name.into(),
@@ -435,7 +440,8 @@ fn deploy(
                 .and_then(|o| o.type_().to_opt())
                 .ok_or("config cell has no type")?;
             let config_type_hash = type_script.calc_script_hash();
-            let tx_hash = chain.send_and_wait(&tx)?;
+            let tx_hash =
+                chain.send_and_wait_reporting(&tx, "config cell", 0, &mut std::io::stderr())?;
             (
                 json!({
                     "type_hash": h(config_type_hash.as_slice()),

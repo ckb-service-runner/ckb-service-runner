@@ -447,12 +447,42 @@ impl Chain {
     /// Sends and waits until committed (devnet: mines blocks meanwhile).
     pub fn send_and_wait(&self, tx: &TransactionView) -> Result<String, String> {
         let hash = self.send(tx)?;
+        self.wait_committed(&hash)?;
+        Ok(hash)
+    }
+
+    /// Like `send_and_wait`, and writes one progress line to `w` right after the transaction is sent and one
+    /// when it is committed: the step, the tx hash, the out point of output `index` and its capacity. After a
+    /// stop, the "sent" lines name the transactions that may be on chain without a deployments file.
+    pub fn send_and_wait_reporting(
+        &self,
+        tx: &TransactionView,
+        step: &str,
+        index: u32,
+        w: &mut dyn std::io::Write,
+    ) -> Result<String, String> {
+        let capacity = tx
+            .output(index as usize)
+            .map(|o| Unpack::<u64>::unpack(&o.capacity()))
+            .ok_or_else(|| format!("{step}: the transaction has no output {index}"))?;
+        let hash = self.send(tx)?;
+        let line = |state: &str| progress_line(state, step, &hash, index, capacity);
+        // Progress output must never stop a deployment that is under way.
+        let _ = writeln!(w, "{}", line("sent"));
+        let _ = w.flush();
+        self.wait_committed(&hash)?;
+        let _ = writeln!(w, "{}", line("committed"));
+        let _ = w.flush();
+        Ok(hash)
+    }
+
+    /// Waits until the transaction `hash` is committed and the indexer has caught up.
+    fn wait_committed(&self, hash: &str) -> Result<(), String> {
         for _ in 0..120 {
             let r = self.rpc.call("get_transaction", json!([hash]))?;
             match r["tx_status"]["status"].as_str() {
                 Some("committed") => {
-                    self.wait_indexer()?;
-                    return Ok(hash);
+                    return self.wait_indexer();
                 }
                 Some("rejected") => {
                     return Err(format!("transaction rejected: {}", r["tx_status"]))
@@ -468,6 +498,15 @@ impl Chain {
         }
         Err(format!("transaction {hash} was not committed in time"))
     }
+}
+
+/// One `deploy-contracts` progress line: `<state>: <step>, tx <hash>, out point <hash>:<index>, capacity <CKB>`.
+pub fn progress_line(state: &str, step: &str, tx_hash: &str, index: u32, capacity: u64) -> String {
+    format!(
+        "{state}: {step}, tx {tx_hash}, out point {tx_hash}:{index}, capacity {}.{:08} CKB",
+        capacity / CKB,
+        capacity % CKB
+    )
 }
 
 /// Checks a `get_tip_header` / `get_header` answer: the hash is computed from the header fields and the
@@ -731,6 +770,44 @@ mod scan_g8_tests {
         let (url, _) = mock(Box::new(|_, _| json!(format!("0x{}", "cd".repeat(32)))));
         let tx = tx_with_output(&lock_with(&[7; 20]), CKB, &[]);
         assert!(chain(&url).send(&tx).unwrap_err().contains("expected"));
+    }
+
+    #[test]
+    fn deploy_progress_lines_on_send_and_on_commit() {
+        let tx = tx_with_output(&lock_with(&[7; 20]), 97_485 * CKB + 1, &[1, 2, 3]);
+        let hash = format!("0x{}", hex::encode(tx.hash().as_slice()));
+        let node = |status: &'static str, hash: String| -> Handler {
+            Box::new(move |m, _| match m {
+                "send_transaction" => json!(hash.clone()),
+                "get_transaction" => json!({"tx_status": {"status": status}}),
+                "get_tip_header" => json!({"number": "0x1"}),
+                "get_indexer_tip" => json!({"block_number": "0x1"}),
+                _ => Value::Null,
+            })
+        };
+        let (url, _) = mock(node("committed", hash.clone()));
+        let mut out = Vec::new();
+        let got = chain(&url)
+            .send_and_wait_reporting(&tx, "code cell csr-registry", 0, &mut out)
+            .unwrap();
+        assert_eq!(got, hash);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let rest = format!(
+            "code cell csr-registry, tx {hash}, out point {hash}:0, capacity 97485.00000001 CKB"
+        );
+        assert_eq!(lines, vec![format!("sent: {rest}"), format!("committed: {rest}")]);
+        // A rejected transaction: the "sent" line is there (it may need checking), no "committed" line.
+        let (url, _) = mock(node("rejected", hash.clone()));
+        let mut out = Vec::new();
+        assert!(chain(&url).send_and_wait_reporting(&tx, "config cell", 0, &mut out).is_err());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.starts_with(&format!("sent: config cell, tx {hash}, out point {hash}:0, ")));
+        // A missing output is refused before anything is sent.
+        let (url, seen) = mock(node("committed", hash));
+        assert!(chain(&url).send_and_wait_reporting(&tx, "x", 1, &mut Vec::new()).is_err());
+        assert!(seen.lock().unwrap().iter().all(|(m, _)| m != "send_transaction"));
     }
 
     #[test]
