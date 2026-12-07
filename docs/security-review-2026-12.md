@@ -9,8 +9,8 @@
 
 CSR has no budget for a commercial audit. Security rests on four layers:
 
-1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
-   is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
+1. **AI-assisted reviews with two different models.** This review used Claude. A second review with another AI model is
+   planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
    later release that changes security-relevant code gets a review in the same way before it is released.
 2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Fixes get
    regression tests, the proof-of-concepts are run again against the fixes, and a mutation check removes selected
@@ -219,7 +219,7 @@ covers the chosen protections, not all fixes.
   Other passes read only parts of these files. The Claude Security plugin scan below later covered the installers and the
   self-updater in part; a full Pass 7 is still planned. For this summary, I only read the code needed to classify tool
   items.
-- **Windows:** no Windows machine was available. the Windows-specific fixes are not confirmed there, and other Windows effects were not tested.
+- **Windows:** no Windows machine was available. The Windows-specific fixes are not confirmed there, and other Windows effects were not tested.
 - **The monitor:** its code is not in this repository and was not reviewed.
 - **Real systems:** there was no full test with a synced node, testnet or mainnet, real browsers, proxies or a registered runner.
   Pass 2 used a private dev chain for P2-1 and P2-4.

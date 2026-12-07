@@ -81,8 +81,8 @@ candidates are planned for 0.7.2.
 
 CSR has no budget for a commercial audit. Security rests on four layers:
 
-1. **AI-assisted reviews with two different models.** This review used Claude. A second review with an OpenAI GPT model
-   is planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
+1. **AI-assisted reviews with two different models.** This review used Claude. A second review with another AI model is
+   planned, both to check this review's results independently and to complete Pass 7 (installers and update). Each
    later release that changes security-relevant code gets a review in the same way before it is released.
 2. **Evidence and regression tests.** A finding counts only with a reproducing test or a clear code path. Fixes get
    regression tests, the proof-of-concepts are run again against the fixes, and a mutation check removes selected
