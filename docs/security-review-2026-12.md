@@ -58,17 +58,8 @@ with the tool reports.
 **Pass 7 (installers and update) was not completed.** Its result is not "clean": it is a gap. See "Not reviewed".
 
 The review found **81 findings: 5 High, 24 Medium, 36 Low, 16 Info**. This table lists all of them with their status
-in release 0.7.1. Reports and proofs of concept stay in the repository:
-
-- [Summary](../acceptance/aiworker-csr-071-audit/review/summary.md), [tool classification](../acceptance/aiworker-csr-071-audit/review/summary-tools.md)
-- Passes: [1 sandbox and storage](../acceptance/aiworker-csr-071-audit/review/pass-1.md),
-  [2 keys, identity, wallet](../acceptance/aiworker-csr-071-audit/review/pass-2.md),
-  [3 dashboard](../acceptance/aiworker-csr-071-audit/review/pass-3.md),
-  [4 ping and monitor client](../acceptance/aiworker-csr-071-audit/review/pass-4.md),
-  [5 jobs and settlement](../acceptance/aiworker-csr-071-audit/review/pass-5.md),
-  [6 contracts](../acceptance/aiworker-csr-071-audit/review/pass-6.md),
-  [8 node checks](../acceptance/aiworker-csr-071-audit/review/pass-8.md)
-- Proofs of concept: [poc/](../acceptance/aiworker-csr-071-audit/review/poc/)
+in release 0.7.1. The raw pass reports and proofs of concept are not published, because some findings are still
+open; the fixed findings are covered by regression tests (see [What the security tests cover](security-testing.md)).
 
 ## Status in 0.7.1
 

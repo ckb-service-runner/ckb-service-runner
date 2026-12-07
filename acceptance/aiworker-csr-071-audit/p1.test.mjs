@@ -3,11 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { read, exists, lockVersions, cmpVer, mainnetLockClosed } from './lib.mjs';
 
-test('the review material is in place', () => {
-  for (const f of ['summary.md', 'summary-tools.md', 'pass-1.md', 'pass-2.md', 'pass-3.md', 'pass-4.md', 'pass-5.md',
-    'pass-6.md', 'pass-8.md', 'poc/P1-1.md', 'poc/P5-1.md', 'poc/P5-harness.rs']) {
-    assert.ok(exists('acceptance', 'aiworker-csr-071-audit', 'review', ...f.split('/')), f);
-  }
+test('the raw review material is not in the published tree (AD1, release 0.7.1)', () => {
+  assert.ok(!exists('acceptance', 'aiworker-csr-071-audit', 'review'), 'review/ must stay private');
 });
 
 test('owner decisions AD1 to AD17 are recorded', () => {
