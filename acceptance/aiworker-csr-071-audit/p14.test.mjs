@@ -14,33 +14,33 @@ const IDS = [
   'P9-1',
 ];
 
+// Release 0.7.1: findings that are open, only partly fixed or not confirmed on Windows are not described in the
+// published report until they are fixed (owner decision for the public release).
+const UNPUBLISHED = ['P2-3', 'P2-6', 'P2-7', 'P2-9', 'P3-6', 'P4-4', 'P4-5', 'P8-3'];
+
 // Statuses after the verification that are not one of the usual ones.
 const VERIFIED = {
-  'P3-6': 'partly fixed; global lockout remains, local unlock command',
   'P6-6': 'fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (contract redeploy pending)',
   'P6-7': 'mitigated by a deployment rule; contract not changed',
   'P8-2': 'fixed in 0.7.1',
-  'P8-3': 'genesis check added; fixed answers can still pass, cannot be fixed locally',
 };
 
-test('the review report lists every finding with a status', () => {
+test('the review report lists every fixed finding with a status, and no open one', () => {
   assert.equal(IDS.length, 81);
   const r = read('docs', 'security-review-2026-12.md');
   assert.match(r, /not an independent audit/i);
   assert.match(r, /78a411b/);
   assert.match(r, /Pass 7[^\n]*not completed/i);
-  for (const id of IDS) {
+  assert.match(r, /\*\*81 findings/);
+  for (const id of IDS.filter((i) => !UNPUBLISHED.includes(i))) {
     const row = r.split('\n').find((l) => l.startsWith('|') && new RegExp(`\\|\\s*${id}\\s*\\|`).test(l));
     assert.ok(row, `row for ${id}`);
     const status = row.split('|').at(-2).trim();
     if (VERIFIED[id]) assert.equal(status, VERIFIED[id], `status for ${id}`);
-    else assert.match(status, /fixed in 0\.7\.1|open|redeploy pending/i, `status for ${id}`);
+    else assert.match(status, /fixed in 0\.7\.1|redeploy pending/i, `status for ${id}`);
   }
   assert.match(r, /^## Verification$/m);
-  for (const id of ['P2-6', 'P2-9', 'P4-4']) {
-    const row = r.split('\n').find((l) => new RegExp(`\\|\\s*${id}\\s*\\|`).test(l));
-    assert.match(row, /open/i, `${id} stays open`);
-  }
+  for (const id of UNPUBLISHED) assert.doesNotMatch(r, new RegExp(`\\b${id}\\b`), `${id} is not described`);
 });
 
 test('changelog, version and roadmap', () => {

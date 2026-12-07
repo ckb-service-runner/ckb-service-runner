@@ -127,8 +127,8 @@ An AI-assisted review of v0.7.0 led to these rules. The full report, with every 
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
-- Pass 7 (installers and update) of the v0.7.0 review could not be completed, and the next monitor protocol version (signed
-  attestation request, monitor named in proofs and check-ins, runner named in challenges) is not done yet.
+- Pass 7 (installers and update) of the v0.7.0 review could not be completed, and a few Low and Info findings of the
+  review are still open (planned for 0.7.2). What the security tests cover: [security-testing.md](security-testing.md).
 - No paid, independent audit (open-source project without a budget); one may follow later through Community Fund DAO
   funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on
   AI-assisted reviews with two models, regression tests, a public testnet phase of at least four months and community

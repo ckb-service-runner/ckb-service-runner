@@ -57,18 +57,19 @@ with the tool reports.
 
 **Pass 7 (installers and update) was not completed.** Its result is not "clean": it is a gap. See "Not reviewed".
 
-The review found **81 findings: 5 High, 24 Medium, 36 Low, 16 Info**. This table lists all of them with their status
-in release 0.7.1. The raw pass reports and proofs of concept are not published, because some findings are still
-open; the fixed findings are covered by regression tests (see [What the security tests cover](security-testing.md)).
+The review found **81 findings: 5 High, 24 Medium, 36 Low, 16 Info**. The table below lists the **73** that are fixed
+or mitigated in release 0.7.1. The other eight are not described here: two Windows-specific findings whose fixes are in
+0.7.1 but not yet confirmed on a Windows machine, and six Low or Info findings that are open or only partly fixed. They
+are planned for 0.7.2, and their details will be published once they are fixed. For the same reason, the raw pass
+reports and proofs of concept are not published; the fixed findings are covered by regression tests (see
+[What the security tests cover](security-testing.md)).
 
 ## Status in 0.7.1
 
 The regression tests of the runner fixes have the `audit_` prefix; the contract tests are in
 `contracts/csr-contract-tests`. Not every test covers the whole scenario of its proof of concept (see "Verification").
 The contract fixes are done in code and tests; they take effect only after the contracts are
-redeployed on testnet (old testnet cells keep the old code). P2-3 and P2-7 are Windows issues: the fixes are in the
-installer and the password prompt, but nobody has tested them on Windows, so they stay open until the owner confirms them.
-P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol version and the monitor repository.
+redeployed on testnet (old testnet cells keep the old code).
 
 ## Findings
 
@@ -85,7 +86,6 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P1-5 | Medium | Tiny entries bypass the storage quota; each `kv_put` scans every service's files | fixed in 0.7.1 |
 | P1-6 | Medium | Unlocked storage: a `delete_on_consume` rule can be lost although the call returned 0 | fixed in 0.7.1 |
 | P2-2 | Medium | A password change does not affect the running server, and its next config save undoes the change | fixed in 0.7.1 |
-| P2-3 | Medium | **OPEN, unconfirmed on Windows:** a local user can prepare the data folder before installation and keep access to the keys, or choose them | open: needs a Windows test |
 | P3-1 | Medium | "Add & approve" in the catalog works without a dashboard password | fixed in 0.7.1 |
 | P3-2 | Medium | Parallel logins bypass the login limit (the note from pass 2) | fixed in 0.7.1 |
 | P3-3 | Medium | Aborted logins remove the limit on parallel Argon2 hashes: gigabytes of memory without a login | fixed in 0.7.1 |
@@ -113,14 +113,9 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P1-14 | Low | A crash during a write can leave a `.tmp` copy that `kv_delete` and `delete_on_consume` miss | fixed in 0.7.1 |
 | P2-4 | Low | Wallet sends leave no pending marker, so a later transaction can replace a payment reported as sent | fixed in 0.7.1 |
 | P2-5 | Low | Copies of the node's P2P key stay in memory after it is "erased" | fixed in 0.7.1 |
-| P2-6 | Low | The signature for `/v1/attest` never expires and does not cover the stake | open (monitor protocol, next release) |
-| P2-7 | Low | Windows: `set-password` shows the password while it is typed and looks for `stty` through `PATH` | open: needs a Windows test |
 | P3-5 | Low | The Host check is off for some loopback addresses, and it follows the saved setting instead of the open port | fixed in 0.7.1 |
-| P3-6 | Low | Anyone who can reach the dashboard can block all logins | partly fixed; global lockout remains, local unlock command |
 | P3-7 | Low | Another website can log the operator out; there is no logout, and old sessions stay valid | fixed in 0.7.1 |
 | P3-8 | Low | Unfinished requests are never closed, and connections are not limited | fixed in 0.7.1 |
-| P4-4 | Low | A challenge does not name its runner, so anyone who gets one can create false dashboard messages on others | open (monitor protocol, next release) |
-| P4-5 | Low | A check-in does not name its monitor, so one monitor can pass it on to another | local part fixed in 0.7.1; protocol part open (monitor protocol, next release) |
 | P4-6 | Low | A monitor can make the node connect to local and private addresses | fixed in 0.7.1 |
 | P4-7 | Low | A monitor can write false log lines and remove the log history | fixed in 0.7.1 |
 | P4-8 | Low | Rejected requests are stored, and each one makes the next one slower | fixed in 0.7.1 |
@@ -133,7 +128,6 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P6-6 | Low | A stake consent never expires and can be reused for a new owner or a new registration | fixed for new owners; same-owner reuse until expiry accepted, expiry capped at 30 days (contract redeploy pending) |
 | P6-7 | Low | Jobs under two job-lock versions can share one tip (F-CON-003 is only partly fixed) | mitigated by a deployment rule; contract not changed |
 | P6-8 | Low | Large `Every` jobs can be created but not settled | fixed in code, contract redeploy pending |
-| P8-3 | Low | Seven fixed answers pass as a full node; only the chain's name is checked | genesis check added; fixed answers can still pass, cannot be fixed locally |
 | P8-4 | Low | The consumed-cell watch deletes secrets whatever the node's chain or sync state | fixed in 0.7.1 |
 | P8-5 | Low | A syncing node turns waiting jobs into Lost for good | fixed in 0.7.1 |
 | P8-6 | Low | After an RPC URL change, the old node's state covers the new node's data until a restart | fixed in 0.7.1 |
@@ -143,7 +137,6 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 | P1-16 | Info | The sum of skeleton output capacities is unchecked and can wrap in release builds | fixed in 0.7.1 |
 | P1-17 | Info | Results and debug lines are stored as plain text | fixed in 0.7.1 |
 | P2-8 | Info | The P2P key is also read when nothing is signed, which the security model rules out | fixed in 0.7.1 |
-| P2-9 | Info | A node-identity proof does not name the monitor it is for | open (monitor protocol, next release) |
 | P3-9 | Info | A Type ID with a multi-byte character causes a panic | fixed in 0.7.1 |
 | P3-10 | Info | "Add & approve" does not send the service ID shown; only the contract keeps the code the same | fixed in 0.7.1 |
 | P4-9 | Info | The challenge time check wraps for extreme values | fixed in 0.7.1 |
@@ -161,32 +154,34 @@ P2-6, P2-9, P4-4 and the protocol part of P4-5 need the next monitor protocol ve
 ### Summary
 
 - **Proofs of concept:** after the fixes, the 57 proof-of-concepts that are code tests were run again against the fixed
-  code and against 0.7.0 as a control (two findings have no code proof-of-concept: a Windows installer issue, P2-3, and a
-  dependency advisory, P9-1). All 57 reproduce on 0.7.0. On the fixed code, 50 no longer worked. Of the other seven, two
-  belong to the next monitor protocol version (P4-4, P4-5), four are partly or fully accepted limits (P3-6, P6-6, P6-7,
-  P8-3), and one was a remaining bug (P8-2). It was fixed afterwards, and its proof-of-concept and those of two further
-  follow-up changes were run again; the others were not re-run after the follow-up changes.
+  code and against 0.7.0 as a control (two findings have no code proof-of-concept: a Windows installer issue and a
+  dependency advisory, P9-1). All 57 reproduce on 0.7.0. On the fixed code, 50 no longer worked. Of the other seven,
+  two belong to findings planned for 0.7.2, four are partly fixed or accepted limits, and one was a remaining bug
+  (P8-2). It was fixed afterwards, and its proof-of-concept and those of two further follow-up changes were run again;
+  the others were not re-run after the follow-up changes.
 - **Tests:** the fixes were given regression tests, and all suites pass. Not every test covers the whole attack
   scenario, and the Windows-specific fixes have not been tested on Windows yet. A mutation check removed nine selected
   protections on purpose: in the first round, none of the nine removals was noticed by any test, and six of them let
   an attack work again; after new tests, all but one removal is noticed.
   One finding (P6-7) is handled by a deployment rule instead of a contract check.
-- **Open after 0.7.1:** a new version of the monitor protocol (several Low and Info findings), Pass 7, confirmation of
-  the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check (P4-7), and the
-  second review with another AI model (see [How CSR is secured](#how-csr-is-secured)). Until the testnet contracts are
-  redeployed, the contract findings remain open on testnet.
+- **Open after 0.7.1:** a few Low and Info findings and the remaining scan candidates (planned for 0.7.2), Pass 7,
+  confirmation of the Windows-specific fixes on a real Windows machine, one remaining test gap from the mutation check
+  (P4-7), and the second review with another AI model (see [How CSR is secured](#how-csr-is-secured)). Until the testnet
+  contracts are redeployed, the contract findings remain open on testnet.
+- **What the tests cover and how to run them:** [docs/security-testing.md](security-testing.md).
 
 ### Details
 
 The fixes were checked in a separate AI-assisted run. This is not an independent audit either. All **57** proofs of concept
 (PoCs) were run again without network access, first on 0.7.0, where all of them reproduce, and then on the fixed code
-(commit `2dba97f`). Many had to be adapted to the new interfaces. P2-3 and P9-1 were not part of it.
+(commit `2dba97f`). Many had to be adapted to the new interfaces. The Windows installer finding and P9-1 were not
+part of it.
 
 | Status at that time | PoCs | No longer reproduce | Still reproduce |
 |---|---|---|---|
-| fixed in 0.7.1 | 47 | 44 | P8-3; in part P3-6 and P8-2 |
-| fixed in code, contract redeploy pending | 8 | 6 | P6-7; in part P6-6 |
-| open, or protocol part open | 2 | 0 | P4-4; in part P4-5 (the local part is fixed) |
+| fixed in 0.7.1 | 47 | 44 | 3: P8-2 (fixed afterwards, see below) and two partly fixed or accepted limits |
+| fixed in code, contract redeploy pending | 8 | 6 | P6-7 (deployment rule); in part P6-6 (accepted reuse) |
+| planned for 0.7.2 | 2 | 0 | 2 |
 | **Total** | **57** | **50** | **7** |
 
 Changes after that:
@@ -198,9 +193,8 @@ Changes after that:
 - **P6-7:** the deployment rule is in `docs/release.md`, and `csr-dev deploy-contracts --keep-config` checks it. The
   contract is unchanged.
 - **P1-4:** on Unix, `run-local` also refuses files with more than one hard link and other names for a key file.
-- **P3-6 and P8-3:** only their status was corrected. P4-4 and the protocol part of P4-5 stay open.
 
-**Mutation check.** Nine protections (for P1-4, P2-5, P3-3, P3-8 with P4-3, P4-1, P4-7, P8-2, P8-3 and P8-7) were removed
+**Mutation check.** Nine protections (for P1-4, P2-5, P3-3, P3-8 with P4-3, P4-1, P4-7, P8-2, the genesis check and P8-7) were removed
 together in a scratch copy. At first no test failed, and six of the removals let an attack work again. New tests now use
 the real code paths, and they also cover the production values of the server limits, the size limits for `/v1/network`
 and `/v1/monitor` answers, and the erasing of the P2P key. Each protection was then removed on its own, some in several
@@ -220,21 +214,15 @@ covers the chosen protections, not all fixes.
 
 ## Not reviewed
 
-- **Pass 7, not completed.** From `AGENTS.md`, these are still open:
-  - the install, uninstall, update, release and package scripts, `update.rs` as a whole, and `winservice.rs`
-  - privilege boundaries, Windows permissions (including the node key entry), and planted programs or DLLs
-  - races between download, check and install; the full signature and `SHA256SUMS` process
-  - unquoted paths and arguments in `sc.exe`, `icacls` and `schtasks`
-  - systemd hardening and the `.path` units
-  - GitHub Actions: pinned actions, token permissions, `pull_request_target` and provenance
-
-  Other passes read only parts of these files. Give these points to Pass 7: P2-3 (folder, links and races), the installer part
-  of P2-7, the RPC choice in P8-1, the file handling in P4-11, and the missing Windows memory limit noted in P3-3, P4-1 and P8-8.
-  For this summary, I only read the code needed to classify tool items.
-- **Windows:** no Windows machine was available. P2-3 and P2-7 are not confirmed there, and other Windows effects were not tested.
-- **The monitor:** its code is not in this repository. The effects on ranking, attestations and location are not verified.
+- **Pass 7, not completed.** The installers, the uninstaller, the self-updater, the release and package scripts, the
+  Windows service code, the systemd units and the GitHub Actions workflows were not reviewed as a whole in this review.
+  Other passes read only parts of these files. The Claude Security plugin scan below later covered the installers and the
+  self-updater in part; a full Pass 7 is still planned. For this summary, I only read the code needed to classify tool
+  items.
+- **Windows:** no Windows machine was available. the Windows-specific fixes are not confirmed there, and other Windows effects were not tested.
+- **The monitor:** its code is not in this repository and was not reviewed.
 - **Real systems:** there was no full test with a synced node, testnet or mainnet, real browsers, proxies or a registered runner.
-  Pass 2 used a private dev chain for P2-1 and P2-4. See each report for its limits.
+  Pass 2 used a private dev chain for P2-1 and P2-4.
 - **Dependencies:** no full audit, and no coverage-guided fuzzing. For the tool items, I checked the dependency trees and the code needed
   for each reason. The `origin()` search covered 300 source folders, found by package name and version from the runner's
   dependency list for all targets. It is a text search, not proof that no path exists. The tool reports are from 29 November
@@ -246,9 +234,8 @@ covers the chosen protections, not all fixes.
 
 ## Limits
 
-The findings table gives the confidence for each finding. It is about whether the problem exists, not how likely an attack is.
-Where there are two levels, the text says what each covers. **P2-3 has medium confidence from the code, but is not confirmed on Windows.**
-The mainnet column comes from the code and the reports, not from a mainnet test.
+Each finding was given a confidence in its pass report. It is about whether the problem exists, not how likely an attack
+is. The effects on mainnet come from the code and the reports, not from a mainnet test.
 
 ## Additional scan with the Claude Security plugin
 
@@ -260,80 +247,84 @@ counted as real only when a test reproduced it on the unchanged code.
 
 | Verdict | Count |
 |---|---|
-| FIXED | 56 |
+| FIXED (fixed or hardened) | 56 |
 | REJECTED | 0 |
 | NO-ISSUE | 9 |
 | KNOWN | 3 |
 | DUPLICATE | 13 |
 | DEFERRED | 0 |
 
-`KNOWN` and `DUPLICATE` are counted without their target row. Fixed rows (the ID is the verdict-file ID, tests are
-named `scan_<id>_…`):
+`KNOWN` and `DUPLICATE` are counted without their target row. Of the 56 FIXED rows, **46 were fixed**: a test showed
+the problem on the unchanged code. **10 were hardened**: the test showed a missing check or bound, but no attack was
+shown with it. The tests are named `scan_<id>_…` (a few rows also use the tests of a duplicate or of an older fix);
+`node` tests are in `tests/scan/`, `runner` and `csr-dev` tests are Rust unit tests. How to run them:
+[docs/security-testing.md](security-testing.md).
 
-- C1 (Installer values and signature), FIXED: root code execution from a local account. Fix: one validator loopback_rpc_url (scripts/install.sh:115) accepts only http://127.0.0.1, localhost or [::1] with a port of 1 to 5 digits in 1..65535 and nothing after it, and prints http://127.0.0.1:<po. Tests: node:scan_c1_listen_address_must_be_loopback_port, node:scan_c1_planted_ckb_toml_runs_no_command, node:scan_c1_csr_config_rpc_url_runs_no_command, node:scan_c1_write_instance_config_refuses_bad_url, node:scan_c1_rpc_argument_is_checked_and_normalised, node:scan_c1_config_values_are_written_as_data.
-- C2 (Installer values and signature), FIXED: root code execution from a local account or from the csr account. Fix: safe_key_path (scripts/install.sh:127) accepts only absolute paths of A-Z a-z 0-9 . _ / - without // or ..; setup_identity checks every candidate first and skips any other path with a warning before A. Tests: node:scan_c2_found_key_path_runs_no_command, node:scan_c2_configured_key_path_runs_no_command, node:scan_c2_key_argument_path_is_checked, node:scan_c2_key_path_rule, node:scan_c2_set_key_writes_the_path_as_data.
-- C62 (Installer values and signature), FIXED: unit-file value injection; impact limited to the mount list of csr@<net>. Fix: the key-path rule of C2 excludes space, colon, percent, quotes and backslash; setup_identity skips such a path with a warning (scripts/install.sh:499) and write_dropin refuses to write one into a unit. Tests: node:scan_c62_dropin_refuses_unit_syntax_in_key_path, node:scan_c62_home_key_with_mount_syntax_is_skipped.
-- C16 (Installer values and signature), FIXED: install_binary trusted SHA256SUMS from the same release as the tarball. Fix: see verdict file. Tests: node:scan_c16_installer_key_matches_update_rs, node:scan_c16_good_signature_raw_and_hex, node:scan_c16_wrong_key_refused, node:scan_c16_changed_file_refused, node:scan_c16_malformed_signature_refused, node:scan_c16_missing_openssl_stops, node:scan_c16_unsigned_release_installs_nothing, node:scan_c16_signed_release_installs, node:scan_c16_signature_is_checked_before_any_hash.
-- L1 (Installer values and signature), FIXED: Lead at the checksum line of install_binary. Besides the missing signature (C16), the tarball name was taken unchecked f. Fix: release_tarball (scripts/install.sh:321) requires exactly one line <64 hex>  csr-<A-Za-z0-9._->-linux-x86_64.tar.gz without .. and the hash check matches the name exactly with awk instead of a grep re. Tests: node:scan_l1_tarball_name_from_sums_is_checked.
-- C8 (Root file operations (installer, updater, CLI)), FIXED: csr to root: chown/chmod of any file. Fix: root no longer changes files in the csr-owned data dir by path. Tests: node:scan_c8_new_config_is_not_chowned_through_a_link, node:scan_c8_new_config_is_renamed_into_place_with_its_mode, node:scan_c48_config_link_to_directory_is_refused, node:scan_c48_dangling_config_link_creates_nothing, node:scan_c48_existing_config_link_to_file_is_refused, node:scan_c48_config_edits_refuse_links.
-- C15 (Root file operations (installer, updater, CLI)), FIXED: csr reads root-only files. Fix: setup_identity grants access only to --key (single node) or to keys the installer's own search found (scripts/install.sh:519); a configured path only selects among those, and when the search does not. Tests: node:scan_c15_configured_key_path_gets_no_acl, node:scan_c15_configured_key_found_by_search_is_used, node:scan_c15_found_key_link_or_in_data_dir_gets_no_acl, node:scan_c15_acl_does_not_follow_a_final_link.
-- C31 (Root file operations (installer, updater, CLI)), FIXED: csr-owned file placed by root into any directory. Fix: migrate_legacy refuses a source that is a link or not a regular file (scripts/install.sh:379), treats any existing entry at the destination, including a dangling link, as existing, and moves as csr wi. Tests: node:scan_c31_migration_does_not_move_into_a_linked_directory, node:scan_c31_migration_refuses_a_linked_source, node:scan_c31_migration_still_moves_a_plain_file.
-- C22 (Root file operations (installer, updater, CLI)), FIXED: csr to root by a race on the account choice. Fix: CSR_USER=csr is a constant (scripts/install-update.sh:13) and every file operation in the update directory runs as runuser -u csr (scripts/install-update.sh:25), whatever the path points to; the scrip. Tests: node:scan_c22_updater_never_takes_its_account_from_the_path, node:scan_c22_updater_account_is_a_constant, node:scan_c22_updater_runs_staged_file_operations_as_csr.
-- C57 (Root file operations (installer, updater, CLI)), FIXED: root writes csr-controlled bytes through links. Fix: new module runner/src/safe_fs.rs: replace_file (runner/src/safe_fs.rs:119) writes a new file with a random name (create_new + O_NOFOLLOW) and renames it over the target, used for the config and its .b. Tests: runner:scan_c57_backup_and_temp_links_are_not_followed, runner:scan_c57_lock_link_is_not_followed, runner:scan_c57_root_refuses_a_linked_config, runner:scan_c57_root_save_of_a_regular_config_still_works.
-- C61 (Root file operations (installer, updater, CLI)), FIXED: root appends to or creates files through csr's links; root deletes in linked service folders. Fix: the deletion log is opened with O_NOFOLLOW for every user (safe_fs::open_append_nofollow, runner/src/safe_fs.rs:107), and simulate_consumed_as (injectable as_root) refuses before any file operation wh. Tests: runner:scan_c61_deletion_log_link_is_not_followed, runner:scan_c61_root_refuses_a_foreign_data_root.
-- N1 (Root file operations (installer, updater, CLI)), FIXED: Group 3. Found in the L12 review: install-update.sh copied the csr-staged files into a root-owned work directory under /. Fix: copy_staged (scripts/install-update.sh:37) reads each file as csr with head -c limit+1, at most 64 MiB for csr.new (the runner's own download limit, MAX_BIN at scripts/install-update.sh:19) and 64 KiB. Tests: node:scan_n1_updater_copies_staged_files_with_a_size_limit, node:scan_n1_updater_small_files_are_bounded.
-- N2 (Root file operations (installer, updater, CLI)), FIXED: Group 3. Found while fixing C57/C61: Identity::load_or_create, used by many CLI commands (identity, register, wallet, jo. Fix: load_or_create_as (runner/src/identity.rs:152) refuses as root (injectable parameter) when the network directory or a parent is not owned by root, with a message to run the command as that account (su. Tests: runner:scan_n2_identity_as_root_refuses_a_foreign_dir, runner:scan_c61_root_refuses_a_foreign_data_root.
-- C24 (Windows installer and CLI), FIXED: Grant-NodeKeyRead ran icacls /grant as Administrator on the p2p_key_file path read from the service-writable config after only Test-Path. Fix: see verdict file. Tests: node:scan_c24_key_grant_only_after_checks_and_confirmation.
-- C43 (Windows installer and CLI), FIXED: the elevated uninstall. Fix: scripts/uninstall.cmd (and install.cmd, same pattern, whose current folder is the user-writable unpacked zip) start %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe and %SystemRoot%\System3. Tests: node:scan_c43_uninstall_cmd_uses_full_paths_and_leaves_temp_alone.
-- C44 (Windows installer and CLI), FIXED: -RepairDataRoot ran icacls /setowner /T and /reset /T over the tree before it looked for links, so a junction made by a local user or the service account was walked. Fix: Initialize-DataRoot lists the tree with Get-DataTree (never enters a link, an unlistable folder is a problem) and stops with nothing changed if any link exists; the tree is checked again after the TRU. Tests: node:scan_c44_repair_checks_the_whole_tree_before_any_recursive_change.
-- C45 (Windows installer and CLI), FIXED: the update checked the data root while the CSR services still ran as accounts that can write it, then reset ACLs recursively without a second look. Fix: Install-Csr stops both services before Initialize-DataRoot; Restrict-DataRoot checks the top folder and the whole tree for links before its first icacls call, refuses with nothing changed, and verifie. Tests: node:scan_c45_services_stop_before_the_data_root_is_checked_and_links_are_rechecked_before_the_acl_change.
-- C46 (Windows installer and CLI), FIXED: inherits ProgramData, writable by Users. Fix: New-DataRoot creates the folder with a DirectorySecurity (owner Administrators, inheritance off, Administrators full control only) in the creating call; Initialize-DataRoot then runs the full trust ch. Tests: node:scan_c46_new_data_root_gets_its_final_acl_in_the_creating_call.
-- C49 (Windows installer and CLI), FIXED: the -C folder of every ckb. Fix: Test-LocalAbsolutePath (X:\ only on a fixed drive; refuses \\server\share, \\?\, \\.\, relative, stream and .. forms; the regexes are evaluated by the test) runs in Get-RunningNodeDirs before Test-Pat. Tests: node:scan_c49_running_node_folders_must_be_local_absolute_before_any_access, node:scan_c49_path_rule_accepts_only_local_absolute_paths.
-- C50 (Windows installer and CLI), FIXED: after the repair only the top folder was re-read, while recursive icacls errors were ignored. Fix: the final Get-DataRootProblems covers links, unlistable folders and owner and ACL of every item (see C54, C64); any problem stops the install. Tests: node:scan_c50_repair_result_is_checked_for_the_whole_tree.
-- C51 (Windows installer and CLI), FIXED: the TRUST prompt listed only files whose names look like keys, so planted csr-*. Fix: Initialize-DataRoot prints every file and folder with its current owner (config files marked [CONFIG], key files [KEY FILE]) before anything is changed, then asks for TRUST, then re-checks and changes. Tests: node:scan_c51_trust_prompt_lists_everything_including_config_files_before_any_change.
-- C54 (Windows installer and CLI), FIXED: an existing data folder was trusted after checking the owner and ACL of the top folder only. Fix: Get-AclProblems (owner must be Administrators, SYSTEM or NT SERVICE\CSR-*, no other account with write, delete or permission rights) runs on the data root and on every item found by Get-DataTree. Tests: node:scan_c54_owner_and_acl_of_every_item_are_checked.
-- C64 (Windows installer and CLI), FIXED: and a junction below it. Fix: Get-DataTree lists folder by folder with -ErrorAction Stop, records every listing failure and every link as a problem, never enters a link, and does not use -Recurse; any problem makes the data root u. Tests: node:scan_c64_a_folder_that_cannot_be_listed_is_a_problem_and_links_are_not_entered.
-- C152 (Windows installer and CLI), FIXED: Set-Identity passed p2p_key_file from the service-writable config to Test-Path as Administrator. Fix: the configured value is used only if Test-LocalAbsolutePath accepts it; otherwise a warning, the value is cleared and the installer searches the known node folders instead. Tests: node:scan_c152_configured_key_path_must_be_local_before_it_is_opened.
-- C35 (Windows installer and CLI), FIXED: Real: FileRules::read called canonicalize() on any manifest path before the folder rules, and Manifest::load joined text. Fix: runner/src/runtime/manifest.rs check_path_text refuses text starting with two slashes or backslashes (network, \\?\ and \\.\ paths), with a colon (drive, stream) or a NUL byte, on every platform; it r. Tests: runner:scan_c35_text_check_refuses_network_device_and_drive_paths, runner:scan_c35_run_local_rules_refuse_before_opening, runner:scan_c35_manifest_with_network_path_is_refused_in_both_modes.
-- C36 (Windows installer and CLI), FIXED: no path rule, any file type, no size limit. Fix: Manifest::read_files applies check_path_text, opens the file, requires a regular file and reads at most MAX_FILE_BYTES (runner/src/runtime/manifest.rs); relative ../ paths of the repository manifests. Tests: runner:scan_c36_add_local_reads_only_regular_files, runner:scan_c35_manifest_with_network_path_is_refused_in_both_modes.
-- L4 (Windows installer and CLI), FIXED: Lead at Invoke-Csr (scripts/install.ps1:488): csr.exe runs as Administrator with --config and --data-root of the service. Fix: Invoke-Csr reads node.p2p_key_file and refuses to start csr.exe (Code 1, message) unless it is a local absolute path; the data root is also checked link-free and the services are stopped before any el. Tests: node:scan_l4_invoke_csr_refuses_a_config_with_a_non_local_key_path.
-- N3 (Windows installer and CLI), FIXED: Group 4. Found in the L13 review: uninstall.ps1 Remove-KeyEntry opened and ran icacls as Administrator on the p2p_key_fi. Fix: Remove-KeyEntry requires a local absolute path before any access; Remove-DataTree removes every link below the data folder as a link ([IO.Directory]::Delete, target untouched) while walking without en. Tests: node:scan_n3_uninstaller_does_not_open_a_non_local_key_path_and_does_not_follow_links_when_deleting_data.
-- C3 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/web/settings.rs parses the body into a strict typed struct (deny_unknown_fields, sections must be objects, payout is a map that is then typed with String/u64 fields, password must be a stri. Tests: runner:scan_c3_payout_as_array_needs_password, runner:scan_c30_settings_body_is_strict.
-- C17 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/web/routes.rs sets DefaultBodyLimit 4 KiB for login and logout and runner/src/web/mod.rs 64 KiB for the other API routes; runner/src/web/auth.rs reads the login body as a typed struct (othe. Tests: runner:scan_c17_login_body_is_limited.
-- C56 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/server.rs counts handled requests per client address (X-Forwarded-For only when the peer is a trusted proxy, ServerLimits.per_client_requests 16) and answers more with 429 and Connection: c. Tests: runner:scan_c56_one_proxied_client_cannot_use_all_slots.
-- C12 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/ping/inbound.rs logs the first rejection of a minute and one summary line with the count per minute (RejectLog); runner/src/logs.rs writes warn and error lines also to a separate bounded hi. Tests: runner:scan_c12_rejected_requests_are_summarised_in_the_log, runner:scan_c12_events_survive_a_flood_of_info_lines.
-- C32 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/ping/inbound.rs KeyQuota is keyed by verified monitor key plus client address (X-Forwarded-For only via trusted proxies), table bounded to 4096 with a shared overflow bucket per key. Tests: runner:scan_c32_relayed_challenges_do_not_use_the_monitors_quota, runner:scan_c32_quota_table_is_bounded.
-- C33 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/server.rs ServerLimits::ping has keep_alive false, max_requests 1 and a 20 s connection lifetime (also bounds responses); the per-address cap (4, IPv6 by /64) and total (64) stay. Tests: runner:scan_c33_ping_connection_does_not_stay_open.
-- C53 (Dashboard and ping listener), FIXED: Real. Fix: runner/src/server.rs wraps the stream in WriteDeadline: a pending write, vectored write, flush or shutdown that accepts no byte for ServerLimits.write_timeout (dashboard 15 s, ping 5 s) fails with Tim. Tests: runner:scan_c53_unread_responses_free_the_slot.
-- C6 (Chain listings, wallet inputs, catalog output), FIXED: Real. Fix: runner/src/catalog.rs cli_lines and runner/src/registry.rs list_lines (used by main.rs) pass every field through logs::terminal_text, which escapes control characters, line and paragraph separators, z. Tests: runner:scan_c6_catalog_listing_escapes_control_characters, runner:scan_c7_catalog_listing_text_is_cut, runner:scan_c6_service_list_escapes_control_characters.
-- C13 (Chain listings, wallet inputs, catalog output), FIXED: Real. Fix: the services page matches an added service to the item with its manifest_type_id (the manifest the operator approved) and only while that item still has the same service ID; a service without manifest. Tests: node:scan_c13_added_service_shows_the_approved_manifest_only, node:scan_c13_manifest_that_changed_its_service_id_is_not_shown, node:scan_c13_service_without_a_manifest_shows_no_manifest_of_a_stranger.
-- C37 (Chain listings, wallet inputs, catalog output), FIXED: Real. Fix: runner/src/journal.rs follow() lowers sent_block of pending entries and submit_block of submitting runs to the tip whenever the node is Synced (Db::journal_lower_sent_block), so waiting times end norm. Tests: runner:scan_c37_made_up_tip_does_not_lock_the_wallet.
-- C10 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: runner/src/chain.rs job_cells asks the node only for cells with the job type and data of at most a job (filter.script, output_data_len_range), still checks every cell itself, and get_page re-reads a t. Tests: runner:scan_c10_large_untyped_cells_do_not_stop_job_discovery.
-- C55 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: job_cells lists newest first (desc) with the job-type filter, so cells created later are always read first; flood cells without the job type are never returned; a cut-off list is reported as complete=. Tests: runner:scan_c55_old_cells_under_the_job_lock_do_not_hide_new_jobs.
-- C59 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: registry_cell asks the node only for registry cells that contain this runner's service key (filter.output_data partial), re-checks every cell, and a cut-off listing is no error when the own cell was f. Tests: runner:scan_c59_many_registry_cells_do_not_stop_the_registration_lookup.
-- C63 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: same as C59 (key filter) plus get_page shrinking the page and skipping a single cell that is still too big; test also with a node that ignores the filter. Tests: runner:scan_c63_large_registry_cells_do_not_stop_the_registration_lookup.
-- C29 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: plain_cells reads at most `pages` pages without error, wallet_tx and free_wallet_cell stop as soon as enough free cells are found, status/capacity are lower bounds with an incomplete flag in runner_ce. Tests: runner:scan_c29_many_small_wallet_cells_do_not_disable_the_wallet, runner:scan_c29_wallet_listing_stops_when_enough_cells_are_found.
-- C18 (Chain listings, wallet inputs, catalog output), FIXED: . Fix: Cell carries block_number and tx_index; mature_cells drops cellbase outputs until the tip epoch is 4 epochs after the epoch of their block (get_header_by_number; unreadable header = not mature), in pl. Tests: runner:scan_c18_immature_block_reward_is_not_a_wallet_input, runner:scan_c18_cellbase_maturity_is_four_epochs.
-- C4 (Keeper and storage), FIXED: testnet runtime. Fix: Submission::run sorts a CyclesExceeded under a job limit below limits.max_cycles_per_job (job_caused_failure) and a skeleton above the job's max_fee_shannons (fee_limit_failure in Submission::fail) in. Tests: runner:scan_c4_jobs_failing_under_their_own_cycle_limit_do_not_lock_the_service, runner:scan_c4_only_service_failures_count, runner:a_service_with_six_failed_runs_is_skipped_for_100_blocks.
-- C39 (Keeper and storage), FIXED: testnet runtime. Fix: the lock is stored only after the trial settlement is accepted (Keeper::trial); every tick protect_refund_locks marks the locks of the jobs that are runnable now (plan.selected) as live, and put_refun. Tests: runner:scan_c39_locks_of_runnable_jobs_survive_other_creators, runner:scan_c39_a_refused_job_stores_no_refund_lock.
-- C14 (Keeper and storage), FIXED: witnesses included. Fix: remember (runner/src/presign.rs) stores owned copies of output, out point and data and counts all three plus the key against the 16 MiB bound (entry_bytes). Tests: runner:scan_c14_cached_cell_does_not_keep_its_transaction.
-- C19 (Keeper and storage), FIXED: Chain::find_lock returned a Script that is a view into the whole parsed creating transaction and the verdict map held it for an hour. Fix: find_lock returns owned_script (runner/src/chain.rs), a copy with its own buffer, on both return paths. Tests: runner:scan_c19_found_refund_lock_is_not_a_view_into_the_transaction.
-- C20 (Keeper and storage), FIXED: kv_put wrote at once and nothing undid it when the run ended with cycles_exceeded or any other status. Fix: Store::journaled records the first content and last written hash of every file a run changes (runner/src/storage/mod.rs); the keeper (runner/src/keeper.rs) and csr service run-local call Store::rollba. Tests: runner:scan_c20_storage_of_an_aborted_run_does_not_persist, runner:scan_c20_rollback_restores_and_never_undoes_later_changes.
-- C60 (Keeper and storage), FIXED: SpendWatch only stopped checking a rule whose out point index is beyond the verified parent's outputs; the rule kept its slot of 256. Fix: SpendWatch::never_exists (runner/src/consumed.rs) tells RuleWatch::round, which applies the rule with storage::apply_unspendable: its entry is deleted and the rule removed, with no consumed marker, so. Tests: runner:scan_c60_rules_for_cells_that_can_never_exist_free_their_slots, runner:audit_p1_12_watch_requests_bounded.
-- C11 (Service catalog and csr-dev), FIXED: Group 8. Fix: at most MAX_ROWS (2000) cells enter the table per scan (runner/src/catalog.rs:apply_scan, a longer list also never marks anything removed), removed rows are deleted after 14 days and the table is cut. Tests: runner:scan_c11_rows_are_bounded_and_removed_rows_expire.
-- C40 (Service catalog and csr-dev), FIXED: Group 8. Fix: status_json asks Db::catalog_newest_live for one row by type_id for at most 64 unseen ids (indexed primary key) instead of loading the table; with C11 the table is bounded. Tests: runner:scan_c40_status_does_not_need_the_whole_table.
-- C47 (Service catalog and csr-dev), FIXED: Group 8. Fix: parse_raw (runner/src/catalog.rs) skips cells whose lock args exceed MAX_LOCK_ARGS (128 bytes) before the address is built. Tests: runner:scan_c47_lock_args_are_bounded.
-- C28 (Service catalog and csr-dev), FIXED: Group 8. Fix: plain_cells and cell_by_type (devtools/csr-dev/src/chain.rs) send script_search_mode exact, and plain_cells drops every cell whose lock, type or data is not exactly a plain cell of the requested lock. Tests: csr-dev:scan_c28_cell_search_is_exact_and_checks_the_lock.
-- C41 (Service catalog and csr-dev), FIXED: Group 8. Fix: every picked input is read from its creating transaction, hashed locally (Chain::verified_plain_capacity), must be a plain cell of the key lock, and its capacity is taken from there (build_funded_with. Tests: csr-dev:scan_c41_input_values_come_from_the_creating_transaction, csr-dev:scan_c41_node_must_have_the_testnet_genesis_and_return_the_sent_hash.
-- C42 (Service catalog and csr-dev), FIXED: Group 8. Fix: checked_header (devtools/csr-dev/src/chain.rs) hashes the header locally, refuses a hash mismatch and a timestamp more than 10 minutes ahead of the local clock; clock_update also checks the config cel. Tests: csr-dev:scan_c42_tip_header_is_hashed_locally_and_not_ahead_of_the_clock.
+| ID | Area | Result | What holds now | Tests |
+|---|---|---|---|---|
+| C1 | Linux installer | fixed | An RPC URL from `ckb.toml`, a config or `--rpc` is accepted only as a loopback address with a port, and config values are written as data, never run as commands. | node, 6 |
+| C2 | Linux installer | fixed | A node key path is used only if it is a plain absolute path, and it is written as data, never run. | node, 5 |
+| C62 | Linux installer | fixed | A key path with characters that mean something in a systemd unit is skipped and never written into a unit. | node, 2 |
+| C16 | Linux installer | fixed | The installer checks the signature of `SHA256SUMS` with the same key as the self-updater before it trusts any hash; an unsigned or changed release installs nothing. | node, 9 |
+| L1 | Linux installer | fixed | The release file name taken from `SHA256SUMS` must have the expected form; other names are refused. | node, 1 |
+| C8 | Linux installer | fixed | Root no longer changes owner or mode of files in the data folder by path, and config edits there refuse links. | node, 6 (with `scan_c48_…`) |
+| C15 | Linux installer | fixed | The `csr` account gets read access only to a node key given with `--key` or found by the installer's own search. | node, 4 |
+| C31 | Linux installer | fixed | Old files are migrated only if they are regular files, never through links. | node, 3 |
+| C22 | Self-updater | fixed | The update helper runs every file operation in the update folder as the fixed `csr` account. | node, 3 |
+| N1 | Self-updater | hardened | The update helper copies staged files with a size limit. | node, 2 |
+| C57 | Runner as root | fixed | Config, backup and lock files are written without following links; as root, a config in a folder another account controls is refused. | runner, 4 |
+| C61 | Runner as root | fixed | The deletion log is opened without following links, and root refuses to work on a data folder it does not own. | runner, 2 |
+| N2 | Runner as root | fixed | Commands run as root refuse a key folder that another account controls. | runner, 2 |
+| C24 | Windows installer | fixed | Read access to the node key is granted only for a local path that passed all checks, and only after confirmation. | node, 1 |
+| C43 | Windows installer | fixed | `install.cmd` and `uninstall.cmd` start PowerShell and system tools by their full path. | node, 1 |
+| C44 | Windows installer | fixed | `-RepairDataRoot` checks the whole data folder for links before any recursive change. | node, 1 |
+| C45 | Windows installer | fixed | An update stops the CSR services before it checks the data folder, and checks for links again before it changes permissions. | node, 1 |
+| C46 | Windows installer | fixed | A new data folder gets its final permissions in the call that creates it. | node, 1 |
+| C49 | Windows installer | fixed | Folders of running `ckb.exe` processes are used only if they are local absolute paths on a fixed drive. | node, 2 |
+| C50 | Windows installer | fixed | After a repair, owner and permissions of every item are checked; any problem stops the install. | node, 1 |
+| C51 | Windows installer | fixed | Before the TRUST question, every file and folder is listed with its owner. | node, 1 |
+| C54 | Windows installer | fixed | Owner and permissions of every item of an existing data folder are checked, not only the top folder. | node, 1 |
+| C64 | Windows installer | fixed | A folder that cannot be listed counts as a problem, and links are never entered. | node, 1 |
+| C152 | Windows installer | fixed | A key path from the config is used only if it is a local absolute path. | node, 1 |
+| L4 | Windows installer | hardened | The installer does not start `csr.exe` as Administrator with a config whose key path is not local. | node, 1 |
+| N3 | Windows installer | fixed | The uninstaller does not open a key path that is not local, and deletes links in the data folder without following them. | node, 1 |
+| C35 | Service manifests | fixed | Manifest paths that name a network share, a device, a drive or a stream are refused before any file is opened. | runner, 3 |
+| C36 | Service manifests | fixed | `csr service add-local` reads only regular files of limited size. | runner, 2 |
+| C3 | Dashboard | fixed | Settings changes are read into a strict form; a payout change always needs the password. | runner, 2 (with `scan_c30_…`) |
+| C17 | Dashboard | fixed | Login and other request bodies have size limits. | runner, 1 |
+| C56 | Dashboard | fixed | One client behind a trusted proxy cannot take all server slots. | runner, 1 |
+| C53 | Dashboard | fixed | A client that does not read its answers loses its slot after a write timeout. | runner, 1 |
+| C12 | Ping listener | fixed | Rejected ping requests are summarised in the log, and warnings survive a flood of other log lines. | runner, 2 |
+| C32 | Ping listener | fixed | The challenge allowance is kept per sender address and monitor key, in a bounded table. | runner, 2 |
+| C33 | Ping listener | fixed | A ping connection is closed after one request. | runner, 1 |
+| C6 | Chain listings | fixed | Text from the chain is escaped before it is printed in the terminal. | runner, 3 (with `scan_c7_…`) |
+| C13 | Chain listings | fixed | The services page shows only the manifest that the operator approved for that service. | node, 3 |
+| C10 | Chain listings | fixed | Large cells without the job type do not stop job discovery. | runner, 1 |
+| C55 | Chain listings | fixed | Old cells under the job lock cannot hide new jobs. | runner, 1 |
+| C59 | Chain listings | fixed | Many registry cells do not stop the runner from finding its own registration. | runner, 1 |
+| C63 | Chain listings | fixed | Large registry cells do not stop the registration lookup. | runner, 1 |
+| C37 | Wallet | fixed | A false tip from the node cannot lock the wallet. | runner, 1 |
+| C29 | Wallet | fixed | Many small cells sent to the wallet do not disable it. | runner, 2 |
+| C18 | Wallet | fixed | Block rewards are used as wallet inputs only after they have matured. | runner, 2 |
+| C4 | Keeper and jobs | fixed | A job that fails under its own cycle or fee limit ends without counting against the service. | runner, 3 |
+| C39 | Keeper and jobs | fixed | The refund locks of runnable jobs cannot be pushed out by other job creators. | runner, 2 |
+| C14 | Keeper and jobs | hardened | Cached verified cells are copies, not views into whole transactions, and are counted against the cache limit. | runner, 1 |
+| C19 | Keeper and jobs | hardened | Found refund locks are copies, not views into whole transactions. | runner, 1 |
+| C20 | Service storage | fixed | Storage changes of a run that does not succeed are rolled back. | runner, 2 |
+| C60 | Service storage | fixed | Deletion rules for cells that can never exist free their slots. | runner, 2 (with `audit_p1_12_…`) |
+| C11 | Service catalog | hardened | The catalog table has a row limit, and removed rows expire. | runner, 1 |
+| C40 | Service catalog | hardened | The status page looks up single catalog rows instead of loading the whole table. | runner, 1 |
+| C47 | Service catalog | hardened | Cells with oversized lock args are skipped. | runner, 1 |
+| C28 | csr-dev | hardened | Cell searches are exact, and csr-dev checks the lock of each cell itself. | csr-dev, 1 |
+| C41 | csr-dev | hardened | Input values come from the verified creating transaction, and the node must have the testnet genesis. | csr-dev, 2 |
+| C42 | csr-dev | hardened | Block headers are hashed locally, and timestamps ahead of the local clock are refused. | csr-dev, 1 |
 
 No candidate was rejected outright: every candidate that was not fixed was either already fixed by the earlier review
 or the planned contract redeploy (`KNOWN`), shared a root cause with another row (`DUPLICATE`), or was a review lead
 where nothing needed a change (`NO-ISSUE`). No row was deferred to 0.7.2. The three `KNOWN` rows describe the contract
-binaries pinned in the old testnet deployment; the current sources already stop them, and they stay exploitable on the
-live testnet deployment until the redeploy.
+binaries of the old testnet deployment, which the 0.7.1 redeploy replaces; the current contract sources stop them.
 
-The 90 Low candidates were not decided; they wait for 0.7.2.
+The 90 Low candidates were not decided; they are planned for 0.7.2.
 
 Limits: the plugin and these checks read and tested code; they are not a proof of absence of faults. The Windows fixes
 are content-tested only (the tests read the PowerShell and command files) until the owner's Windows VM test. Candidates
