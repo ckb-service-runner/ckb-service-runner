@@ -215,6 +215,26 @@ pub fn explain_error(status: u16, err: &str, reason: Option<&str>) -> String {
     format!("{msg} ({hint})")
 }
 
+/// The body of `POST /v1/attest` (`spec/ping-protocol.md` §5a). `registry_type_hash` is the registry
+/// deployment this runner uses, the value the attestation message signs (`0x` + 64 lower-case hex).
+fn request_body(
+    peer_id: &str,
+    service_pubkey: &str,
+    network: &str,
+    binding_sig: &str,
+    stake: &str,
+    registry_type_hash: &[u8; 32],
+) -> Value {
+    json!({
+        "peer_id": peer_id,
+        "service_pubkey": service_pubkey,
+        "network": network,
+        "binding_sig": binding_sig,
+        "stake": stake,
+        "registry_type_hash": format!("0x{}", hex::encode(registry_type_hash)),
+    })
+}
+
 /// Requests and checks the monitor's `CSR-ATTEST-v2` attestation for this node, `stake` and the
 /// configured registry deployment; returns it.
 pub async fn request(
@@ -255,13 +275,14 @@ pub async fn request(
     let http = crate::network::http_client(Duration::from_secs(15))?;
     let resp = http
         .post(format!("{base}/v1/attest"))
-        .json(&json!({
-            "peer_id": peer_id,
-            "service_pubkey": service_pubkey,
-            "network": cfg.network,
-            "binding_sig": binding_sig,
-            "stake": stake,
-        }))
+        .json(&request_body(
+            &peer_id,
+            service_pubkey,
+            &cfg.network,
+            &binding_sig,
+            stake,
+            &registry_type_hash,
+        ))
         .send()
         .await
         .map_err(|e| format!("monitor request failed: {}", e.without_url()))?;
@@ -439,6 +460,22 @@ mod tests {
         short["signature"] = json!("0x00");
         assert!(run_check(&short, &pk).unwrap_err().contains("monitor key"));
         assert!(run_check(&Value::Null, &pk).is_err());
+    }
+
+    #[test]
+    fn request_body_names_registry_type_hash() {
+        let rth = [0xABu8; 32];
+        let body = request_body(PEER, SVC, "testnet", "0xsig", &stake(), &rth);
+        let want = format!("0x{}", "ab".repeat(32));
+        assert_eq!(body["registry_type_hash"], json!(want));
+        // The same value the attestation message signs and `check` compares.
+        assert_eq!(hex::decode(&want[2..]).unwrap(), rth);
+        assert_eq!(body["peer_id"], json!(PEER));
+        assert_eq!(body["service_pubkey"], json!(SVC));
+        assert_eq!(body["network"], json!("testnet"));
+        assert_eq!(body["binding_sig"], json!("0xsig"));
+        assert_eq!(body["stake"], json!(stake()));
+        assert_eq!(body.as_object().unwrap().len(), 6);
     }
 }
 

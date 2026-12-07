@@ -137,15 +137,22 @@ the check-in goes to each monitor; attestations (§5a) are requested from the fi
 
 ```json
 {"peer_id":"Qm…","service_pubkey":"0x02…","binding_sig":"0x…","network":"testnet",
- "stake":"0x<64 hex>:<index>"}
+ "stake":"0x<64 hex>:<index>","registry_type_hash":"0x<64 hex>"}
 ```
 
 - `peer_id`, `service_pubkey`, `binding_sig`, `network` as in the check-in (§3); `binding_sig` is the Binding message.
 - `stake` is the out point of the Nervos DAO deposit the registration will reference (registry field `stake`),
   `0x` + 64 lower-case hex digits of the tx hash, `:`, the output index in decimal. CSR refuses a malformed value
   before sending anything.
+- `registry_type_hash` (since 0.7.1, optional for the monitor) is the type hash of the registry deployment this
+  runner uses, `0x` + 64 lower-case hex digits: the same value the attestation message signs (`CSR-ATTEST-v2`,
+  `spec/registry.md` §3). A monitor that does not know the field ignores it; a monitor that serves several
+  deployments uses it to choose which one to attest for. CSR checks the `registry_type_hash` of the reply against
+  its own in either case.
 
-Replies: `200` with the attestation JSON (`{peer_id, service_pubkey, network, network_id, expiry_ms, signature}`);
+Replies: `200` with the `CSR-ATTEST-v2` attestation JSON (`{peer_id, service_pubkey, network, network_id, expiry_ms,
+stake, registry_type_hash, signature}`; `registry_type_hash` is the deployment the attestation signs, and CSR refuses
+a reply whose `stake` or `registry_type_hash` differs from its own);
 errors are JSON `{"error": "<code>"}`, optionally with `"reason"`. Errors and replies are listed in the one table in
 `spec/monitor-public-api.md` (`POST /v1/attest`). CSR prints the status, `error`, `reason` and a hint
 (e.g. `monitor replied 403 stake_invalid: too_small (the deposit must be at least 10,000 CKB)`) and exits non-zero.
