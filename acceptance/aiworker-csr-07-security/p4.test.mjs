@@ -98,10 +98,11 @@ test('release docs describe the CI flow and the verification', () => {
   assert.match(d, /offline/i);
 });
 
-test('changelog has an Unreleased section', () => {
+test('changelog has the 0.7.0 section', () => {
+  // Written under "## Unreleased"; released as 0.7.0.
   const c = read('CHANGELOG.md');
   assert.match(c, /^## Unreleased/m);
-  const sec = c.split(/^## Unreleased/m)[1].split(/^## /m)[0];
+  const sec = c.split(/^## 0\.7\.0/m)[1].split(/^## /m)[0];
   assert.match(sec, /NT SERVICE|service account/i);
   assert.match(sec, /provenance/i);
 });
