@@ -71,8 +71,22 @@ fn cached(op: &OutPoint) -> Option<VerifiedCell> {
     c.cells.get(op.as_slice()).cloned()
 }
 
+/// What an entry keeps in memory: its data, its output and the key.
+fn entry_bytes(cell: &VerifiedCell) -> usize {
+    cell.data.len() + cell.output.as_slice().len() + cell.out_point.as_slice().len()
+}
+
 fn remember(cell: &VerifiedCell) {
-    let len = cell.data.len();
+    // Own copies of every part: a slice of the creating transaction would keep the whole transaction
+    // (witnesses included) in memory.
+    let (Ok(output), Ok(out_point)) = (
+        CellOutput::from_slice(cell.output.as_slice()),
+        OutPoint::from_slice(cell.out_point.as_slice()),
+    ) else {
+        return;
+    };
+    let cell = VerifiedCell { out_point, output, data: Bytes::copy_from_slice(&cell.data) };
+    let len = entry_bytes(&cell);
     if len > CACHE_DATA_BYTES {
         return;
     }
@@ -84,9 +98,6 @@ fn remember(cell: &VerifiedCell) {
         *c = Cache::default();
     }
     c.data_bytes = c.data_bytes.saturating_add(len);
-    let mut cell = cell.clone();
-    // Own copy: a slice would keep the whole creating transaction in memory.
-    cell.data = Bytes::copy_from_slice(&cell.data);
     c.cells.insert(cell.out_point.as_slice().to_vec(), cell);
 }
 
@@ -332,6 +343,36 @@ pub fn check(
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    /// Whether `part` lies inside the buffer of `whole`.
+    fn inside(part: &[u8], whole: &[u8]) -> bool {
+        let (p, w) = (part.as_ptr() as usize, whole.as_ptr() as usize);
+        p >= w && p + part.len() <= w + whole.len()
+    }
+
+    #[test]
+    fn scan_c14_cached_cell_does_not_keep_its_transaction() {
+        let witness = packed::Bytes::new_builder().extend(vec![7u8; 100_000].into_iter().map(Into::into)).build();
+        let tx = packed::Transaction::new_builder()
+            .raw(
+                packed::RawTransaction::new_builder()
+                    .outputs(vec![CellOutput::new_builder().capacity(1234u64).build()].pack())
+                    .outputs_data(vec![Bytes::from(vec![1u8, 2, 3]).pack()].pack())
+                    .build(),
+            )
+            .witnesses(vec![witness].pack())
+            .build();
+        let point = OutPoint::new_builder().tx_hash(tx.calc_tx_hash()).index(0u32).build();
+        let cell = output_of(&tx, &point).unwrap();
+        // The premise: the parsed cell is a view into the transaction.
+        assert!(inside(cell.output.as_slice(), tx.as_slice()));
+        remember(&cell);
+        let kept = cached(&point).unwrap();
+        assert!(!inside(kept.output.as_slice(), tx.as_slice()), "output still points into the transaction");
+        assert!(!inside(kept.out_point.as_slice(), tx.as_slice()));
+        assert_eq!(kept.capacity(), 1234);
+        assert!(entry_bytes(&kept) < 200);
+    }
     use crate::testnode::{key, output, rig};
 
     const CKB: u64 = crate::chain::CKB;

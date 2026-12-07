@@ -102,12 +102,24 @@ impl Rule {
     }
 }
 
+/// A file as a run first found it, and what the run left there last (hash; `None` = removed).
+struct Change {
+    name: String,
+    before: Option<Vec<u8>>,
+    last: Option<[u8; 32]>,
+}
+
+/// The changes of one run, so that a run that does not end well leaves nothing behind.
+type Journal = std::sync::Arc<std::sync::Mutex<Vec<Change>>>;
+
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
     code_hash: String,
     key: [u8; 32],
     per_service_quota: u64,
     total_quota: u64,
+    journal: Option<Journal>,
 }
 
 fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
@@ -201,7 +213,41 @@ impl Store {
             key,
             per_service_quota: per_service_quota_mb.saturating_mul(1024 * 1024),
             total_quota: total_quota_mb.saturating_mul(1024 * 1024),
+            journal: None,
         }
+    }
+
+    /// The same store, with a journal of its changes (shared by its clones): `rollback` on one of them undoes
+    /// them. Storage changes of a run are kept only if the run ends with status `ok`.
+    pub fn journaled(mut self) -> Store {
+        self.journal = Some(Journal::default());
+        self
+    }
+
+    /// Undoes the journaled changes, except for files that something else changed after the run (a rule
+    /// applied for a spent cell is not undone). Errors are returned after all files were tried.
+    pub fn rollback(&self) -> Result<(), String> {
+        let Some(journal) = &self.journal else { return Ok(()) };
+        let changes = std::mem::take(&mut *journal.lock().unwrap_or_else(|e| e.into_inner()));
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let s = self.lock()?;
+        let mut failed = None;
+        for c in changes.into_iter().rev() {
+            let now = fs::read(self.dir().join(&c.name)).ok().map(|d| ckb_hash::blake2b_256(d));
+            if now != c.last {
+                continue;
+            }
+            let done = match &c.before {
+                Some(d) => s.write_raw(&c.name, d).map(|_| ()),
+                None => s.remove_raw(&c.name).map(|_| ()),
+            };
+            if let Err(e) = done {
+                failed = Some(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     fn dir(&self) -> PathBuf {
@@ -354,6 +400,43 @@ struct Locked<'a> {
 impl Locked<'_> {
     /// Writes a file. More space is reserved first, within the limits if given.
     fn write(&self, name: &str, data: &[u8], limits: Option<Limits>) -> Result<Put, String> {
+        let before = self.before(name);
+        let put = self.write_raw_limited(name, data, limits)?;
+        if put == Put::Ok {
+            self.record(name, before, Some(ckb_hash::blake2b_256(data)));
+        }
+        Ok(put)
+    }
+
+    /// The file as it is now, if a journal is kept and the file is not in it yet.
+    fn before(&self, name: &str) -> Option<Option<Vec<u8>>> {
+        let journal = self.store.journal.as_ref()?;
+        if journal.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.name == name) {
+            return None;
+        }
+        Some(fs::read(self.store.dir().join(name)).ok())
+    }
+
+    fn record(&self, name: &str, before: Option<Option<Vec<u8>>>, last: Option<[u8; 32]>) {
+        let Some(journal) = &self.store.journal else { return };
+        let mut j = journal.lock().unwrap_or_else(|e| e.into_inner());
+        match (j.iter_mut().find(|c| c.name == name), before) {
+            (Some(c), _) => c.last = last,
+            (None, Some(before)) => j.push(Change { name: name.to_string(), before, last }),
+            (None, None) => {}
+        }
+    }
+
+    /// Puts a file back as it was; not journaled.
+    fn write_raw(&self, name: &str, data: &[u8]) -> Result<Put, String> {
+        self.write_raw_limited(name, data, None)
+    }
+
+    fn remove_raw(&self, name: &str) -> Result<bool, String> {
+        self.remove_unjournaled(name)
+    }
+
+    fn write_raw_limited(&self, name: &str, data: &[u8], limits: Option<Limits>) -> Result<Put, String> {
         let dir = self.store.dir();
         let path = dir.join(name);
         let old = disk::file_cost(&path);
@@ -377,6 +460,15 @@ impl Locked<'_> {
 
     /// Deletes a file; false if there is none.
     fn remove(&self, name: &str) -> Result<bool, String> {
+        let before = self.before(name);
+        let removed = self.remove_unjournaled(name)?;
+        if removed {
+            self.record(name, before, None);
+        }
+        Ok(removed)
+    }
+
+    fn remove_unjournaled(&self, name: &str) -> Result<bool, String> {
         let dir = self.store.dir();
         let path = dir.join(name);
         let bytes = disk::file_cost(&path).unwrap_or(0);
@@ -419,7 +511,9 @@ impl Locked<'_> {
     /// Applies the rules for a consumed out point: deletes their entries. A key without an entry gets a
     /// marker, so that it cannot be written later. `deleted` counts the deleted entries. If a step fails,
     /// its rule is kept and the others are still applied.
-    fn apply(&self, outpoint: &[u8; 36], deleted: &mut usize) -> Result<(), String> {
+    /// `mark` = false: a key without an entry gets no marker (used for a cell that can never exist, where no
+    /// later write needs to be refused, and the rule must not leave anything in the shared slots).
+    fn apply(&self, outpoint: &[u8; 36], deleted: &mut usize, mark: bool) -> Result<(), String> {
         let mut rules = self.store.load_rules()?;
         let op_hex = hex::encode(outpoint);
         let keys: std::collections::BTreeSet<String> =
@@ -433,7 +527,9 @@ impl Locked<'_> {
             match self.remove(&self.store.file_name(&key)) {
                 Ok(true) => *deleted += 1,
                 Ok(false) => {
-                    rules.consumed.insert(hk.clone());
+                    if mark {
+                        rules.consumed.insert(hk.clone());
+                    }
                 }
                 Err(e) => {
                     failed = Some(e);
@@ -505,12 +601,33 @@ pub fn apply_outpoint(
     outpoint: &[u8; 36],
     log: &mut dyn Write,
 ) -> (usize, Vec<String>) {
+    apply_outpoint_as(root, key, outpoint, log, true)
+}
+
+/// As `apply_outpoint` for a cell that can never exist (its creating transaction has no such output): the
+/// rules are removed and their entries deleted, but no marker is left, so nothing keeps a shared slot.
+pub fn apply_unspendable(
+    root: &Path,
+    key: &[u8; 32],
+    outpoint: &[u8; 36],
+    log: &mut dyn Write,
+) -> (usize, Vec<String>) {
+    apply_outpoint_as(root, key, outpoint, log, false)
+}
+
+fn apply_outpoint_as(
+    root: &Path,
+    key: &[u8; 32],
+    outpoint: &[u8; 36],
+    log: &mut dyn Write,
+    mark: bool,
+) -> (usize, Vec<String>) {
     let (mut all, mut errors) = (0, Vec::new());
     for dir in service_dirs(root) {
         let code_hash = dir_name(&dir);
         let store = Store::new(root, &code_hash, *key, 0, 0);
         let mut deleted = 0;
-        let applied = store.lock().and_then(|s| s.apply(outpoint, &mut deleted));
+        let applied = store.lock().and_then(|s| s.apply(outpoint, &mut deleted, mark));
         for _ in 0..deleted {
             let now = crate::run::now();
             let op_hex = hex::encode(outpoint);
@@ -611,6 +728,29 @@ mod tests {
         }
         assert!(s.delete(b"counter").unwrap());
         assert!(!s.delete(b"counter").unwrap());
+    }
+
+    #[test]
+    fn scan_c20_rollback_restores_and_never_undoes_later_changes() {
+        let tmp = crate::test_tmp();
+        let s = store(tmp.path(), 1);
+        s.put(b"old", b"before").unwrap();
+        let run = s.clone().journaled();
+        run.put(b"old", b"during").unwrap();
+        run.put(b"new", b"x").unwrap();
+        run.delete_on_consume(b"new", &[9; 36]).unwrap();
+        run.rollback().unwrap();
+        assert_eq!(s.get(b"old").unwrap().unwrap(), b"before");
+        assert_eq!(s.get(b"new").unwrap(), None);
+        assert_eq!(s.rules_len(), 0);
+        // A rule applied for a spent cell after the run's write is not undone by the rollback.
+        let run = s.clone().journaled();
+        run.put(b"k", b"v").unwrap();
+        run.delete_on_consume(b"k", &[8; 36]).unwrap();
+        let mut log = Vec::new();
+        apply_outpoint(tmp.path(), &[7; 32], &[8; 36], &mut log);
+        run.rollback().unwrap();
+        assert_eq!(s.get(b"k").unwrap(), None);
     }
 
     #[test]

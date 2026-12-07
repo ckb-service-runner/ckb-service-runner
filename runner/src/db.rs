@@ -549,6 +549,10 @@ impl Db {
              DELETE FROM settings WHERE key LIKE 'refund!_lock:%' ESCAPE '!';",
         )
         .map_err(|e| format!("cannot initialise database: {e}"))?;
+        if conn.prepare("SELECT live FROM refund_locks LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE refund_locks ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
+                .map_err(|e| format!("cannot migrate database: {e}"))?;
+        }
         // Added with the service catalog.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS catalog (
@@ -1402,22 +1406,37 @@ impl Db {
         rows.next().transpose().map_err(|e| e.to_string())
     }
 
-    /// Stores a refund lock and removes the oldest ones above the limit.
+    /// Stores a refund lock and removes the oldest unprotected ones above the limit. The lock of a job that
+    /// is runnable now (`protect_refund_locks`) is never removed to make room.
     pub fn put_refund_lock(&self, lock_hash: &str, script: &str, now: i64) -> Result<(), String> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT OR REPLACE INTO refund_locks (lock_hash, script, t) VALUES (?1, ?2, ?3)",
+            "INSERT INTO refund_locks (lock_hash, script, t) VALUES (?1, ?2, ?3)
+             ON CONFLICT(lock_hash) DO UPDATE SET script = ?2, t = ?3",
             params![lock_hash, script, now],
         )
         .and_then(|_| {
             c.execute(
-                "DELETE FROM refund_locks WHERE t <= ?1 OR lock_hash NOT IN
-                 (SELECT lock_hash FROM refund_locks ORDER BY t DESC, rowid DESC LIMIT ?2)",
+                "DELETE FROM refund_locks WHERE live = 0 AND (t <= ?1 OR lock_hash NOT IN
+                 (SELECT lock_hash FROM refund_locks WHERE live = 0 ORDER BY t DESC, rowid DESC LIMIT ?2))",
                 params![now - REFUND_LOCK_SECONDS, MAX_REFUND_LOCKS],
             )
         })
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    /// Marks the stored locks of the jobs that are runnable at this block (and only those) as protected from
+    /// eviction, and refreshes them. Their number is bounded by the job selection.
+    pub fn protect_refund_locks(&self, lock_hashes: &[String], now: i64) -> Result<(), String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE refund_locks SET live = 0 WHERE live <> 0", []).map_err(|e| e.to_string())?;
+        for h in lock_hashes {
+            tx.execute("UPDATE refund_locks SET live = 1, t = ?2 WHERE lock_hash = ?1", params![h, now])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Counts a start of a run. Stored before the work begins, so it stays if the runner ends during it.

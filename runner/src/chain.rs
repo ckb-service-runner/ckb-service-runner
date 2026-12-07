@@ -2284,7 +2284,7 @@ impl Chain {
                 return Ok(None);
             };
             if let Some(l) = tx.raw().outputs().into_iter().map(|o| o.lock()).find(|l| fits(l)) {
-                return Ok(Some(l));
+                return Ok(owned_script(&l));
             }
             // A recreated job cell is at the index of the job input, so that input is looked at first. The
             // transaction of an earlier run has only the runner's other inputs.
@@ -2300,7 +2300,7 @@ impl Chain {
                     continue;
                 };
                 if fits(&lock) {
-                    return Ok(Some(lock));
+                    return Ok(owned_script(&lock));
                 }
                 if lock == job_lock {
                     previous_job = Some(point);
@@ -3136,9 +3136,37 @@ pub fn check_skeleton_input(
     Err(format!("skeleton input {index} {reason}: a skeleton must not spend runner-owned cells"))
 }
 
+/// A copy of the script with its own buffer: a script read from a transaction is a view that keeps the
+/// whole transaction alive for as long as it is held.
+fn owned_script(s: &Script) -> Option<Script> {
+    Script::from_slice(s.as_slice()).ok()
+}
+
 #[cfg(test)]
 mod audit_guard_tests {
     use super::*;
+
+    #[test]
+    fn scan_c19_found_refund_lock_is_not_a_view_into_the_transaction() {
+        let lock = Script::new_builder().args(Bytes::from(vec![5u8; 20]).pack()).build();
+        let tx = packed::Transaction::new_builder()
+            .raw(
+                packed::RawTransaction::new_builder()
+                    .outputs(vec![packed::CellOutput::new_builder().lock(lock.clone()).build()].pack())
+                    .build(),
+            )
+            .witnesses(vec![Bytes::from(vec![9u8; 100_000]).pack()].pack())
+            .build();
+        let inside = |s: &Script| {
+            let (p, w) = (s.as_slice().as_ptr() as usize, tx.as_slice().as_ptr() as usize);
+            p >= w && p + s.as_slice().len() <= w + tx.as_slice().len()
+        };
+        let view = tx.raw().outputs().get(0).unwrap().lock();
+        assert!(inside(&view), "premise: a script read from a transaction is a view");
+        let owned = owned_script(&view).unwrap();
+        assert_eq!(owned, lock);
+        assert!(!inside(&owned));
+    }
     use crate::testnode::{deployed, deployment, hx as hex0x, job_data, key, output, rig, script_json, Rig};
 
     /// The scripts of the A8 deployment.

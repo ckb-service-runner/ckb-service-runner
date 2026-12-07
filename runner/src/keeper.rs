@@ -500,6 +500,9 @@ impl Keeper {
             .filter_map(|(op, v)| Some((op.clone(), v.result.as_ref().err().copied()?)))
             .collect();
         plan.exclude(&refused);
+        // The refund locks of the jobs that can run now are not evicted by other jobs' locks.
+        let live: Vec<String> = plan.selected.iter().map(|j| hex::encode(&j.refund_lock_hash)).collect();
+        st.db.protect_refund_locks(&live, crate::run::now())?;
         jobs::store(&st.db, &plan)?;
         let gone = self.reconcile(st, &plan, &data, complete)?;
         self.check_spent(st, cfg, tip.number, gone).await?;
@@ -610,10 +613,6 @@ impl Keeper {
             Some(s) => Some(s),
             None => self.chain.find_lock(&job.outpoint, &job.refund_lock_hash).await?,
         };
-        if let Some(s) = &found {
-            // Also when it was stored: a lock in use stays.
-            st.db.put_refund_lock(&key, &hex::encode(s.as_slice()), now)?;
-        }
         Ok(found)
     }
 
@@ -635,6 +634,11 @@ impl Keeper {
         };
         let run = run_job(job, data, Some(lock.clone()), None).map_err(|_| Exclusion::NotVerified)?;
         self.chain.trial_settlement(ctx, &run).await?;
+        // Only a lock of a job that can be settled is stored: a refused job adds nothing to the shared table.
+        let key = hex::encode(&job.refund_lock_hash);
+        st.db
+            .put_refund_lock(&key, &hex::encode(lock.as_slice()), crate::run::now())
+            .map_err(|_| Exclusion::CheckFailed)?;
         Ok(lock)
     }
 
@@ -1037,7 +1041,9 @@ impl Keeper {
                     st.storage_key,
                     quotas.0,
                     quotas.1,
-                );
+                )
+                .journaled();
+                let undo = store.clone();
                 let state = HostState::new(vtx, block_info)
                     .with_stop(stop.clone())
                     .with_store(store)
@@ -1058,6 +1064,12 @@ impl Keeper {
                     h("running", &service);
                 }
                 let outcome = runtime::run(&loaded.program, state, lim);
+                // Storage changes stay only if the run ends with status `ok`.
+                if !outcome.as_ref().is_ok_and(|(o, _)| o.status == Status::Ok) {
+                    if let Err(e) = undo.rollback() {
+                        tracing::warn!("run {id}: cannot undo the storage changes: {e}");
+                    }
+                }
                 if let Err(e) = st.db.end_run_start(id) {
                     tracing::warn!("run {id}: {e}");
                 }
@@ -1513,6 +1525,17 @@ fn open_jobs(st: &AppState, list: &[Job]) -> Result<Vec<Open>, String> {
     Ok(open)
 }
 
+/// A run that ran out of cycles under a limit the job creator chose (below the runner's own limit) says
+/// nothing about the service; every other failure does.
+fn job_caused_failure(status: Status, job_max_cycles: u64, runner_limit: u64) -> bool {
+    status == Status::CyclesExceeded && job_max_cycles < runner_limit
+}
+
+/// The skeleton's fee is above the fee the job allows: the job's terms, not the service.
+fn fee_limit_failure(text: &str) -> bool {
+    text.contains("the job's max_fee_shannons")
+}
+
 /// Builds, signs and sends the transaction of one run.
 struct Submission {
     chain: Arc<Chain>,
@@ -1561,8 +1584,19 @@ impl Submission {
     fn fail(&self, id: i64, why: Failure) -> Result<Option<RunContext>, String> {
         self.st.db.set_run_state(id, FAILED, Some(&why))?;
         if !why.temporary {
-            self.st.db.record_failure(id, self.tip, true)?;
+            if fee_limit_failure(&why.text) {
+                self.st.db.end_job(id)?;
+            } else {
+                self.st.db.record_failure(id, self.tip, true)?;
+            }
         }
+        Ok(None)
+    }
+
+    /// The run failed under the job's own cycle limit: the job ends, but the service is not blamed.
+    fn fail_of_job(&self, id: i64, why: Failure) -> Result<Option<RunContext>, String> {
+        self.st.db.set_run_state(id, FAILED, Some(&why))?;
+        self.st.db.end_job(id)?;
         Ok(None)
     }
 
@@ -1586,6 +1620,10 @@ impl Submission {
                 Some(m) => format!("{} (exit {}): {m}", o.status.as_str(), o.exit_code),
                 None => format!("{} (exit {})", o.status.as_str(), o.exit_code),
             };
+            let limit = self.st.config.read().unwrap_or_else(|x| x.into_inner()).limits.max_cycles_per_job;
+            if !node_unavailable && job_caused_failure(o.status, e.job.max_cycles, limit) {
+                return self.fail_of_job(e.run_id, Failure { temporary: false, text });
+            }
             return self.fail(e.run_id, Failure { temporary: node_unavailable, text });
         }
         // `parse_skeleton` refuses a larger one, so it cannot be settled anyway.
@@ -2862,9 +2900,12 @@ mod audit_selection_tests {
     async fn a_service_with_six_failed_runs_is_skipped_for_100_blocks() {
         let mut r = ready().await;
         r.cfg.limits.max_concurrent_jobs = 1;
-        let fails = job_data(TIP, MAX_FEE, 1, 5000, &refund(), 1);
+        // A service that never ends fails at the runner's own limit: that points at the service.
+        r.cfg.limits.max_cycles_per_job = 1_000_000;
+        let broken = r.add_service(&crate::testnode::loop_elf());
+        let fails = job_data(TIP, MAX_FEE, 1_000_000, 5000, &refund(), 1);
         for _ in 0..8 {
-            r.add_job(400 * CKB, &fails, &refund());
+            r.add_job_for(&broken, 400 * CKB, &fails, &refund());
         }
         let mut k = Runner::new(&r).await;
         // Blocks 1000 to 1005, then it is skipped until 1104.
@@ -2874,7 +2915,7 @@ mod audit_selection_tests {
         assert!(reasons.iter().all(|x| x.as_deref() == Some("service_failing")), "{reasons:?}");
         // Another service goes on.
         let other = r.add_service(&call_elf(&[], b"other"));
-        let data = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let data = job_data(TIP, MAX_FEE, 1_000_000, 5000, &refund(), 1);
         let job = r.add_job_for(&other, 400 * CKB, &data, &refund());
         k.blocks(&r, 1).await;
         assert_eq!(r.run_of(&job).0, SUBMITTING);
@@ -2884,6 +2925,67 @@ mod audit_selection_tests {
             k.tick(&r).await;
             assert_eq!(k.executed(), executed, "{tip}");
         }
+    }
+
+    /// Runs one job of a service that stores `key` and then ends; `max_cycles` limits the run.
+    async fn stores_then_ends(r: &mut Rig, key: &[u8], max_cycles: u64) -> (String, Option<u64>, String) {
+        let elf = call_elf(&[(7011, &[Arg::Data, Arg::N(key.len() as u32), Arg::Data, Arg::N(key.len() as u32)])], key);
+        let service = r.add_service(&elf);
+        let data = job_data(TIP, MAX_FEE, max_cycles, 5000, &refund(), 1);
+        r.add_job_for(&service, 400 * CKB, &data, &refund());
+        let mut k = Runner::new(r).await;
+        for _ in 0..4 {
+            k.blocks(r, 1).await;
+            r.w.lock().unwrap().mine();
+        }
+        let all = r.st.db.runs().unwrap();
+        let run = all.iter().find(|x| x.code_hash.eq_ignore_ascii_case(&service)).unwrap_or_else(|| panic!("{} {:?}", service, all.iter().map(|x| (&x.code_hash, &x.state)).collect::<Vec<_>>()));
+        (service, run.cycles, run.error.clone().unwrap_or_default())
+    }
+
+    fn stored(r: &Rig, service: &str, key: &[u8]) -> bool {
+        let root = r.st.net_dir.join(&r.cfg.storage.path);
+        let id = service.trim_start_matches("0x");
+        crate::storage::Store::new(&root, id, r.st.storage_key, 64, 256).get(key).unwrap().is_some()
+    }
+
+    #[tokio::test]
+    async fn scan_c20_storage_of_an_aborted_run_does_not_persist() {
+        let mut r = ready().await;
+        r.cfg.limits.max_concurrent_jobs = 1;
+        // A finished run keeps its write, and says how many cycles the program needs.
+        let (ok, cycles, _) = stores_then_ends(&mut r, b"k", 1_000_000).await;
+        assert!(stored(&r, &ok, b"k"));
+        let need = cycles.expect("cycles of the finished run");
+        // The same program under a limit that ends it after the write: nothing stays.
+        let (cut, _, error) = stores_then_ends(&mut r, b"j", need - 1).await;
+        assert!(error.contains("cycles_exceeded"), "the run was cut: {error}");
+        assert!(!stored(&r, &cut, b"j"), "the write of an aborted run was kept");
+    }
+
+    #[tokio::test]
+    async fn scan_c4_jobs_failing_under_their_own_cycle_limit_do_not_lock_the_service() {
+        let mut r = ready().await;
+        r.cfg.limits.max_concurrent_jobs = 1;
+        let fails = job_data(TIP, MAX_FEE, 1, 5000, &refund(), 1);
+        for _ in 0..8 {
+            r.add_job(400 * CKB, &fails, &refund());
+        }
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 20).await;
+        assert_eq!(k.executed(), 8, "all cheap jobs ran once and ended");
+        let honest = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        let job = r.add_job(400 * CKB, &honest, &refund());
+        k.blocks(&r, 1).await;
+        assert_eq!(r.run_of(&job).0, SUBMITTING, "the service is not skipped");
+    }
+
+    #[test]
+    fn scan_c4_only_service_failures_count() {
+        assert!(job_caused_failure(Status::CyclesExceeded, 1, 1000));
+        assert!(!job_caused_failure(Status::CyclesExceeded, 1000, 1000));
+        assert!(!job_caused_failure(Status::ScriptError, 1, 1000));
+        assert!(!job_caused_failure(Status::Timeout, 1, 1000));
     }
 
     #[tokio::test]
@@ -3148,6 +3250,42 @@ mod audit_selection_tests {
         r.add_registration(&r.registration());
         r.add_wallet(1000 * CKB);
         assert_run_once(&r, &job).await;
+    }
+
+    #[test]
+    fn scan_c39_locks_of_runnable_jobs_survive_other_creators() {
+        let db = crate::db::Db::open_memory();
+        let t = 1_000_000;
+        db.put_refund_lock("honest", "bb", t).unwrap();
+        db.protect_refund_locks(&["honest".to_string()], t).unwrap();
+        for n in 0..3000 {
+            db.put_refund_lock(&format!("{n:04}"), "aa", t + 1 + n).unwrap();
+        }
+        assert_eq!(db.refund_lock("honest", t + 4000).unwrap(), Some("bb".into()));
+        // The unprotected ones stay bounded.
+        assert_eq!(db.refund_lock("0000", t + 4000).unwrap(), None);
+        // Once the job is no longer runnable its entry can go.
+        db.protect_refund_locks(&[], t + 4000).unwrap();
+        for n in 0..1100 {
+            db.put_refund_lock(&format!("x{n:04}"), "aa", t + 5000 + n).unwrap();
+        }
+        assert_eq!(db.refund_lock("honest", t + 7000).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn scan_c39_a_refused_job_stores_no_refund_lock() {
+        let r = ready().await;
+        // max_fee 0: the trial settlement refuses it.
+        let data = job_data(TIP, 0, CYCLES, 5000, &refund(), 1);
+        r.add_job(400 * CKB, &data, &refund());
+        let mut k = Runner::new(&r).await;
+        k.blocks(&r, 2).await;
+        let key = hex::encode(refund().calc_script_hash().as_slice());
+        assert_eq!(r.st.db.refund_lock(&key, crate::run::now()).unwrap(), None);
+        let ok = job_data(TIP, MAX_FEE, CYCLES, 5000, &refund(), 1);
+        r.add_job(400 * CKB, &ok, &refund());
+        k.blocks(&r, 1).await;
+        assert!(r.st.db.refund_lock(&key, crate::run::now()).unwrap().is_some());
     }
 
     #[test]

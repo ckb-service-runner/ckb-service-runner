@@ -179,11 +179,18 @@ pub fn run_local(
         identity.storage_key,
         cfg.storage.per_service_quota_mb,
         cfg.storage.total_quota_mb,
-    );
+    )
+    .journaled();
+    let undo = store.clone();
     let state = HostState::new(vtx, block_info)
         .with_store(store)
         .with_signer(identity.service_key, service_id);
-    let (out, _) = runtime::run(&service.elf, state, limits)?;
+    let ran = runtime::run(&service.elf, state, limits);
+    // Storage changes stay only if the run ends with status `ok`.
+    if !ran.as_ref().is_ok_and(|(o, _)| o.status == runtime::Status::Ok) {
+        undo.rollback()?;
+    }
+    let (out, _) = ran?;
     if let Some(e) = &out.error {
         eprintln!("vm: {e}");
     }

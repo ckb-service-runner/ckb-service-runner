@@ -206,6 +206,8 @@ struct Wait {
     pages: SpenderSearch,
     next: u64,
     blocks: u64,
+    /// The creating transaction has no such output: the cell can never exist.
+    never: bool,
 }
 
 /// Follows the spends of watched cells (`0x<tx hash>:<index>`).
@@ -226,6 +228,12 @@ impl SpendWatch {
 
     pub fn is_due(&self, outpoint: &str, tip: u64) -> bool {
         self.waits.get(outpoint).is_none_or(|w| tip >= w.next)
+    }
+
+    /// Whether the last check found that the cell can never exist (its verified creating transaction has no
+    /// such output).
+    pub fn never_exists(&self, outpoint: &str) -> bool {
+        self.waits.get(outpoint).is_some_and(|w| w.never)
     }
 
     /// Forgets when to check the cells for which `keep` is false.
@@ -267,6 +275,7 @@ impl SpendWatch {
             // The hash of a transaction fixes its outputs, so this cell can never exist.
             if parent.tx.as_ref().is_some_and(|t| index as usize >= t.raw().outputs().len()) {
                 wait.next = u64::MAX;
+                wait.never = true;
                 return Ok(None);
             }
             found = round.find_spender(&point, &mut wait.pages).await?;
@@ -413,7 +422,18 @@ impl RuleWatch {
             let check = self.spends.check(&st.db, &mut round, &cell, tip, confirmations);
             let spend = match tokio::time::timeout(CHECK_TIMEOUT, check).await {
                 Ok(Ok(Some(spend))) => spend,
-                Ok(Ok(None)) => continue,
+                Ok(Ok(None)) => {
+                    // A rule for a cell that can never be spent must not keep one of the service's slots.
+                    // Nothing is asked again: the hash of the creating transaction fixes its outputs.
+                    if self.spends.never_exists(&cell) {
+                        let (root, key) = (root.clone(), key.clone());
+                        let errors = blocking(move || apply_unspendable(&root, &key, &op)).await?;
+                        for e in errors {
+                            tracing::warn!("delete_on_consume: {cell}: {e}");
+                        }
+                    }
+                    continue;
+                }
                 Ok(Err(e)) => {
                     tracing::debug!("delete_on_consume: {cell}: {}", printable(&e));
                     continue;
@@ -454,8 +474,19 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 /// Applies the rules for a spent cell and logs the deletions; returns the errors.
 fn apply(root: &std::path::Path, key: &[u8; 32], op: &[u8; 36]) -> Vec<String> {
+    apply_with(root, key, op, storage::apply_outpoint)
+}
+
+/// As `apply`, for a cell that can never exist: no marker is left.
+fn apply_unspendable(root: &std::path::Path, key: &[u8; 32], op: &[u8; 36]) -> Vec<String> {
+    apply_with(root, key, op, storage::apply_unspendable)
+}
+
+type Applier = fn(&std::path::Path, &[u8; 32], &[u8; 36], &mut dyn std::io::Write) -> (usize, Vec<String>);
+
+fn apply_with(root: &std::path::Path, key: &[u8; 32], op: &[u8; 36], by: Applier) -> Vec<String> {
     let mut log = Vec::new();
-    let (_, errors) = storage::apply_outpoint(root, key, op, &mut log);
+    let (_, errors) = by(root, key, op, &mut log);
     for line in String::from_utf8_lossy(&log).lines() {
         tracing::info!("{line}");
     }
@@ -699,7 +730,31 @@ mod tests {
         let root = r.st.net_dir.join(&r.cfg.storage.path);
         let rules = storage::rules_by_service(&root, &r.st.storage_key);
         let left: Vec<usize> = rules.iter().map(|(_, ops)| ops.as_ref().unwrap().len()).collect();
-        assert_eq!(left, [256, 256]);
+        // The rules of "aa" are gone: they named outputs that cannot exist.
+        assert_eq!(left, [256]);
+    }
+
+    #[tokio::test]
+    async fn scan_c60_rules_for_cells_that_can_never_exist_free_their_slots() {
+        let r = rig().await;
+        let a = store(&r, "aa");
+        let lock = key(0x67).1;
+        let big = r.w.lock().unwrap().create(&[(output(100_000 * CKB, &lock, None), vec![1; 100])]);
+        a.put(b"k0", b"value").unwrap();
+        for n in 1..=256u32 {
+            let k = format!("k{}", n - 1);
+            a.put(k.as_bytes(), b"value").unwrap();
+            a.delete_on_consume(k.as_bytes(), &op(&format!("{big}:{n}"))).unwrap();
+        }
+        let more = a.delete_on_consume(b"other", &op(&format!("{big}:999")));
+        assert_eq!(more.unwrap(), crate::storage::Put::QuotaExceeded);
+        let mut w = RuleWatch::new();
+        for n in 0..6 {
+            round(&mut w, &r, 1000 + n).await;
+        }
+        // The rules are gone, and so are the values that hung on them.
+        assert_eq!(a.delete_on_consume(b"other", &op(&format!("{big}:999"))).unwrap(), crate::storage::Put::Ok);
+        assert!(a.get(b"k5").unwrap().is_none());
     }
 
     #[test]
