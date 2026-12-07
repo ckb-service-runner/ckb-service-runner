@@ -1,5 +1,5 @@
 // Scan verification, group 2: values from less trusted places in scripts/install.sh, and the release signature.
-// Regression tests (see docs/security-testing.md). Run: node --test tests/scan/
+// Regression tests (see docs/security-testing.md). Run: node --test tests/scan/*.test.mjs
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

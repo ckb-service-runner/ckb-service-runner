@@ -1,5 +1,5 @@
 // Scan verification, group 3: root file operations on paths the csr account can change (scripts/install.sh,
-// scripts/install-update.sh). Regression tests (see docs/security-testing.md). Run: node --test tests/scan/
+// scripts/install-update.sh). Regression tests (see docs/security-testing.md). Run: node --test tests/scan/*.test.mjs
 // The tests run as an ordinary user: the "csr" side is simulated with files and links this user owns, and
 // root-only commands (chown, setfacl, runuser, systemctl) are stubbed and recorded.
 import { test } from 'node:test';
