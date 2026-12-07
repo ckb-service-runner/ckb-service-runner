@@ -556,6 +556,11 @@ fn clock_update(ctx: &Ctx, path: &Path) -> Result<Value, String> {
         return Err("config cell data is malformed".into());
     }
     let type_script = config_type_script(&dep)?;
+    // The cell as the node listed it must be what its creating transaction says.
+    let (vcap, vlock, vtype, vdata) = chain.verified_output(&cell.out_point)?;
+    if vcap != cell.capacity || vlock != lock || vtype.as_ref() != Some(&type_script) || vdata != data {
+        return Err("the node's config cell differs from its creating transaction; refusing to sign".into());
+    }
     // csr-config-type lets clock_ms only grow or stay (D24 A), and only up to a header dep's timestamp + 10 minutes.
     let old_clock = u64::from_le_bytes(data[33..41].try_into().unwrap());
     let (tip_time, header) = chain.tip_header()?;
@@ -860,7 +865,8 @@ fn reclaim(ctx: &Ctx, outpoints: &[String], key: &str) -> Result<Value, String> 
                 "{s} is not locked by the key's secp256k1 lock; refusing to reclaim it"
             ));
         }
-        let cap: u64 = cell.output.capacity.into();
+        // Capacity, lock and type come from the creating transaction, not from the cell listing.
+        let cap = ctx.chain.verified_plain_capacity(&op, &lock)?;
         cells.push((op, cap));
     }
     if cells

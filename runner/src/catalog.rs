@@ -20,6 +20,12 @@ pub const RETRY_MS: i64 = 30 * 60 * 1000;
 pub const NO_SCRIPT: &str = "no manifest script in this deployment";
 
 const MAX_DATA_CELLS: usize = 4;
+/// Longest lock args of a manifest cell that enter the catalog (a normal lock has 20 to 33 bytes).
+const MAX_LOCK_ARGS: usize = 128;
+/// Rows kept in the catalog; manifest cells beyond this in one scan are skipped.
+pub const MAX_ROWS: usize = 2000;
+/// Removed entries are deleted after this time.
+const REMOVED_KEEP_MS: i64 = 14 * 86_400_000;
 
 /// The service ID (D49): the code hash for a single binary, else a hash over code hash, args and data hashes.
 pub fn service_id(code_hash: &[u8; 32], args: &[u8], data_hashes: &[[u8; 32]]) -> [u8; 32] {
@@ -206,6 +212,9 @@ fn parse_raw(c: &Value, network: &str) -> Option<RawManifest> {
         .try_into()
         .ok()?;
     let la = ckb_types::prelude::Unpack::<ckb_types::bytes::Bytes>::unpack(&lock.args()).to_vec();
+    if la.len() > MAX_LOCK_ARGS {
+        return None;
+    }
     let hash_type = u8::from(lock.hash_type());
     let address = crate::address::encode(
         network,
@@ -352,14 +361,13 @@ pub fn apply_scan(
     now_ms: i64,
 ) -> Result<ScanReport, String> {
     let initialised = db.get_setting(INITIALISED)?.is_some();
-    let known: HashMap<String, i64> = db
-        .catalog()?
-        .into_iter()
-        .map(|r| (r.type_id, r.first_seen_ms))
-        .collect();
+    let known = db.catalog_first_seen()?;
     let mut report = ScanReport::default();
     let mut live = Vec::new();
-    for raw in cells {
+    // A scan with more cells than the table holds keeps the first ones and never marks anything removed.
+    let complete = complete && cells.len() <= MAX_ROWS;
+    report.invalid += cells.len().saturating_sub(MAX_ROWS);
+    for raw in cells.iter().take(MAX_ROWS) {
         let mut row = match row_of(raw, now_ms) {
             Ok(r) => r,
             Err(e) => {
@@ -382,6 +390,7 @@ pub fn apply_scan(
     if complete {
         db.mark_catalog_removed(&live)?;
     }
+    db.prune_catalog(now_ms - REMOVED_KEEP_MS, MAX_ROWS)?;
     let mut list = unseen(db);
     for t in &report.new {
         if !list.contains(t) {
@@ -552,12 +561,10 @@ pub fn unknown(db: &Db) -> Result<Vec<Value>, String> {
 /// `{unseen, newest}` for `/api/status`.
 pub fn status_json(db: &Db) -> Value {
     let unseen = unseen(db);
-    let rows = db.catalog().unwrap_or_default();
-    let newest = unseen
-        .iter()
-        .rev()
-        .find_map(|t| rows.iter().find(|r| &r.type_id == t && !r.removed))
-        .map(|r| json!({"name": r.name, "type_id": r.type_id}));
+    let newest = db
+        .catalog_newest_live(&unseen)
+        .unwrap_or_default()
+        .map(|(name, type_id)| json!({"name": name, "type_id": type_id}));
     json!({"unseen": unseen.len(), "newest": newest})
 }
 
@@ -908,5 +915,65 @@ mod scan_g5_tests {
         let l = &cli_lines(&v)[0];
         assert!(l.len() < 2000, "{}", l.len());
         assert!(l.contains("added=true jobs=2"));
+    }
+
+    fn raw_n(n: u32) -> RawManifest {
+        let mut r = sample_raw(0, &sample_manifest("m"), 0);
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        r.type_id = hx(&id);
+        r
+    }
+
+    #[test]
+    fn scan_c47_lock_args_are_bounded() {
+        let cell = |n: usize| {
+            json!({
+                "output": {
+                    "capacity": "0x1",
+                    "lock": {"code_hash": format!("0x{}", "11".repeat(32)), "hash_type": "type",
+                             "args": format!("0x{}", "ab".repeat(n))},
+                    "type": {"code_hash": format!("0x{}", "22".repeat(32)), "hash_type": "type",
+                             "args": format!("0x{}", "33".repeat(32))},
+                },
+                "output_data": "0x",
+                "out_point": {"tx_hash": format!("0x{}", "44".repeat(32)), "index": "0x0"},
+            })
+        };
+        assert!(parse_raw(&cell(20), "ckb_testnet").is_some());
+        assert!(parse_raw(&cell(129), "ckb_testnet").is_none());
+        assert!(parse_raw(&cell(100_000), "ckb_testnet").is_none());
+    }
+
+    #[test]
+    fn scan_c11_rows_are_bounded_and_removed_rows_expire() {
+        let db = Db::open_memory();
+        let cells: Vec<_> = (0..2500).map(raw_n).collect();
+        let r = apply_scan(&db, &cells, true, 100).unwrap();
+        assert!(db.catalog().unwrap().len() <= 2000);
+        assert!(r.invalid >= 500);
+        // Everything disappears; after the retention time the rows are deleted.
+        let few: Vec<_> = (0..3).map(raw_n).collect();
+        apply_scan(&db, &few, true, 200).unwrap();
+        apply_scan(&db, &few, true, 100 + 30 * 86_400_000).unwrap();
+        assert_eq!(db.catalog().unwrap().len(), 3);
+        apply_scan(&db, &[], true, 100 + 60 * 86_400_000).unwrap();
+        assert!(db.catalog().unwrap().is_empty(), "removed rows are deleted after a while");
+    }
+
+    #[test]
+    fn scan_c40_status_does_not_need_the_whole_table() {
+        let db = Db::open_memory();
+        apply_scan(&db, &[raw_n(1)], true, 100).unwrap();
+        apply_scan(&db, &[raw_n(1), raw_n(2)], true, 200).unwrap();
+        let ids = unseen(&db);
+        let row = db.catalog_newest_live(&ids).unwrap().unwrap();
+        assert_eq!(row.1, hx(&{
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&2u32.to_le_bytes());
+            id
+        }));
+        assert_eq!(status_json(&db)["newest"]["name"], "m");
+        assert!(db.catalog_newest_live(&[]).unwrap().is_none());
     }
 }

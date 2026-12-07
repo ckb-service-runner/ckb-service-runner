@@ -817,10 +817,58 @@ impl Db {
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
+        let live: std::collections::HashSet<&String> = live.iter().collect();
         for id in ids.iter().filter(|i| !live.contains(i)) {
             c.execute("UPDATE catalog SET removed = 1 WHERE type_id = ?1", params![id])
                 .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    /// The newest live entry among `ids` (last id first): `(name, type_id)`. One small query per id.
+    pub fn catalog_newest_live(&self, ids: &[String]) -> Result<Option<(String, String)>, String> {
+        let c = self.conn.lock().unwrap();
+        for id in ids.iter().rev().take(64) {
+            let r = c.query_row(
+                "SELECT name, type_id FROM catalog WHERE type_id = ?1 AND removed = 0",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            );
+            match r {
+                Ok(v) => return Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// `type_id -> first_seen_ms` of every entry (only these two columns).
+    pub fn catalog_first_seen(&self) -> Result<std::collections::HashMap<String, i64>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT type_id, first_seen_ms FROM catalog")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Deletes removed entries last seen before `before_ms`, then the oldest removed entries beyond `max_rows`.
+    pub fn prune_catalog(&self, before_ms: i64, max_rows: usize) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM catalog WHERE removed = 1 AND last_seen_ms < ?1",
+            params![before_ms],
+        )
+        .map_err(|e| e.to_string())?;
+        c.execute(
+            "DELETE FROM catalog WHERE removed = 1 AND type_id NOT IN
+               (SELECT type_id FROM catalog ORDER BY removed ASC, last_seen_ms DESC LIMIT ?1)",
+            params![max_rows as i64],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

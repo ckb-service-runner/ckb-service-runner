@@ -99,3 +99,8 @@ Agent decisions:
 - C39: no per-creator quota (a creator has no identity beyond the refund lock they choose); instead the lock is stored only after an accepted trial and locks of currently selected jobs are protected from eviction.
 - C60: a rule for a cell that can never exist is applied without a consumed marker (entry deleted, rule removed). Test `audit_p1_12_watch_requests_bounded` updated (see verdict file).
 - C20: rollback also runs for a run that ends in a host error; a crash of the process mid-run is not covered.
+
+### Phase 8 (group 8: catalog, csr-dev)
+- Catalog limits: 2000 rows, removed rows kept 14 days, lock args up to 128 bytes. A scan with more cells than the table holds keeps the first 2000 and does not mark anything removed. One transaction per scan / spawn_blocking were not added; the bounded table makes that unnecessary.
+- csr-dev pins the public testnet genesis hash (0x10639e08…9606) for chain name `ckb_testnet`; devnet has no fixed genesis. Please confirm the constant against a real testnet node.
+- csr-dev header timestamps more than 10 minutes ahead of the local clock are refused.
