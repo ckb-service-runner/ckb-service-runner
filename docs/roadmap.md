@@ -12,6 +12,9 @@ Testnet always comes first. Each phase runs on testnet before mainnet.
 - [ ] Confirm the Windows installer fixes on a real Windows machine
 - [ ] One service account and data folder per network (Linux and Windows), with migration
 - [ ] Refuse a non-loopback dashboard bind unless explicitly allowed
+- [ ] Dashboard login per tab: a login in a second tab of the same dashboard address replaces the session cookie, and
+      the first tab then fails with "missing or invalid session or CSRF token". Keep one session per tab, or tell the
+      first tab that it was logged out by a login elsewhere and show the login form
 - [ ] `install.sh` as a signed release asset, with verification steps
 - [ ] Time limit for the update helper
 
