@@ -63,6 +63,27 @@ pub fn check_path_text(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Rule for a path after it was resolved (joined with the manifest folder), checked before the file system is
+/// touched. On Windows a resolved path always starts with a drive, so a plain drive prefix `X:\` or `X:/` at
+/// the very start is allowed; refused are network and device forms (two leading slashes or backslashes, which
+/// covers `\\server\`, `\\?\`, `\\.\` and `//`), any other colon (a stream or a drive-relative `X:name`) and NUL.
+/// The strict [`check_path_text`] rule is for the text as written in the manifest.
+pub fn check_resolved_path(path: &Path) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    let show = path.display();
+    let b = text.as_bytes();
+    let slash = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 2 && slash(b[0]) && slash(b[1]) {
+        return Err(format!("{show} is a network or device path and is not allowed in a manifest"));
+    }
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && slash(b[2]);
+    let rest = if drive { &text[2..] } else { &text[..] };
+    if text.contains('\0') || rest.contains(':') {
+        return Err(format!("{show} has a device or stream prefix and is not allowed in a manifest"));
+    }
+    Ok(())
+}
+
 /// Where a manifest may read files from: regular files inside the manifest folder or an allowed folder, never
 /// inside a refused path (the data root, the node's P2P key file).
 #[derive(Debug, Clone, Default)]
@@ -133,7 +154,7 @@ impl FileRules {
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let show = path.display();
-        check_path_text(path)?;
+        check_resolved_path(path)?;
         let real = path.canonicalize().map_err(|e| format!("cannot read {show}: {e}"))?;
         if self.refused.iter().any(|r| real.starts_with(r)) {
             return Err(format!("{show} is not allowed in a manifest (data root or node key)"));
@@ -237,7 +258,7 @@ impl Manifest {
     pub fn read_files(self) -> Result<LoadedService, String> {
         let read = |p: &Path| -> Result<Vec<u8>, String> {
             use std::io::Read;
-            check_path_text(p)?;
+            check_resolved_path(p)?;
             let show = p.display();
             let file = std::fs::File::open(p).map_err(|e| format!("cannot read {show}: {e}"))?;
             let meta = file.metadata().map_err(|e| format!("cannot read {show}: {e}"))?;
@@ -305,6 +326,11 @@ mod tests {
         ]
     }
 
+    fn is_drive_absolute(p: &str) -> bool {
+        let b = p.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+    }
+
     #[test]
     fn scan_c35_text_check_refuses_network_device_and_drive_paths() {
         for p in bad_paths() {
@@ -323,7 +349,11 @@ mod tests {
         let rules = FileRules::new(&m, &[], &[]).unwrap();
         for p in bad_paths() {
             let e = rules.read(Path::new(p)).unwrap_err();
-            assert!(e.contains("not allowed in a manifest"), "{p:?}: {e}");
+            // an absolute drive path is a normal resolved path on Windows: it is refused by the manifest text
+            // rule (Manifest::load) and, here, by the folder rule or because it does not exist
+            if !is_drive_absolute(p) {
+                assert!(e.contains("not allowed in a manifest"), "{p:?}: {e}");
+            }
         }
         // a path inside the folder still works, one outside is still refused
         std::fs::write(tmp.path().join("ok.bin"), b"x").unwrap();
@@ -347,10 +377,44 @@ mod tests {
     fn scan_c36_add_local_reads_only_regular_files() {
         let tmp = crate::test_tmp();
         let m = tmp.path().join("m.toml");
-        std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \"/dev/zero\"\n").unwrap();
-        let e = Manifest::load(&m).unwrap().read_files().err().expect("a device must be refused");
-        assert!(e.contains("not a regular file"), "{e}");
+        // `/dev/zero` is an absolute Unix path; on Windows it would be joined to the manifest folder
+        #[cfg(unix)]
+        {
+            std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \"/dev/zero\"\n").unwrap();
+            let e = Manifest::load(&m).unwrap().read_files().err().expect("a device must be refused");
+            assert!(e.contains("not a regular file"), "{e}");
+        }
         std::fs::write(&m, "name = \"x\"\nlanguage = \"c\"\nelf = \".\"\n").unwrap();
         assert!(Manifest::load(&m).unwrap().read_files().is_err());
+    }
+
+    #[test]
+    fn relative_manifest_path_under_drive_folder_is_accepted() {
+        // string level, so it runs on every platform: the manifest text is checked strictly, the path joined
+        // with a drive-letter manifest folder is checked with the resolved-path rule
+        for dir in ["D:\\a\\csr\\target\\unit-tmp\\.tmpX", "C:/work/manifests"] {
+            for raw in ["prog.bin", "sub/x.elf", "..\\vendor\\ckb-js-vm"] {
+                assert!(check_path_text(Path::new(raw)).is_ok(), "{raw:?}");
+                let joined = format!("{dir}\\{raw}");
+                assert!(check_resolved_path(Path::new(&joined)).is_ok(), "{joined:?} must be allowed");
+            }
+        }
+        for p in ["/tmp/abs/x.elf", "rel/x.elf", "D:\\x", "d:/x"] {
+            assert!(check_resolved_path(Path::new(p)).is_ok(), "{p:?} must be allowed");
+        }
+    }
+
+    #[test]
+    fn scan_c35_resolved_path_refuses_network_device_and_stream_forms() {
+        for p in [
+            "\\\\server\\share\\x", "\\\\?\\D:\\x", "\\\\.\\pipe\\x", "//host/x", "//?/D:/x", "\\/host/x",
+            "D:\\dir\\prog.bin:stream", "D:\\dir\\x:y", "/tmp/x:y", "C:x", "x:y", "D:\\a\0b", ":x",
+        ] {
+            assert!(check_resolved_path(Path::new(p)).is_err(), "{p:?} must be refused");
+        }
+        // manifest text keeps the strict rule on every platform
+        for raw in ["C:\\x", "\\\\host\\share\\x", "x:stream", "//host/x"] {
+            assert!(check_path_text(Path::new(raw)).is_err(), "{raw:?} must be refused in a manifest");
+        }
     }
 }
