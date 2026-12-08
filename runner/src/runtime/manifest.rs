@@ -344,8 +344,13 @@ mod tests {
     #[test]
     fn scan_c35_run_local_rules_refuse_before_opening() {
         let tmp = crate::test_tmp();
-        let m = tmp.path().join("m.toml");
+        // the manifest folder is a subfolder of the temp root, so the root holds a file outside it on every platform
+        let dir = tmp.path().join("manifest");
+        std::fs::create_dir(&dir).unwrap();
+        let m = dir.join("m.toml");
         std::fs::write(&m, "").unwrap();
+        let outside = tmp.path().join("outside.bin");
+        std::fs::write(&outside, b"secret").unwrap();
         let rules = FileRules::new(&m, &[], &[]).unwrap();
         for p in bad_paths() {
             let e = rules.read(Path::new(p)).unwrap_err();
@@ -356,8 +361,13 @@ mod tests {
             }
         }
         // a path inside the folder still works, one outside is still refused
-        std::fs::write(tmp.path().join("ok.bin"), b"x").unwrap();
-        assert_eq!(rules.read(&tmp.path().join("ok.bin")).unwrap(), b"x");
+        std::fs::write(dir.join("ok.bin"), b"x").unwrap();
+        assert_eq!(rules.read(&dir.join("ok.bin")).unwrap(), b"x");
+        let e = rules.read(&outside).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        let e = rules.read(&dir.join("..").join("outside.bin")).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        #[cfg(unix)]
         assert!(rules.read(Path::new("/etc/hostname")).unwrap_err().contains("outside"));
     }
 

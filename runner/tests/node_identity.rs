@@ -103,7 +103,7 @@ fn setup(node_port: u16, monitor_port: u16, key_mode: u32) -> (tempfile::TempDir
     std::fs::write(
         &cfg,
         format!(
-            "[node]\nrpc_url = \"http://127.0.0.1:{node_port}\"\np2p_key_file = \"{}\"\n[dashboard]\nbind = \"127.0.0.1:{dash}\"\n[ranking]\njoin = true\nping_mode = \"outbound\"\n[monitor]\nurl = \"http://127.0.0.1:{monitor_port}\"\npubkey = \"{}\"\n",
+            "[node]\nrpc_url = \"http://127.0.0.1:{node_port}\"\np2p_key_file = '{}'\n[dashboard]\nbind = \"127.0.0.1:{dash}\"\n[ranking]\njoin = true\nping_mode = \"outbound\"\n[monitor]\nurl = \"http://127.0.0.1:{monitor_port}\"\npubkey = \"{}\"\n",
             key.display(),
             monitor_pubkey()
         ),

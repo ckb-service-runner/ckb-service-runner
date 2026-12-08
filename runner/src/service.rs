@@ -308,16 +308,23 @@ mod tests {
         let key = root.join(&cfg.network).join("keys").join("service.key");
         assert!(key.exists());
 
-        // service.key as a data cell is refused, with an absolute path and through a link.
-        let m = manifest_in(&dir, "steal.toml", &format!("elf = \"prog.bin\"\ndata_cells = [\"{}\"]\n", key.display()));
-        let e = run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err();
-        assert!(e.contains("not allowed") || e.contains("outside"), "{e}");
-        let e = run_local(&cfg, &root, &args(&m, &[tmp.path().to_path_buf()], true)).unwrap_err();
-        assert!(e.contains("not allowed"), "{e}");
+        // Paths go into the manifest as TOML literal strings. Relative paths reach outside the manifest folder the
+        // same way on every platform; an absolute path is a drive path on Windows, refused there by the text rule.
+        let cells = |p: &str| format!("elf = \"prog.bin\"\ndata_cells = [{}]\n", crate::toml_str(p));
+        let rel_key = format!("../root/{}/keys/service.key", cfg.network);
+
+        // service.key as a data cell is refused, with a relative and an absolute path and through a link.
+        for (name, p) in [("steal.toml", rel_key.clone()), ("steal-abs.toml", key.display().to_string())] {
+            let m = manifest_in(&dir, name, &cells(&p));
+            let e = run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err();
+            assert!(e.contains("not allowed") || e.contains("outside"), "{p}: {e}");
+            let e = run_local(&cfg, &root, &args(&m, &[tmp.path().to_path_buf()], true)).unwrap_err();
+            assert!(e.contains("not allowed"), "{p}: {e}");
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&key, dir.join("k.bin")).unwrap();
-            let m = manifest_in(&dir, "link.toml", "elf = \"prog.bin\"\ndata_cells = [\"k.bin\"]\n");
+            let m = manifest_in(&dir, "link.toml", &cells("k.bin"));
             let e = run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err();
             assert!(e.contains("outside") || e.contains("not allowed"), "{e}");
         }
@@ -325,15 +332,23 @@ mod tests {
         std::fs::write(other.join("p2p"), [7u8; 32]).unwrap();
         let mut c2 = Config::default();
         c2.node.p2p_key_file = other.join("p2p").display().to_string();
-        let m = manifest_in(&dir, "p2p.toml", &format!("elf = \"prog.bin\"\ndata_cells = [\"{}\"]\n", other.join("p2p").display()));
-        let e = run_local(&c2, &root, &args(&m, &[other.clone()], false)).unwrap_err();
-        assert!(e.contains("not allowed"), "{e}");
+        for (name, p) in [("p2p.toml", "../other/p2p".to_string()), ("p2p-abs.toml", other.join("p2p").display().to_string())] {
+            let m = manifest_in(&dir, name, &cells(&p));
+            let e = run_local(&c2, &root, &args(&m, &[other.clone()], false)).unwrap_err();
+            assert!(e.contains("not allowed"), "{p}: {e}");
+        }
         // A file outside the manifest folder needs --allow-dir; a directory is not a file.
         std::fs::write(other.join("data.bin"), b"d").unwrap();
-        let m = manifest_in(&dir, "out.toml", &format!("elf = \"prog.bin\"\ndata_cells = [\"{}\"]\n", other.join("data.bin").display()));
+        let m = manifest_in(&dir, "out.toml", &cells("../other/data.bin"));
         assert!(run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err().contains("--allow-dir"));
         assert!(run_local(&cfg, &root, &args(&m, &[other.clone()], false)).is_ok());
-        let m = manifest_in(&dir, "dir.toml", &format!("elf = \"prog.bin\"\ndata_cells = [\"{}\"]\n", other.display()));
+        #[cfg(unix)]
+        {
+            let m = manifest_in(&dir, "out-abs.toml", &cells(&other.join("data.bin").display().to_string()));
+            assert!(run_local(&cfg, &root, &args(&m, &[], false)).unwrap_err().contains("--allow-dir"));
+            assert!(run_local(&cfg, &root, &args(&m, &[other.clone()], false)).is_ok());
+        }
+        let m = manifest_in(&dir, "dir.toml", &cells("../other"));
         assert!(run_local(&cfg, &root, &args(&m, &[other.clone()], false)).is_err());
     }
 

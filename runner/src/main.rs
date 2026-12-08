@@ -45,6 +45,15 @@ fn test_tmp() -> tempfile::TempDir {
     tempfile::Builder::new().tempdir_in(base).unwrap()
 }
 
+/// `s` as a TOML literal string, for paths written into test manifests: no escapes, so the backslashes of a
+/// Windows path stay as they are.
+#[cfg(test)]
+fn toml_str(s: impl std::fmt::Display) -> String {
+    let s = s.to_string();
+    assert!(!s.contains(['\'', '\n', '\r']), "{s:?} cannot be a TOML literal string");
+    format!("'{s}'")
+}
+
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
