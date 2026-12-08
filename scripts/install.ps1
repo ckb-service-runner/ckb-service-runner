@@ -666,6 +666,18 @@ function Initialize-DataRoot {
     $null = & icacls.exe $Data /setowner '*S-1-5-32-544' /T /C 2>&1
     $null = & icacls.exe $Data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1
     if ($LASTEXITCODE -ne 0) { Stop-Install "could not set the permissions of $Data" }
+    # /inheritance:r drops only INHERITED entries: an explicit entry on the root (e.g. for the user who created the
+    # folder) stays and would be inherited again by every item after the /reset below. Remove all but Administrators.
+    $adminSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    foreach ($ace in (Get-Acl -LiteralPath $Data).Access) {
+        $sid = $null
+        try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { }
+        if ($null -ne $sid -and $sid.Equals($adminSid)) { continue }
+        $id = [string]$ace.IdentityReference
+        if ($null -ne $sid) { $id = "*$($sid.Value)" }
+        $null = & icacls.exe $Data /remove $id 2>&1
+        if ($LASTEXITCODE -ne 0) { Stop-Install "could not remove the entry for $($ace.IdentityReference) from $Data" }
+    }
     if (Get-ChildItem -LiteralPath $Data -Force -ErrorAction SilentlyContinue) {
         $null = & icacls.exe "$Data\*" /reset /T /C 2>&1
     }
@@ -673,7 +685,7 @@ function Initialize-DataRoot {
     $left = @(Get-DataRootProblems)
     if ($left.Count -gt 0) {
         foreach ($p in $left) { Write-Host "       - $p" }
-        Stop-Install "the data folder $Data is still not trusted after the repair (remove any links by hand)."
+        Stop-Install "the data folder $Data is still not trusted after the repair: the entries listed above could not be removed."
     }
     Write-Ok "$Data repaired and trusted"
 }
