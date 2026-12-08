@@ -58,14 +58,22 @@ Requests the registration attestation (`spec/registry.md` §3); the request is d
 
 ```json
 {"peer_id":"Qm…","service_pubkey":"0x02…","binding_sig":"0x…","network":"testnet",
- "stake":"0x5a5a…5a5a:3"}
+ "stake":"0x5a5a…5a5a:3","registry_type_hash":"0x4e4e…4e4e"}
 ```
 
 `stake` is the out point (`0x<64 hex>:<index>`, lower case) of the Nervos DAO deposit the registry cell will name in
 its `stake` field. The monitor checks it with the same rules as `csr-registry` (`spec/registry.md`, stake rules 2–4)
 plus the rules a contract cannot check: the deposit is live, and no other registration already uses it.
 
-200: the attestation `{"peer_id","service_pubkey","network","network_id","expiry_ms","signature"}`.
+`registry_type_hash` (optional, sent by runners since 0.7.1; `0x` + 64 lower-case hex) is the type hash of the
+registry deployment the runner uses, the value the attestation signs. A monitor that does not know the field ignores
+it. A monitor that serves several deployments uses it to choose the deployment to attest for.
+
+200: the `CSR-ATTEST-v2` attestation
+`{"peer_id","service_pubkey","network","network_id","expiry_ms","stake","registry_type_hash","signature"}`.
+`stake` and `registry_type_hash` (`0x` + 64 lower-case hex) are signed with the other fields (`spec/registry.md` §3);
+a monitor that serves several deployments returns the one it attested for, and the runner refuses a reply for another
+deployment.
 
 Replies of `POST /v1/attest` (one table, from the monitor's code; the runner explains each with `explain_error`).
 Errors are `{"error": "<code>"}`, some with `"reason"`:

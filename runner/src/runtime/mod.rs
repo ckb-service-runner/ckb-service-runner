@@ -14,7 +14,11 @@ use ckb_vm::{
 use host::{Host, HostState};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// How often a running VM's stop flag is looked at.
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// CKB-VM's fixed memory size; the pinned ckb-vm (0.24.15) cannot change it.
 pub const VM_MEMORY_MB: u32 = 4;
@@ -88,14 +92,18 @@ fn is_invalid_elf(e: &Error) -> bool {
     )
 }
 
-/// Runs `elf` against the virtual transaction in `state`.
-pub fn run(elf: &[u8], state: HostState, limits: Limits) -> Result<(Outcome, HostState), String> {
+/// Runs `elf` against the virtual transaction in `state`. Ends with `Timeout` when the wall time is over
+/// (host calls included) or when `state.stop` is set.
+pub fn run(elf: &[u8], mut state: HostState, limits: Limits) -> Result<(Outcome, HostState), String> {
     if limits.max_memory_mb != VM_MEMORY_MB {
         return Err(format!(
             "only {VM_MEMORY_MB} MiB of VM memory is supported (got {})",
             limits.max_memory_mb
         ));
     }
+    let deadline = Instant::now() + Duration::from_secs(u64::from(limits.max_wall_seconds));
+    state.deadline = Some(deadline);
+    let stop = state.stop.clone();
     let state = Arc::new(Mutex::new(state));
     let pause = Pause::new();
     // Same ISA and version as CKB uses for scripts with `hash_type = data2`.
@@ -144,13 +152,17 @@ pub fn run(elf: &[u8], state: HostState, limits: Limits) -> Result<(Outcome, Hos
     }
 
     // Wall-time watchdog: interrupts the VM through its pause flag, which also stops loops
-    // that never enter a syscall.
+    // that never enter a syscall. It does the same when the stop flag is set.
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let wd_pause = pause.clone();
-    let wall = Duration::from_secs(u64::from(limits.max_wall_seconds));
-    let watchdog = std::thread::spawn(move || {
-        if done_rx.recv_timeout(wall) == Err(mpsc::RecvTimeoutError::Timeout) {
+    let watchdog = std::thread::spawn(move || loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stop.load(Ordering::SeqCst) {
             wd_pause.interrupt();
+            return;
+        }
+        if done_rx.recv_timeout(left.min(STOP_POLL)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
         }
     });
     let r = machine.run();

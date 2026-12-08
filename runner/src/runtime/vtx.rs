@@ -4,6 +4,7 @@
 //! program and its data cells; `witnesses[0]` is the raw job payload.
 
 use blake2b_ref::Blake2bBuilder;
+use std::sync::OnceLock;
 
 /// CKB data hash: blake2b-256 with personalization `ckb-default-hash`.
 pub fn ckb_hash(data: &[u8]) -> [u8; 32] {
@@ -62,6 +63,8 @@ pub struct Cell {
     pub lock: Script,
     pub type_: Option<Script>,
     pub data: Vec<u8>,
+    /// The data hash, once it has been computed.
+    pub hash: OnceLock<[u8; 32]>,
 }
 
 impl Cell {
@@ -75,8 +78,9 @@ impl Cell {
         table(&[&self.capacity.to_le_bytes(), &self.lock.to_molecule(), &ty])
     }
 
+    /// The data hash; computed once per cell.
     pub fn data_hash(&self) -> [u8; 32] {
-        ckb_hash(&self.data)
+        *self.hash.get_or_init(|| ckb_hash(&self.data))
     }
 
     /// Bytes the cell occupies on chain (shannons = bytes * 1e8).
@@ -122,6 +126,7 @@ impl VirtualTx {
             lock: lock.clone(),
             type_: None,
             data,
+            hash: OnceLock::new(),
         };
         let mut cell_deps = vec![dep(program)];
         cell_deps.extend(data_cells.into_iter().map(dep));
@@ -136,6 +141,7 @@ impl VirtualTx {
                 lock,
                 type_: Some(service_script),
                 data: Vec::new(),
+                hash: OnceLock::new(),
             },
             input_out_point: (ckb_hash(b"csr-virtual-job-cell"), 0),
             cell_deps,

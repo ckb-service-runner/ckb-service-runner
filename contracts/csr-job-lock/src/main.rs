@@ -44,6 +44,10 @@ const ERR_ATTESTATION_EXPIRED: i8 = 17;
 const ERR_LIFETIME_CAP: i8 = 18;
 /// The refund (last run) or the recreated job cell (`Every`) is not at the job input's index (F-CON-003).
 const ERR_OUTPUT_INDEX: i8 = 19;
+/// The refund is paid with a cell that has a type script or data.
+const ERR_REFUND_NOT_PLAIN: i8 = 20;
+/// The tip is paid with a cell that has a type script or data.
+const ERR_TIP_NOT_PLAIN: i8 = 21;
 
 /// `since` flags (top byte): bit 7 relative, bits 5–6 metric (0 block, 1 epoch, 2 timestamp).
 const SINCE_ABS_BLOCK: u64 = 0x00;
@@ -174,11 +178,37 @@ fn job_input_index() -> Result<usize, i8> {
     found.ok_or(ERR_JOB_INPUTS)
 }
 
-/// Σ outputs − Σ inputs (capacity) of cells with lock hash `h`, ≥ `need`.
-fn net_inflow_at_least(h: &[u8], need: u128) -> Result<bool, i8> {
-    let out = capacity_with_lock_hash(Source::Output, h)?;
-    let inp = capacity_with_lock_hash(Source::Input, h)?;
-    Ok(out >= inp + need)
+/// Σ outputs − Σ inputs (capacity) of cells with lock hash `h` is ≥ `need` (else `short`), also when only plain
+/// cells (no type script, empty data) are counted (else `not_plain`).
+fn check_net_inflow(h: &[u8], need: u128, short: i8, not_plain: i8) -> Result<(), i8> {
+    let (out_all, out_plain) = capacity_with_lock_hash(Source::Output, h)?;
+    let (in_all, in_plain) = capacity_with_lock_hash(Source::Input, h)?;
+    if out_all < in_all + need {
+        return Err(short);
+    }
+    if out_plain < in_plain + need {
+        return Err(not_plain);
+    }
+    Ok(())
+}
+
+/// The refund: a net inflow of at least `min_cap` to the refund lock, and output `at` (the job input's index) is a
+/// plain cell of the refund lock with at least `min_cap`.
+fn check_refund(refund_lock_hash: &[u8; 32], min_cap: u64, at: usize) -> Result<(), i8> {
+    check_net_inflow(refund_lock_hash, min_cap as u128, ERR_REFUND, ERR_REFUND_NOT_PLAIN)?;
+    let mut lock_hash = [0u8; 32];
+    match syscalls::load_cell_by_field(&mut lock_hash, 0, at, Source::Output, CellField::LockHash) {
+        Ok(_) if lock_hash == *refund_lock_hash => {}
+        Ok(_) | Err(ckb_std::error::SysError::IndexOutOfBound) => return Err(ERR_OUTPUT_INDEX),
+        Err(e) => return Err(sys(e)),
+    }
+    if !is_plain(at, Source::Output)? {
+        return Err(ERR_REFUND_NOT_PLAIN);
+    }
+    if capacity(at, Source::Output).map_err(sys)? < min_cap {
+        return Err(ERR_OUTPUT_INDEX);
+    }
+    Ok(())
 }
 
 /// Run path rule 5, `remaining_runs > 1`: exactly one recreated job cell, at output index `at` (the job
@@ -203,9 +233,8 @@ fn check_recreated(lock: &[u8], job: &Job, in_data: &[u8], min_cap: u64, at: usi
     if i != at {
         return Err(ERR_OUTPUT_INDEX);
     }
-    let out_data = cell_data(i, Source::Output)?;
-    let out = job::parse(&out_data).ok_or(ERR_RECREATE)?;
-    if !job::is_next_run(in_data, job.remaining_runs, &out_data, out.remaining_runs) {
+    let runs = same_job(in_data, i, Source::Output)?.ok_or(ERR_RECREATE)?;
+    if job.remaining_runs.checked_sub(1) != Some(runs) {
         return Err(ERR_RECREATE);
     }
     if capacity(i, Source::Output).map_err(sys)? < min_cap {
@@ -249,14 +278,24 @@ fn run() -> Result<(), i8> {
     syscalls::load_input_by_field(&mut sb, 0, 0, Source::GroupInput, InputField::Since).map_err(sys)?;
     let since = u64::from_le_bytes(sb);
 
-    // Refund path: absolute block ≥ expiry_block and a refund-lock input → anything allowed.
+    let in_cap = capacity(0, Source::GroupInput).map_err(sys)?;
+    let at = job_input_index()?;
+
+    // Refund path: absolute block ≥ expiry_block, and the job's capacity minus the fee goes to the refund lock.
+    // Nobody has to sign, so the outputs alone protect the refund.
     let (flags, value) = since_parts(since);
-    if flags == SINCE_ABS_BLOCK && value >= job.expiry_block && input_with_lock_hash(&job.refund_lock_hash)? {
-        return Ok(());
+    let mut refund = Err(ERR_NO_PATH);
+    if flags == SINCE_ABS_BLOCK && value >= job.expiry_block {
+        refund = check_refund(&job.refund_lock_hash, in_cap.saturating_sub(job.max_fee_shannons), at);
+        if refund.is_ok() {
+            return Ok(());
+        }
     }
 
     // Run path. Without a registry cell dep the transaction can only be a (failed) refund.
-    let dep = registry_dep(registry_type_hash)?.ok_or(ERR_NO_PATH)?;
+    let Some(dep) = registry_dep(registry_type_hash)? else {
+        return refund;
+    };
 
     // 1. trigger
     check_trigger(job.trigger, since)?;
@@ -264,9 +303,7 @@ fn run() -> Result<(), i8> {
     // 2. tip to the registered payout cell
     let registry_data = cell_data(dep, Source::CellDep)?;
     let registry = attest::parse_v3(&registry_data).ok_or(ERR_REGISTRY_DEP)?;
-    if !net_inflow_at_least(registry.payout_lock_hash, job.tip_shannons as u128)? {
-        return Err(ERR_TIP);
-    }
+    check_net_inflow(registry.payout_lock_hash, job.tip_shannons as u128, ERR_TIP, ERR_TIP_NOT_PLAIN)?;
 
     // 3. made by the registered node (its runner key cell is an input)
     check_registered_runner(dep)?;
@@ -275,24 +312,10 @@ fn run() -> Result<(), i8> {
     check_attestation(dep, &registry, registry_type_hash)?;
 
     // 5. no siphoning: the job keeps (or refunds) everything but tip and fee
-    let in_cap = capacity(0, Source::GroupInput).map_err(sys)?;
     let min_cap = in_cap.saturating_sub(job.tip_shannons).saturating_sub(job.max_fee_shannons);
     //    at the job input's index, so that jobs of two job-lock versions cannot share one output (F-CON-003)
-    let at = job_input_index()?;
     if job.remaining_runs > 1 {
         return check_recreated(&script, &job, &in_data, min_cap, at);
     }
-    if !net_inflow_at_least(&job.refund_lock_hash, min_cap as u128)? {
-        return Err(ERR_REFUND);
-    }
-    let mut lock_hash = [0u8; 32];
-    match syscalls::load_cell_by_field(&mut lock_hash, 0, at, Source::Output, CellField::LockHash) {
-        Ok(_) if lock_hash == job.refund_lock_hash => {}
-        Ok(_) | Err(ckb_std::error::SysError::IndexOutOfBound) => return Err(ERR_OUTPUT_INDEX),
-        Err(e) => return Err(sys(e)),
-    }
-    if capacity(at, Source::Output).map_err(sys)? < min_cap {
-        return Err(ERR_OUTPUT_INDEX);
-    }
-    Ok(())
+    check_refund(&job.refund_lock_hash, min_cap, at)
 }

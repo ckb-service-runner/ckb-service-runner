@@ -1,9 +1,47 @@
 # Changelog
 
 ## Unreleased
+
+## 0.7.1 (2026-12-07)
+- **Upgrade notes:**
+  - Run the installer again to get the installer and update-helper fixes: on Linux `sudo bash install.sh`, on Windows
+    `install.cmd` from the new zip. The self-update from the dashboard replaces only the `csr` program.
+  - RPC URLs with `[::1]` are written as `127.0.0.1`.
+  - A `p2p_key_file` in the config that the installer does not find in its own search gets no access for the `csr`
+    account; give the key with `--key` instead.
+  - Windows: the installer accepts only local paths on a fixed drive for the node key and node folders (no network
+    shares or device paths); service manifests may not name network shares, devices or drives on any system.
+  - Jobs that fail under their own cycle limit end without counting against the service.
+  - The testnet contracts are redeployed, so testnet runners register again: list the old registrations with
+    `csr register list-old`, then remove them.
+- **Security fixes from the review of 0.7.0** (release 0.7.1; report in `docs/security-review-2026-12.md`; not an independent audit):
+  - Wallet: one pre-signing check verifies every input against its creating transaction before any key signs; exact lock and type per role; fee limits; exact-match cell searches; shared transaction journal.
+  - Dashboard: password for every write by default, again for sending, sweep address and updates; login per tab, logout, growing waits, limits for logins, connections and timeouts; the password prompt uses the terminal functions of the system; only the dashboard's own page names are accepted in the URL (CodeQL).
+  - Sandbox and storage: invalid values from services fail only that run; skeleton limits checked before node requests; host work charged by size; quota counts real disk use; one lock per service; consumed marker (`kv_put` returns 13 after a rule was applied first); deletion after confirmations.
+  - Jobs: a trial settlement before each run; payload limit and expiry margin; fair ranking; `Settled` only after `confirmations` (default 24) with reorg handling; settlements rebuilt without re-running; `Lost` only when the job cell was spent.
+  - Node checks: tip age (the count is kept across outages; one old tip is enough before the first `Synced` poll) and clock, `best_known`, genesis hash, whole-poll time limit, one shared node client, RPC answer limit, RPC URL on loopback only.
+  - Ping and monitor: one size-limited answer reader, fixed-size rate limit, connection limits, escaped and limited text from the monitor, public IPs only for `add_node`, update download limits.
+  - Contracts: see the Contracts entry below.
+  - Installers: the Windows installer creates the data folder with its final owner and refuses an untrusted existing one; the installer prefers the RPC from the node's `ckb.toml`.
+  - Additional scan (Claude Security plugin) of the fixed code; confirmed issues fixed or hardened:
+    - Installer: checks the signature of the release checksums (`SHA256SUMS.sig`) before installing; a release without it is refused.
+    - Installer: stricter handling of discovered paths and addresses (node RPC address and key paths are validated and written as data).
+    - Installer and updater: no root file operations through links in service-writable folders; the updater uses a fixed account and size limits.
+    - Windows installer and uninstaller: whole-tree checks of the data folder, no access to network paths, safer start of PowerShell.
+    - Runner: manifest paths must be local; dashboard settings body is strict; limits for login bodies, ping connections and unread responses.
+    - Runner: job and registry discovery and wallet listings keep working under many unrelated cells; immature rewards are not used as wallet inputs.
+    - Runner: failing jobs of one creator no longer lock a service; storage of aborted runs is rolled back; cached data no longer keeps whole transactions in memory.
+    - Catalog and `csr-dev`: bounded catalog table and lock data; exact cell searches and locally verified inputs and headers.
+  - How CSR is secured (`docs/security-review.md`): no paid, independent audit (open-source project without a budget). Security rests on AI-assisted reviews with two models (this review used Claude; a second review with another AI model is planned, to check the results independently and to complete Pass 7), evidence and regression tests, a public testnet phase of at least four months before the Service Runtime can be unlocked on mainnet, and community review. Later releases that change security-relevant code are reviewed in the same way before they are released. AI review is not complete, and the other layers do not close the gap completely: treat CSR as pre-alpha software and keep the amounts at stake small. An independent audit may follow later through Community Fund DAO funding, once developer adoption and the number of nodes justify it (no timeline).
+  - Not done here: Pass 7 (installers and update) of the review; confirmation of the Windows fixes on a real Windows machine; a few Low and Info findings and the Low-rated scan candidates (planned for 0.7.2). What the security tests cover: `docs/security-testing.md`.
+  - **Operator note:** check your approved services after the update (`csr service list`); remove old testnet registrations with `csr register list-old`; the contracts were deployed on testnet on 8 Dec 2026, so register again (`csr register create`, with `--consent-expiry`); every dashboard tab needs its own login.
+- **Contracts** (0.7.1; deployed on testnet on 8 Dec 2026, `deployments/testnet.json` updated, registry type hash `0x8944c877…f4dd`, new config cell `0x72358e59…`): manifest creation is signed by the manifest publisher; refund and tip outputs must be plain cells; a refund after the expiry needs no signature but must pay the job capacity minus `max_fee_shannons` at the job input's index; job updates keep the lock and the full funding; payloads of at most 65,536 bytes (also in the JS SDK); the registry owner and the stake owner's input need a sighash or multisig lock (`hash_type type`); the config cell's lock is fixed, and its creation and clock increases need a header dep; every new job lock needs a new registry type hash. **Stake consent v2** (`CSR-STAKE-CONSENT-v2`: owner, registry and expiry, at most 30 days after the config clock, error 27): `csr register create` needs `--consent-expiry`, `POST /api/registry/create` needs `consent_expiry_ms`, and `verify-consent` shows the terms. The monitor's clock updates need a header dep.
+- **`run-local`** (0.7.1): temporary data root with new keys by default (`--use-real-data` for the real one), manifest files only inside the manifest folder or `--allow-dir` and (Linux) with a single hard link (`build-services.sh` copies cargo's linked outputs), service ID from the running code, refused on mainnet while the lock is on; service approvals are refused on mainnet while the lock is on. The node's P2P key is read only when a proof is due (`csr check --check-key` for the check).
+- **Dashboard sessions** (0.7.1): login per tab (the token is in the login answer only and kept in `sessionStorage`), sent with every request; `GET /api/session` gives the state only; log out and log out everywhere; 30-minute idle timeout; sending CKB, changing the sweep address and installing an update ask for the password again; growing waits after failed logins, `csr dashboard unlock`, `dashboard.trusted_proxies`; `csr set-password` and other config saves no longer overwrite each other (lock between processes) and a changed password reaches the running service.
 - **Services page: know what you approve** (open item #21, dashboard only): a detail panel per service with explorer links (from `links.explorer` in `/api/status`); **Verify binary** (`GET /api/services/{id}/verify`, reads from the runner's own node only, read-only); names with version, publisher and short service ID, and a "No manifest" chip; approve shows the facts first and warns about services without a manifest; the manifest's source link is the publisher's claim, not a proof. Decision D56.
 - **Service `crowdcell-finalize`** (creator side only): finalizes a CrowdCell campaign (status `Active` -> `Success`/`Failed`) after its deadline for a creator who ticked "finalize automatically". New crates `crowdcell-finalize-logic` (`no_std`, host-tested) and `crowdcell-finalize`; `csr-svc` gains `block_info`, `chain_read`, `cells_query`, `tx_skeleton_put`; spec in `spec/crowdcell-finalize.md`. Test it with a testnet campaign; the mainnet manifest is not published yet. Decision D54.
 - **Check-in reports approved service IDs**: the check-in body gains `approved_services` (sorted, unique, at most 64 IDs of services that are approved, enabled and allowed; empty on mainnet). Advisory, not signed; the signed messages are unchanged. Decision D55.
+- **Attestation request names the deployment**: the `POST /v1/attest` body gains `registry_type_hash` (the registry deployment the runner uses, the value the attestation signs); optional for monitors, which ignore it or use it to choose between deployments (`spec/ping-protocol.md` §5a).
 - Packaging: `license = "MIT"` in the runner, tools and service crates (the repository has been MIT-licensed from the start; contracts unchanged).
 - Docs: `docs/release.md` names the artifacts to use and the `gh` version needed for `gh attestation verify`; `docs/windows.md` states that Authenticode signing is planned for 0.7.x.
 

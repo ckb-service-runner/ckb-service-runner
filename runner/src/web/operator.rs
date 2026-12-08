@@ -3,11 +3,12 @@
 
 use crate::app::AppState;
 use crate::chain::Chain;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
@@ -28,7 +29,7 @@ async fn chain(s: &AppState) -> Result<Chain, String> {
     let cfg = s.config.read().unwrap().clone();
     Chain::connect(&cfg, &s.service_pubkey)
         .await
-        .map(|c| c.with_service_key(s.service_key))
+        .map(|c| c.with_service_key(s.service_key).with_db(s.db.clone()))
 }
 
 /// The wallet connection: needs no CSR deployment.
@@ -36,27 +37,17 @@ async fn wallet_chain(s: &AppState) -> Result<Chain, String> {
     let cfg = s.config.read().unwrap().clone();
     Chain::connect_wallet(&cfg, &s.service_pubkey)
         .await
-        .map(|c| c.with_service_key(s.service_key))
+        .map(|c| c.with_service_key(s.service_key).with_db(s.db.clone()))
 }
 
 /// 409 while a keeper or sweep transaction of the runner is pending (they spend the same wallet).
 /// Call after taking `wallet_tx`.
 fn busy(s: &AppState) -> Option<Response> {
-    let submitting = s
-        .db
-        .runs_in(&[crate::keeper::SUBMITTING])
-        .map(|r| r.len())
-        .unwrap_or(0);
-    let sweep = s
-        .db
-        .get_setting("sweep_pending")
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.is_empty());
     let reason = if crate::wallet::refresh_pending(&s.db) {
         Some("an attestation refresh is pending".to_string())
     } else {
-        crate::wallet::wallet_busy(submitting, sweep)
+        let sweep = crate::wallet::sweep_pending(&s.db);
+        crate::wallet::wallet_busy(s.db.settlements_pending().unwrap_or(1), sweep)
     };
     reason.map(|detail| {
         (
@@ -93,13 +84,22 @@ pub async fn runner_cell(State(s): St) -> Response {
 pub async fn wallet_status(State(s): St) -> Response {
     let cfg = s.config.read().unwrap().clone();
     match wallet_chain(&s).await {
-        Ok(c) => reply(crate::wallet::status(&c, &cfg, &s.net_dir).await),
+        Ok(c) => reply(crate::wallet::status(&c, &cfg, &s.db, &s.net_dir).await),
         Err(e) => fail(StatusCode::BAD_GATEWAY, e),
     }
 }
 
-/// Body: `to` (a full-format address of this network) and `ckb`.
-pub async fn wallet_send(State(s): St, Json(b): Json<Value>) -> Response {
+/// Body: `to` (a full-format address of this network), `ckb` and the dashboard `password`.
+pub async fn wallet_send(
+    State(s): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    // Sending funds asks for the password again (the same limits as the login).
+    if let Err(r) = super::auth::check_password(&s, peer, &headers, b["password"].as_str().unwrap_or("")).await {
+        return r;
+    }
     let (Some(to), Some(ckb)) = (b["to"].as_str(), amount(&b)) else {
         return fail(StatusCode::BAD_REQUEST, "to and ckb are required".into());
     };
@@ -160,7 +160,8 @@ pub async fn consent_message(State(s): St, Json(b): Json<Value>) -> Response {
     }
 }
 
-/// Body: `stake`, `consent` (the stake owner's signature) and optionally `attestation` (the monitor's
+/// Body: `stake`, `consent` (the stake owner's signature), `consent_expiry_ms` (`expiry_ms` of the answer with the
+/// consent message) and optionally `attestation` (the monitor's
 /// attestation object; without it the monitor is asked).
 pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
     if let Some(r) = locked(&s) {
@@ -174,6 +175,12 @@ pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
         return fail(
             StatusCode::BAD_REQUEST,
             "consent is required (the stake owner's signature of the consent message)".into(),
+        );
+    };
+    let Some(expiry) = b["consent_expiry_ms"].as_u64() else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "consent_expiry_ms is required (the expiry in the consent message)".into(),
         );
     };
     let att = match &b["attestation"] {
@@ -204,7 +211,7 @@ pub async fn register_create(State(s): St, Json(b): Json<Value>) -> Response {
     if let Some(r) = busy(&s) {
         return r;
     }
-    let r = c.register_create(&att, &stake, consent).await;
+    let r = c.register_create(&att, &stake, consent, expiry).await;
     if let Ok(v) = &r {
         // A new attestation is in the cell: an error of an earlier renewal no longer applies.
         let _ = s.db.put_setting(crate::renew::RENEWAL_ERROR, "");
@@ -258,7 +265,7 @@ pub async fn register_refresh(State(s): St) -> Response {
         );
     }
     let cfg = s.config.read().unwrap().clone();
-    let r = crate::renew::renew(&c, &cfg, &s.service_key, &s.service_pubkey, &s.db).await;
+    let r = crate::renew::renew(&c, &cfg, &s.service_key, &s.service_pubkey).await;
     match &r {
         Ok(v) => {
             let _ = s.db.put_setting(crate::renew::RENEWAL_ERROR, "");
@@ -282,6 +289,14 @@ pub async fn update_check(State(s): St) -> Response {
 }
 
 /// Downloads, verifies and stages the latest release; the root installer takes it from there.
-pub async fn update_install(State(s): St) -> Response {
+pub async fn update_install(
+    State(s): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    if let Err(r) = super::auth::check_password(&s, peer, &headers, b["password"].as_str().unwrap_or("")).await {
+        return r;
+    }
     reply(s.update.stage(&s.net_dir.join("update")).await)
 }

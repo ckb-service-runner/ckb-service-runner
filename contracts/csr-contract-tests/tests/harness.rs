@@ -29,6 +29,8 @@ fn harness_deploys_all_contracts() {
             (output(wallet_cap - cap - 100_000, monitor.lock.clone(), None), Bytes::new()),
         ],
     );
+    let header = env.header(1_000);
+    let tx = tx.as_advanced_builder().header_dep(header).build();
     env.verify_signed(tx, &[&monitor]).expect("config cell creation");
     let config_op = env.cell(cap, monitor.lock.clone(), Some(config_type), data);
 
@@ -104,7 +106,7 @@ fn harness_deploys_all_contracts() {
     let key_cell = env.min_cell(10 * CKB, key.lock.clone(), None, Bytes::new());
     let tx = tx_with(
         vec![env.input(&job_cell, since::abs_block(100)), env.input(&key_cell, 0)],
-        vec![(output(cap, key.lock.clone(), None), Bytes::new())],
+        vec![(output(cap + min_capacity(&key.lock, None, 0) + 10 * CKB - 100_000, key.lock.clone(), None), Bytes::new())],
     );
     env.verify_signed(tx, &[&key]).expect("job refund");
 }

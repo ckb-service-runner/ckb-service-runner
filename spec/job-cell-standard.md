@@ -66,12 +66,16 @@ Example header for cell `0xaa…aa:1` (tx hash of 32 × `aa`, index 1):
 `remaining_runs`, every other trigger requires `remaining_runs == 1`; capacity ≥ occupied capacity +
 `remaining_runs × (tip_shannons + max_fee_shannons)`. Occupied capacity = 8 (capacity field) + lock
 (32 + 1 + args) + type (32 + 1 + args) + data length, in CKBytes (10^8 shannons each); the sum is computed
-without overflow (u128).
+without overflow (u128). The payload has at most `JOB_PAYLOAD_MAX` = 65536 bytes (64 KiB, else error 11).
 
-**Update** (group input and output; only reachable for `Every`, since the lock forces it): the input trigger
-is `Every` (else 9); every field identical except `remaining_runs` = input − 1 ≥ 1 (else 10). Because
+**Update** (group input and output): the input trigger is `Every` (else 9); every field identical except
+`remaining_runs` = input − 1 ≥ 1 (else 10); the output has the **same lock** as the input (else 12) and a
+capacity of at least occupied capacity + its `remaining_runs × (tip_shannons + max_fee_shannons)` (else 8). A run
+of a fully funded job always passes: the data keeps its size, and a run takes at most one tip and one fee.
+Because
 `remaining_runs` is the last, fixed-size field of the table, "identical except `remaining_runs`" is checked as
-"same length and all bytes but the last 4 equal".
+"same length and all bytes but the last 4 equal". Both scripts compare the data in chunks, so a run with
+recreation works for every payload up to the limit (tested up to twice the limit).
 
 **Consume** (group input without output): allowed by the type script; the lock decides.
 
@@ -90,13 +94,23 @@ supported**; use one transaction per job (the job lock also allows only one job 
 * *One job input*: no other input may be locked by the same job-lock code hash (any args, any data hash type),
   so two jobs can never share one tip (error 7). A deployment that references the lock both by data hash and
   by type ID is not covered; CSR references it by data hash only.
-* *Refund path*: the job input's `since` is an absolute block number ≥ `expiry_block`, and an input with lock
-  hash `refund_lock_hash` is present → anything allowed.
-* *Run path* (taken when the refund conditions do not hold **and** a registry cell dep is present):
+* *Plain cell*: no type script and empty data. Only plain cells count as a refund or a tip. The **net inflow** of a lock is
+  Σ capacity(outputs) − Σ capacity(inputs) of the cells with that lock hash. It must reach the required amount
+  **twice**: for all cells, and for plain cells only. Cells with a type script or data may be spent and
+  recreated in the same transaction.
+* *Refund path*: the job input's `since` is an absolute block number ≥ `expiry_block`, and the outputs pay the
+  refund. **No signature and no input of the refund lock is needed**; anyone may send this transaction. Let *i* be
+  the index of the job input and *m* = job capacity − `max_fee_shannons` (at least 0):
+  * the net inflow to `refund_lock_hash` is at least *m* (all cells: else 13, plain cells only: else 20);
+  * **output *i*** has lock hash `refund_lock_hash` (else 19), is a plain cell (else 20) and holds at least *m*
+    (else 19).
+
+  If these checks fail, the run path can still apply. Without a registry cell dep the code above is reported.
+* *Run path* (taken when the refund path does not apply **and** a registry cell dep is present):
   1. The trigger holds (table above).
   2. Exactly one cell dep with type hash `registry_type_hash` exists; its data must be a valid **`RegistryV3`**
      (10 fields, `version = 3`; a v1/v2 table is error 10); its `payout_lock_hash` = F, and
-     Σ capacity(outputs with lock hash F) − Σ capacity(inputs with lock hash F) ≥ `tip_shannons`.
+     the net inflow to lock hash F is ≥ `tip_shannons` (all cells: else 11, plain cells only: else 21).
   3. *Registered runner* (F2): the registry cell dep's **lock** (a `csr-dual-lock`) must parse as a script with
      **64- or 32-byte** args (else 10); its runner lock hash R = the last 32 bytes (`args[32..64]`, or the
      whole 32-byte args of a runner-owned cell). An input with lock hash R must exist – the node's runner key
@@ -115,17 +129,18 @@ supported**; use one transaction per job (the job lock also allows only one job 
      * If `remaining_runs > 1` there is exactly one output with the same job lock and job type (byte-identical
        scripts) (else 12); it must be **output *i*** (else **19**); its data equals the input data except
        `remaining_runs − 1`, and its capacity ≥ input capacity − `tip_shannons` − `max_fee_shannons` (else 12).
-     * If `remaining_runs ≤ 1` the job cell is consumed: Σ capacity(outputs with `refund_lock_hash`) −
-       Σ capacity(inputs with `refund_lock_hash`) ≥ input capacity − `tip_shannons` − `max_fee_shannons` (else
-       13), and **output *i*** has lock hash `refund_lock_hash` and on its own at least that capacity (else
-       **19**).
+     * If `remaining_runs ≤ 1` the job cell is consumed: the same checks as on the refund path (13, 19, 20), with
+       *m* = input capacity − `tip_shannons` − `max_fee_shannons`.
+
+     A recreated job cell needs no plain-cell check: its lock and type must be exactly those of the job input,
+     and its data is fixed.
 
      Why (F-CON-003): the "one job input" rule only counts inputs of the **same** job-lock code. Jobs of two
      job-lock versions (two deployments, or the old and the new code during a migration) in one transaction
      each saw one job input and could both be satisfied by one shared refund or one shared recreated output.
      With the output at the job input's own index, two jobs need two outputs
      (`job_two_lock_versions_share_refund_rejected`).
-* *Neither*: no registry cell dep and the refund conditions do not hold → error 14. The set of accepted
+* *Neither*: no registry cell dep and the `since` condition of the refund path does not hold → error 14. The set of accepted
   transactions is exactly "refund path or run path"; the registry cell dep only selects which error is
   reported (a refund transaction never carries a registry dep, a run always does).
 
@@ -139,8 +154,18 @@ transaction spends and recreates with the tip added (inputs `[runner wallet cell
 that need a bond define it in their own contracts.
 
 Rule order (determines the reported code): job inputs (7), data (6), refund path, registry dep (14/10),
-trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), recreation/refund
-(12/19 for a recreation, 13/19 for a refund).
+trigger (8/9), tip (11/21), registered runner (10/15), attestation (10/16/17/18), recreation/refund
+(12/19 for a recreation, 13/20/19 for a refund). A failed refund path reports its code (13/20/19) only when there
+is no registry cell dep.
+
+### Job-lock versions (AD14)
+
+Every redeploy of `csr-job-lock` with new code must also create a **new registry type hash**. The registry type hash
+depends on the `csr-registry` code and on its args (the `config_id`). If neither the registry code nor
+`csr-config-type` changed, a new config cell gives a new hash. The job lock's args and every attestation contain
+the registry type hash, so one registration never serves jobs of two job-lock versions. Never reuse a registry type hash for another build of the job lock. `csr-dev deploy-contracts` refuses to
+(`--keep-config` with a changed job lock and an unchanged registry). Jobs of the old deployment end there: they are
+settled by runners that are still registered there, or refunded after `expiry_block`. See also `docs/release.md`.
 
 ### Limits (by design)
 
@@ -156,7 +181,8 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
   recreated job's capacity) up to `max_fee_shannons` of the job capacity is not bound to the miner fee: the
   transaction builder (the runner) may send it to any output, e.g. its own cell. This is bounded by what the
   consumer chose in `max_fee_shannons` (and prepaid on creation, `runs × (tip + max_fee)`); consumers should
-  set `max_fee_shannons` to a realistic fee, not a large allowance.
+  set `max_fee_shannons` to a realistic fee, not a large allowance. The same holds for the refund path, which
+  anyone can use after `expiry_block`.
 * **F7 – job lock without job type (documented, no code change).** The job lock does not require the job input
   to carry `csr-job-type`. A cell that has only the job lock skips the creation checks (funding, run counts)
   and the update rules of the type script; that is the creator's own risk (e.g. `remaining_runs = 0`, an
@@ -180,9 +206,11 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
 | 5 | args are not 32 bytes |
 | 6 | job data not valid molecule |
 | 7 | `remaining_runs` invalid for the trigger |
-| 8 | capacity below occupied + runs × (tip + max_fee) |
+| 8 | creation or update: capacity below occupied + runs × (tip + max_fee) |
 | 9 | update of a non-`Every` job, or more than one input/output in the group |
 | 10 | update changed a field other than `remaining_runs` / wrong decrement |
+| 11 | the payload is larger than `JOB_PAYLOAD_MAX` (65,536 bytes) |
+| 12 | update changed the lock |
 
 `csr-job-lock`:
 
@@ -198,12 +226,14 @@ trigger (8/9), tip (11), registered runner (10/15), attestation (10/16/17/18), r
 | 11 | tip not paid to the registered payout cell |
 | 12 | recreated job cell missing / wrong (count, data, capacity) |
 | 13 | refund too small |
-| 14 | neither path: no registry cell dep and the refund conditions (`since` absolute block ≥ `expiry_block`, `refund_lock_hash` input) do not hold |
+| 14 | neither path: no registry cell dep and the `since` is not an absolute block ≥ `expiry_block` |
 | 15 | `ERR_NOT_REGISTERED_RUNNER`: no input with the registry dep's runner lock hash (last 32 bytes of its args) |
 | 16 | `ERR_CONFIG_DEP`: not exactly one config cell dep (`csr-config-type`, `data2`, args = the registry's `config_id`), or its data shorter than 41 bytes |
 | 17 | `ERR_ATTESTATION_EXPIRED`: registry `expiry_ms ≤ clock_ms` of the config cell |
 | 18 | `ERR_LIFETIME_CAP`: attestation lifetime over the cap, `expiry_ms − clock_ms` > 8 days |
 | 19 | `ERR_OUTPUT_INDEX`: the refund (last run) or the recreated job cell (`Every`) is not at the job input's index, or the refund output at that index is short |
+| 20 | `ERR_REFUND_NOT_PLAIN`: the refund is paid with a cell that has a type script or data |
+| 21 | `ERR_TIP_NOT_PLAIN`: the tip is paid with a cell that has a type script or data |
 
 Error 10 additionally covers a registry dep whose lock args are neither 32 nor 64 bytes or whose type args are
 not 32 bytes.
@@ -223,29 +253,35 @@ wallet cell (lock hash = the registry's runner lock hash) is signed with the ser
 *Every(10) run.* Inputs `[runner wallet cell, job cell (since = relative 10 blocks)]`, outputs
 `[runner wallet cell (+tip), job cell with `remaining_runs − 1` and capacity ≥ in − tip − max_fee]`.
 
-*Last Every run.* As above with `remaining_runs == 1`: no recreated job cell, a refund cell at output 0 instead.
+*Last Every run.* As above with `remaining_runs == 1`: instead of the recreated job cell, a plain refund cell at
+the job input's index (here output 1).
 
 *Rejected:* the refund at another output than the job input's index (19, `job_lock_refund_at_other_index_rejected`);
 one job of each of two job-lock builds with one shared refund (the second job's lock: 19,
 `job_two_lock_versions_share_refund_rejected`); a registry dep whose attestation runs more than 8 days beyond the
 clock (18, `job_lock_attestation_lifetime_over_cap_rejected`).
 
-*Refund after expiry.* Inputs `[job cell (since = absolute block ≥ expiry_block), refund-lock cell]`, outputs
-anything; no registry or config cell dep needed.
+*Refund after expiry.* Inputs `[job cell (since = absolute block ≥ expiry_block)]`, outputs `[plain refund cell of
+the refund lock with at least the job capacity − max_fee]`; no signature and no registry or config cell dep
+needed (`job_lock_refund_path_full_refund_ok`). Further inputs may follow. If one of them has the refund lock, its
+capacity must come back as well: the net inflow counts. A change output of the refund lock does this; the fee
+can come from the job capacity, up to `max_fee_shannons`. *Rejected:* a smaller refund (13); a refund with a type script or data (20); a refund at another index (19)
+(`job_lock_refund_path_short_refund_rejected`).
 
 Every run transaction carries both the registry cell and the monitor config cell as cell deps.
 
 ## 6. Cycles
 
-Measured with ckb-testtool (release build, `opt-level = "s"`; job-type binary 9,320 bytes, job-lock 93,680 bytes
+Measured with ckb-testtool (release build, `opt-level = "s"`; job-type binary 9,920 bytes, job-lock 94,240 bytes
 since v3 includes `k256`), contracts v3:
 
 | transaction | cycles |
 |-------------|-------:|
-| OnDemand run, `csr-job-lock` alone (no job type; runner wallet cell and wallet are an always-success cell) | 7,935,959 |
-| OnDemand run, whole tx (job lock + job type + always-success payout + system lock) | 9,629,047 |
-| Every run with recreation, whole tx | 9,685,387 |
-| settlement into the runner wallet, whole tx | 9,622,456 |
+| OnDemand run, `csr-job-lock` alone (no job type; runner wallet cell and wallet are an always-success cell) | 7,944,976 |
+| OnDemand run, whole tx (job lock + job type + always-success payout + system lock) | 9,583,731 |
+| Every run with recreation, whole tx | 9,652,561 |
+| Every run with recreation, payload of 65,536 bytes, whole tx | 13,534,911 |
+| settlement into the runner wallet, whole tx | 9,601,769 |
 
 Before v3 (no signature check in the job lock): 51,406 / 1,779,894 / 1,780,935. The attestation signature
 recovery (D21 A) costs ~7.9M cycles per run, well below the 70M limit.
@@ -258,37 +294,106 @@ on-chain rules above.
 | State | Meaning | Next |
 |---|---|---|
 | `Discovered` | run created for a selected job cell | `Queued` |
-| `Queued` | waits for the next batch | `Scheduled`, `Paused`, `Lost`, `Expired` |
+| `Queued` | waits for the next batch | `Scheduled`, `Paused`, `Lost`, `Expired`, `Failed` |
 | `Scheduled` | in the batch about to start | `Running`, `Paused` |
 | `Paused` | held (R2 or resource hold, or an unusable attestation); not started yet | `Queued`/`Scheduled` again, `Lost`, `Expired` |
 | `Running` | the service runs in the sandbox | `Completed`, `Failed` |
 | `Completed` | executed, transaction not yet sent | `Submitting`, `Failed` |
-| `Submitting` | transaction sent, waits for commit | `Settled`, `Rejected`, `Lost` |
-| `Settled` | transaction committed | final |
-| `Lost` | the job cell was spent by someone else | final |
-| `Expired` | the job reached its expiry before it ran | final |
-| `Failed` | execution or transaction building failed | final for this run |
-| `Rejected` | the node refused or dropped the transaction while the job cell is live | final for this run |
+| `Submitting` | the settlement is stored and sent, built again, or the chain must show who spent the job cell (below) | `Committed`, `Rejected`, `Lost`, `Failed` |
+| `Committed` | the settlement is in a block (number and hash are stored) that is not deep enough; the tip is shown as unconfirmed | `Settled`, `Submitting` (the block left the chain) |
+| `Settled` | the block is `confirmations` deep and still on the main chain; the tip counts | final |
+| `Lost` | another transaction that spent the job cell is `confirmations` deep | final |
+| `Expired` | the job reached its expiry, or the margin before it, before it ran | final |
+| `Failed` | execution or transaction building failed, or a waiting job cannot be settled | final for this run |
+| `Rejected` | the settlement was refused or dropped and cannot be built again, while the job cell is live | final for this run |
 
-**Attempts.** A job cell gets at most three runs. `Failed` and `Rejected` runs count; after the third the
-job cell is not tried again.
+**Before a run.** A job is run only if it can be settled. The runner checks, in this order:
 
-**Give-up timers.** A submitted transaction that the node no longer knows is given up after 30 blocks; a
-transaction still pending is given up after 500 blocks. A runner wallet sweep that is still pending is
-given up after 500 blocks as well. A given-up run becomes `Rejected` while the job cell is live and `Lost`
-otherwise.
+1. The service is approved. `tip + expiry_margin < expiry_block` (`runtime.expiry_margin`, default 30 blocks,
+   minimum 10). Creators should set `expiry_block` well beyond this margin.
+2. The trigger has a valid `since`: 56-bit values, and for `AtEpoch` an index below the length (or length 0).
+3. The payload has at most **65,536 bytes** (`JOB_PAYLOAD_MAX`).
+4. The capacity is at least the occupied capacity + `remaining_runs × (tip + max_fee_shannons)`, as for the
+   creation (§3). `minJobCapacity` of the SDK is enough.
+5. The trigger is due, and `max_cycles`, the tip rate and the service's recent failures are acceptable (below).
+6. A **trial settlement** without a skeleton can be built from verified cells. The job lock has exactly the 32-byte
+   args of this deployment. The refund lock is found: a script of at most 4,096 bytes in the outputs or spent cells
+   of the creating transaction, or of the transactions of earlier runs, with at most 16 transactions read. This
+   holds for every run, not only the last one. After tip and `max_fee_shannons` the capacity still covers the
+   output the run leaves (the recreated job or the refund cell). The fee is at most `max_fee_shannons`.
+7. The watched cell, if any, is consumed: the transaction that spent it is verified and final (`runtime.confirmations`,
+   below). Only jobs that pass all the other checks are watched, with at most 32 cells checked per block, taking
+   turns. A cell that stays unknown is checked less often, up to 100 blocks apart.
+8. The service's `delete_on_consume` rules can be read (`host-interface.md`).
+
+The expiry margin is checked again directly before each run starts; a job that is too late becomes `Expired`. Found
+refund locks are stored for up to 30 days (at most 1,024). The result of a trial settlement is kept in memory: 10
+minutes when the job is refused, 2 minutes when the node gives no answer. The jobs page shows the reason for each
+job of an approved service that is not run. The margin makes a refund before the settlement much less likely, but
+cannot rule it out. Work done before the settlement is unpaid if the settlement fails.
+
+**Order.** Jobs are ordered by `tip / max(max_cycles, min_job_cycles)` (`runtime.min_job_cycles`, default
+1,000,000). If all jobs of a batch are of one service and a job of another service waits, that job gets the last
+place. With one place the services take turns. A service with 6 failed runs within 100 blocks is skipped until 100
+blocks after the sixth.
+
+**Attempts.** Only a temporary failure is tried again, with at most three runs per job cell. Temporary means: the
+node cannot be reached, does not answer in time or its indexer is behind; the service was revoked or disabled; a
+transaction that was sent is not committed; or the whole batch was aborted. After any other failure the job cell is
+not tried again by this runner: for example a service error, all cycles or the wall time used, an invalid skeleton,
+or a transaction the node refuses. Those runs and sent transactions that are not committed count as failed runs
+of the service; the other temporary failures do not.
+
+**Final states.** `runtime.confirmations` (default 24, minimum 1) is the depth at which a transaction is final: the
+tip is at least that many blocks above its block, and the block hash is still the one on the main chain. Nothing is
+final while the runner's node is not Synced. Then no job cells are stored and no waiting runs change; submitted
+transactions are still followed. A job cell that is missing from the list does not make a run `Lost`. The runner
+searches the transaction that spent the cell and waits until it is final. If the cell is live, the run continues. If
+the spending transaction is an earlier settlement of this runner, the run follows that one.
+
+**Settlements.** The runner saves the skeleton of each run and the transaction that created its wallet input. It
+stores the signed settlement in the wallet journal (`docs/architecture.md`) before sending it. Then:
+
+- **No clear answer from the node**, or the node does not know the transaction later: the run waits, and the same
+  transaction is sent again, unless the service was revoked.
+- **The node names another cell than the job's** (wallet, config, registry or skeleton): the runner reloads it and
+  builds the settlement again, at once or at the next block. A settlement that was dropped, or whose block left the
+  chain and that the node does not have any more, is also built again. This happens at most **3 times** per run; after
+  a dropped parent it does not count. The service does **not** run again, and it stays the same attempt.
+- **The node names the job cell, or reports a conflict:** the chain decides, as described above. This does not hold
+  back the next batch. A job cell that is still live after 10 blocks gets a new settlement (it counts as one of the 3).
+- **Any other refusal** ends the run as `Rejected`.
+
+Within a batch, each settlement spends the wallet output of the one before it. The jobs closest to their expiry come
+last. A settlement that could not be built again for 30 blocks is given up, and so is one that cannot be sent again
+and that the node has not known for 30 blocks. After 500 blocks a pending one no longer holds back the next batch. It
+is still followed, and its cells stay reserved.
 
 **Restart.** When the runner starts, runs in `Running`, `Scheduled`, `Paused` or `Completed` go back to
-`Queued`; `Submitting` runs are followed on.
+`Queued`; `Submitting` and `Committed` runs are followed on. A start is counted before the service runs and before
+its transaction is built, also when it is built again. It stays counted when the runner ends during that work. After
+**3 interrupted starts** of a job cell its run becomes `Failed` (or `Rejected`, if its settlement was being built
+again) with the reason, and the job is not tried again. A requested stop of the runner does not count. Jobs that were
+active at the same moment are counted together.
+
+**Isolation.** Each service's runs have their own sandbox thread, and building and sending each transaction is a
+task of its own. An unexpected failure there makes only that service's runs, or only that run, `Failed`.
+
+**Approval.** The runner checks that the service is approved and enabled before each run starts, before the
+signature and directly before sending. When it no longer is, an active run is stopped and the run becomes
+`Failed`. A change after the last check comes too late: a transaction that was sent cannot be recalled.
+The service's stored data is kept.
 
 **Batch abort.** If executing or submitting a batch fails as a whole, the runs of that batch still in
 `Running`, `Completed` or `Scheduled` become `Failed` (one attempt each), so the next batch can start.
 
 **Attestation.** No run starts while the runner's registry attestation is expired (its `expiry_ms` is not
-after the chain clock of the config cell). The runs stay waiting and the jobs page shows the reason.
+after the chain clock of the config cell). The same holds without a registration or a runner wallet cell. The jobs
+stay waiting and the jobs page shows "This runner cannot settle jobs now"; the log has the details.
 
 **Pause rule.** The R2 and resource holds pause only runs that have not started yet. A run that has
-started finishes, within `max_job_wall_seconds`.
+started finishes, within `max_job_wall_seconds`. This does not apply to a service that is revoked or disabled
+(see Approval).
 
 A service must tolerate being run more than once for one job cell.
 

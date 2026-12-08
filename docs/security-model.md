@@ -5,12 +5,16 @@ under [Known gaps](#known-gaps). Report vulnerabilities as described in [`SECURI
 
 ## What CSR reads
 
-- **The CKB node's RPC**, on loopback only (`127.0.0.1`): chain tip, sync state, peers, the node ID. CSR does not
+- **The CKB node's RPC**, on loopback only (`127.0.0.1` or `[::1]`; `localhost` is connected as `127.0.0.1` and
+  never resolved): chain tip, sync state, peers, the node ID. CSR does not
   start or configure the node.
-- **The node's P2P key file**, the path set in `node.p2p_key_file` (the node's `secret_key`). It is read only while
-  CSR signs the node-identity proof: the file is read again for each proof, the key is checked against the peer ID
-  stored at start-up and against the node ID the node reports, used to sign, and erased from memory immediately. Between
-  proofs CSR holds only the file path and the derived peer ID. The key is never logged and never sent.
+- **The node's P2P key file**, the path set in `node.p2p_key_file` (the node's `secret_key`). It is read only when a
+  node-identity proof is due: at start-up when `ranking.join` is on (to derive the peer ID), and again for each proof.
+  With `ranking.join` off it is not read, and `csr check` reads it only with `--check-key`. The key bytes sit in one
+  fixed buffer that is passed by reference; the secret key object is made only inside the one small signing function and
+  erased there, and the buffer is erased when the key is dropped. The key is checked against the peer ID stored at
+  start-up and against the node ID the node reports. It is erased "as far as possible": the operating system, swap and
+  copies made by libraries are outside what CSR can wipe. Between proofs CSR holds only the file path and the derived peer ID. The key is never logged and never sent.
   If the key file is missing, unreadable or holds another key, no proof is signed.
 - **Cells from its own node, for Verify binary.** The dashboard's **Verify binary** button (`GET /api/services/{id}/verify`,
   read-only) makes the runner read a service's code cell and data cells from the operator's **own node** only, hash
@@ -82,14 +86,59 @@ Two independent checks:
 
 Use both: the signature ties a file to the release key, the attestation ties it to the public source.
 
+## R2 (node check)
+
+R2 protects an honest operator from running jobs on a node that is behind or on the wrong chain: genesis hash, tip age
+and clock, best known block, peers and indexer. R2 is not a remote proof of a full node: the runner reports its own
+result, and a changed runner can report anything. Only the monitor's checks over P2P can show something from outside.
+
+## Signing, sessions and limits (0.7.1)
+
+An AI-assisted review of v0.7.0 led to these rules. The full report, with every finding and its status, is
+[`security-review-2026-12.md`](security-review-2026-12.md); the summary is in
+[`security-review.md`](security-review.md). It is not a paid, independent audit.
+
+- **Pre-signing check.** Before the runner, wallet, service or publisher key signs a transaction, every input is verified
+  against the transaction that created it (fetched from the node, the raw transaction rebuilt and hashed locally, the hash
+  compared with the out point). Capacity, lock, type and data come from that verified output only. Each input must have
+  the exact lock its role requires, the finished transaction is compared with its expected outputs, and the fee must stay
+  below an absolute limit (1 CKB) and, for jobs, below the job's `max_fee_shannons`. Cell searches use exact script
+  matching and drop answers that do not match.
+- **Jobs.** A job runs only if a trial settlement can be built (well-formed trigger, exact job lock, funding, payload of
+  at most 65,536 bytes, refund lock, fee limit, and an expiry margin). A run counts as settled only after
+  `confirmations` blocks (default 24) on the main chain; `delete_on_consume` waits the same depth.
+- **`csr service run-local`.** Uses a temporary data root with new keys unless `--use-real-data` is given. Manifest
+  files must lie inside the manifest folder or a folder given with `--allow-dir`; the data root and the node key file
+  are refused. On Linux, files with more than one hard link and other names for a key file (same device and inode) are
+  refused too. The service ID is computed from the code that runs. It is refused on mainnet while the lock is on.
+- **Run results and debug lines** are stored as plain text, with size limits; services must not put secrets in them.
+- **Dashboard sessions.** The CSRF token is returned only in the login answer and kept per browser tab
+  (`sessionStorage`); a new tab needs a login. Sending CKB, changing the sweep address and installing an update ask for the
+  password again. Failed logins are counted before the check and wait longer each time.
+- **Server limits.** The dashboard and the ping listener have header and body timeouts and connection limits; the ping
+  listener has a fixed-size rate limit per address and per monitor key. Monitor and node answers are read with size limits
+  (16 KiB, 256 KiB, node RPC 32 MiB). Text from the monitor, the node or services is escaped and length-limited before
+  it is logged or shown. Addresses given to the node's `add_node` must be public IP addresses.
+- **Node checks.** A node is not `Synced` with a stale or future tip, a `best_known` far below the tip, or a wrong
+  genesis hash (testnet and mainnet).
+- **Contracts.** Registry owner and stake consent count only for signing locks; stake consent v2 names owner, registry and
+  expiry. These rules apply since the testnet redeploy on 8 Dec 2026.
+
 ## Known gaps
 
 - No Authenticode signature yet. It is planned and depends on a code-signing provider; Windows SmartScreen may warn.
+- Pass 7 (installers and update) of the v0.7.0 review could not be completed, and a few Low and Info findings of the
+  review are still open (planned for 0.7.2). What the security tests cover: [security-testing.md](security-testing.md).
 - No paid, independent audit (open-source project without a budget); one may follow later through Community Fund DAO
   funding, once developer adoption and the number of nodes justify it (no timeline). Security rests on
   AI-assisted reviews with two models, regression tests, a public testnet phase of at least four months and community
   review; see [docs/security-review.md](security-review.md) for the approach and its limits.
-- Testnet and mainnet services of one machine share one data root (as on Linux).
+- On one machine the testnet and mainnet instances share one service account and one data folder (Linux: user `csr`,
+  `/var/lib/csr`), and that account can read both node keys. A fault in the testnet instance, where third-party
+  services run, could therefore reach the mainnet instance's files. One account and folder per network is planned for
+  0.7.2. Until then, to keep the two fully apart, run the testnet runner on another machine.
+- The dashboard uses plain HTTP. For remote access use an SSH tunnel or an HTTPS reverse proxy; never bind the dashboard
+  directly to a non-loopback address.
 - The monitor is trusted for ranking; CSR cannot verify its ranking.
 - A compromised service account can read the node key for as long as CSR is installed.
 - CSR does not tighten the permissions of the node's own files. A node folder created in the root of a drive (for

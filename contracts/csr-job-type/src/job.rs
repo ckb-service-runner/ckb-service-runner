@@ -2,6 +2,9 @@
 
 use crate::mol;
 
+/// Largest payload (bytes) of a job cell. A run with recreation works well beyond it.
+pub const JOB_PAYLOAD_MAX: usize = 65536;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     OnDemand,
@@ -18,6 +21,7 @@ pub struct Job {
     pub trigger: Trigger,
     pub tip_shannons: u64,
     pub max_fee_shannons: u64,
+    pub payload_len: usize,
     pub expiry_block: u64,
     pub refund_lock_hash: [u8; 32],
     pub remaining_runs: u32,
@@ -52,21 +56,15 @@ fn trigger(b: &[u8]) -> Option<Trigger> {
 pub fn parse(d: &[u8]) -> Option<Job> {
     let [trig, tip, max_fee, max_cycles, payload, expiry, refund, runs] = mol::table::<8>(d)?;
     u64_le(max_cycles)?;
-    mol::bytes(payload)?;
+    let payload_len = mol::bytes(payload)?.len();
     Some(Job {
         trigger: trigger(trig)?,
         tip_shannons: u64_le(tip)?,
         max_fee_shannons: u64_le(max_fee)?,
+        payload_len,
         expiry_block: u64_le(expiry)?,
         refund_lock_hash: *mol::fixed::<32>(refund)?,
         remaining_runs: u32::from_le_bytes(*mol::fixed::<4>(runs)?),
     })
 }
 
-/// Whether `out` is `inp` with only `remaining_runs` decremented by one (both must already parse).
-pub fn is_next_run(inp: &[u8], in_runs: u32, out: &[u8], out_runs: u32) -> bool {
-    inp.len() == out.len()
-        && inp.len() >= 4
-        && inp[..inp.len() - 4] == out[..out.len() - 4]
-        && in_runs.checked_sub(1) == Some(out_runs)
-}

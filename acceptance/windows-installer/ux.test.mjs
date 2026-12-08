@@ -72,7 +72,7 @@ test('install.cmd / uninstall.cmd: CRLF, self-elevating, bypass, pause', () => {
   }
   const u = read('scripts', 'uninstall.cmd');
   assert.match(u, /-RemoveData/);
-  assert.match(u, /cd \/d "%TEMP%"/, 'leaves the program folder before it is deleted');
+  assert.match(u, /cd \/d "%SystemRoot%\\System32"/, "leaves the program folder before it is deleted, for a folder only administrators can write");
   assert.match(u, /& pause & exit \/b/, 'last command on one line, the file may be gone afterwards');
 });
 

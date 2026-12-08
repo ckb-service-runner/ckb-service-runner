@@ -54,7 +54,7 @@ pub fn add_local(db: &Db, manifest: &Path) -> Result<Value, String> {
     let m = Manifest::load(manifest)?;
     let (name, language) = (m.name.clone(), m.language.clone());
     let loaded = m.read_files()?;
-    let code_hash = format!("0x{}", hex::encode(loaded.code_hash));
+    let code_hash = format!("0x{}", hex::encode(loaded.service_id));
     db.add_service(&code_hash, &name, &language)?;
     Ok(json!({"code_hash": code_hash, "name": name}))
 }
@@ -152,30 +152,103 @@ pub fn store_manifest(
     Ok(json!({"service_id": id, "code_hash": id, "name": m.name, "type_id": raw.type_id}))
 }
 
+/// What the operator saw when choosing a manifest.
+pub struct Shown {
+    pub service_id: String,
+    /// Out point of the manifest cell.
+    pub outpoint: String,
+}
+
+pub enum AddError {
+    /// The manifest is no longer the one that was shown; the current values.
+    Changed { service_id: String, outpoint: String },
+    /// The manifest does not allow it: `min_csr` or `deprecated`.
+    Refused(&'static str, String),
+    Other(String),
+}
+
+impl From<String> for AddError {
+    fn from(e: String) -> AddError {
+        AddError::Other(e)
+    }
+}
+
+impl AddError {
+    pub fn message(&self) -> String {
+        match self {
+            AddError::Changed { service_id, outpoint } => format!(
+                "the manifest has changed: it is now {outpoint} with the service ID {service_id}"
+            ),
+            AddError::Refused(_, m) | AddError::Other(m) => m.clone(),
+        }
+    }
+}
+
+/// Checks the current manifest before anything is stored: against what was shown, its `min_csr` and, for an
+/// approval, `deprecated`.
+fn check_manifest(
+    raw: &RawManifest,
+    m: &catalog::Manifest,
+    shown: Option<&Shown>,
+    approve: bool,
+) -> Result<(), AddError> {
+    let service_id = format!("0x{}", hex::encode(m.service_id()));
+    if shown.is_some_and(|s| {
+        !s.service_id.eq_ignore_ascii_case(&service_id)
+            || !s.outpoint.eq_ignore_ascii_case(&raw.outpoint)
+    }) {
+        return Err(AddError::Changed {
+            service_id,
+            outpoint: raw.outpoint.clone(),
+        });
+    }
+    catalog::runnable(&m.min_csr, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| AddError::Refused("needs_newer_csr", e))?;
+    if approve && m.deprecated {
+        return Err(AddError::Refused(
+            "deprecated",
+            "the manifest is marked as deprecated; add the service without approving it, and approve it \
+             separately if you still want to run it"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A Type ID as `0x` + exactly 64 hex characters (ASCII), lower case; `None` for anything else.
+pub fn parse_type_id(s: &str) -> Option<String> {
+    let h = s.strip_prefix("0x")?;
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("0x{}", h.to_ascii_lowercase()))
+}
+
 /// Adds a service from its manifest cell: `target` is the manifest's Type ID (`0x` + 64 hex) or the out point
-/// of the manifest cell. Reads the manifest, the code cell and the data cells from the node.
+/// of the manifest cell. Reads the manifest, the code cell and the data cells from the node. Nothing is stored
+/// when the manifest is not the one `shown`, needs a newer csr or, with `approve`, is deprecated.
 pub async fn add_from_manifest(
     db: &Db,
     rpc: &RpcClient,
     script: &ckb_jsonrpc_types::Script,
     network: &str,
     target: &str,
-) -> Result<Value, String> {
+    shown: Option<&Shown>,
+    approve: bool,
+) -> Result<Value, AddError> {
     let type_id = if target.contains(':') {
         let cell = live_cell_type_args(rpc, target).await?;
         format!("0x{}", hex::encode(cell))
     } else {
-        target.to_ascii_lowercase()
+        target.to_string()
     };
-    if type_id.len() != 66 || hex::decode(&type_id[2..]).is_err() {
-        return Err("--manifest must be a Type ID (0x + 64 hex) or a manifest out point 0x<tx hash>:<index>".into());
-    }
+    let Some(type_id) = parse_type_id(&type_id) else {
+        return Err("--manifest must be a Type ID (0x + 64 hex) or a manifest out point 0x<tx hash>:<index>".to_string().into());
+    };
     let (cells, _) = catalog::read_manifests(rpc, script, network, Some(&type_id)).await?;
     let raw = cells
         .into_iter()
         .find(|c| c.type_id == type_id)
         .ok_or_else(|| format!("no live manifest with Type ID {type_id}"))?;
     let m = catalog::decode(&raw.data).map_err(|e| format!("invalid manifest: {e}"))?;
+    check_manifest(&raw, &m, shown, approve)?;
     let code = live_data(rpc, &m.code_cell)
         .await?
         .ok_or_else(|| format!("the code cell {} is not live", m.code_cell))?;
@@ -187,7 +260,7 @@ pub async fn add_from_manifest(
                 .ok_or_else(|| format!("data cell {c} is not live"))?,
         );
     }
-    store_manifest(db, &raw, &code, &data)
+    Ok(store_manifest(db, &raw, &code, &data)?)
 }
 
 /// The type script args of a live cell.
@@ -223,7 +296,7 @@ fn entry(row: &ServiceRow, storage_root: &Path, totals: &HashMap<String, (u64, u
         "name": row.name,
         "language": row.language,
         "status": row.status,
-        "storage_bytes": storage::service_usage(storage_root, row.code_hash.trim_start_matches("0x")),
+        "storage_bytes": storage::service_usage(storage_root, row.id().trim_start_matches("0x")),
         "jobs": jobs,
         "earned_shannons": earned,
     })
@@ -238,6 +311,24 @@ pub fn list(db: &Db, storage_root: &Path) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+/// The lines `csr service list` prints without `--json` (the name comes from a manifest).
+pub fn list_lines(list: &[Value]) -> Vec<String> {
+    use crate::logs::terminal_text as t;
+    let field = |s: &Value, k: &str, max: usize| t(s[k].as_str().unwrap_or(""), max);
+    list.iter()
+        .map(|s| {
+            format!(
+                "{} {} {} {} storage={}B",
+                field(s, "code_hash", 80),
+                field(s, "name", 200),
+                field(s, "language", 80),
+                field(s, "status", 80),
+                s["storage_bytes"]
+            )
+        })
+        .collect()
+}
+
 /// Applies an action: updates `runtime.allowed_services` in `cfg`, saves the
 /// config to `config_path` (atomic, `.bak`) and then stores the new status.
 /// On error `cfg` may be modified; callers pass a clone.
@@ -250,6 +341,17 @@ pub fn act(
     action: Action,
 ) -> Result<Value, ActionError> {
     let code_hash = code_hash.to_ascii_lowercase();
+    // While the mainnet lock is on nothing can be approved: an approval made now would be live at the unlock.
+    // Every service is approved again after the unlock (docs/decisions.md).
+    if cfg.network == "mainnet"
+        && !crate::network::mainnet_runtime_unlocked()
+        && matches!(action, Action::Approve | Action::Enable)
+    {
+        return Err(ActionError::Conflict(format!(
+            "services cannot be approved on mainnet while the service runtime is locked. {}",
+            crate::network::MAINNET_LOCKED_MSG
+        )));
+    }
     let row = db
         .service(&code_hash)
         .map_err(ActionError::Other)?
@@ -263,15 +365,20 @@ pub fn act(
         Action::Enable => ENABLED,
         Action::Disable => DISABLED,
     };
-    let allowed = &mut cfg.runtime.allowed_services;
-    allowed.retain(|a| {
-        !a.trim_start_matches("0x")
-            .eq_ignore_ascii_case(&code_hash[2..])
-    });
-    if new != NOT_APPROVED {
-        allowed.push(code_hash.clone());
-    }
-    cfg.save(config_path).map_err(ActionError::Other)?;
+    // The file is read again under the cross-process lock and only the allow-list is changed in it.
+    let saved = Config::update_file(config_path, |c| {
+        let allowed = &mut c.runtime.allowed_services;
+        allowed.retain(|a| {
+            !a.trim_start_matches("0x")
+                .eq_ignore_ascii_case(&code_hash[2..])
+        });
+        if new != NOT_APPROVED {
+            allowed.push(code_hash.clone());
+        }
+        Ok(())
+    })
+    .map_err(ActionError::Other)?;
+    *cfg = saved;
     db.set_service_status(&code_hash, new)
         .map_err(ActionError::Other)?;
     let totals = db.service_totals().map_err(ActionError::Other)?;
@@ -373,5 +480,44 @@ mod tests {
         assert_eq!(e["service_id"], id.as_str());
         assert_eq!(cfg.runtime.allowed_services, vec![id.clone()]);
         assert_eq!(Config::load(&path).unwrap().runtime.allowed_services, vec![id]);
+    }
+
+    #[test]
+    fn audit_p5_13_approval_refused_on_mainnet() {
+        let tmp = crate::test_tmp();
+        let cfg_path = tmp.path().join("csr.toml");
+        std::fs::write(&cfg_path, "network = \"mainnet\"\n").unwrap();
+        let db = Db::open_memory();
+        db.add_service("0xabc", "x", "rust").unwrap();
+        for action in [Action::Approve, Action::Enable] {
+            let mut cfg = Config::default();
+            cfg.network = "mainnet".into();
+            let e = act(&db, &mut cfg, &cfg_path, tmp.path(), "0xabc", action).unwrap_err();
+            assert!(e.message().contains("mainnet"), "{}", e.message());
+            assert!(cfg.runtime.allowed_services.is_empty());
+        }
+        let row = db.service("0xabc").unwrap().unwrap();
+        assert_eq!(row.status, NOT_APPROVED);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "network = \"mainnet\"\n");
+        // Revoking stays possible, and testnet approvals work.
+        let mut cfg = Config::default();
+        cfg.network = "mainnet".into();
+        assert!(act(&db, &mut cfg, &cfg_path, tmp.path(), "0xabc", Action::Revoke).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::*;
+
+    /// Rule: the name of a manifest is not written raw to a terminal by `csr service list` either.
+    #[test]
+    fn scan_c6_service_list_escapes_control_characters() {
+        let list = vec![json!({"code_hash": "0xaa", "name": "x\x1b[2K\ry\nforged 0xcc", "language": "rust\x07",
+                               "status": "approved", "storage_bytes": 5})];
+        let lines = list_lines(&list);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].chars().any(|c| c.is_control()), "{:?}", lines[0]);
+        assert!(lines[0].ends_with("storage=5B"));
     }
 }

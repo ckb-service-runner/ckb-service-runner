@@ -9,9 +9,11 @@ const read = (...p) => fs.readFileSync(path.join(ROOT, ...p), 'utf8');
 
 test('decision D56 and changelog entry', () => {
   assert.match(read('docs', 'decisions.md'), /D56/);
-  const top = read('CHANGELOG.md').slice(0, 6000);
-  assert.match(top, /Verify binary/);
-  assert.match(top, /Unreleased/);
+  // Released with 0.7.1 (this entry was written under "## Unreleased").
+  const c = read('CHANGELOG.md');
+  assert.match(c, /^## Unreleased/m);
+  const sec = c.split(/^## 0\.7\.1/m)[1].split(/^## /m)[0];
+  assert.match(sec, /Verify binary/);
 });
 
 test('roadmap lists the work with ticks', () => {

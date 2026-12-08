@@ -117,3 +117,25 @@ ed25519 signature of `SHA256SUMS` made offline with the release key.
 
 The release that switches the mainnet gate on (D5 B) is made the same way after the figures have
 been checked by a person.
+
+## Contract deployments
+
+A contract release is deployed by hand with the owner's key (`csr-dev deploy-contracts`, `docs/testing.md`). It is
+separate from a runner release.
+
+- **Every redeploy of the job lock also creates a new registry type hash** (AD14). One registration then never
+  serves two job-lock versions. The registry type hash changes when the `csr-registry` code or its args (the
+  `config_id`) change. If neither changes by itself, deploy with a **new config cell** (without `--keep-config`).
+  `csr-dev deploy-contracts --keep-config` computes the new registry type hash before it deploys anything and refuses
+  a changed job lock if that hash would stay the same. Before you publish the new deployment file, check that its
+  `registry_type_hash` differs from the one of **every** earlier deployment with another job lock. A deployment made
+  in another way (by hand, with another tool) needs the same check. This is a deployment rule only: the job lock
+  itself does not check it, and it does not change existing cells.
+- A new `csr-config-type` changes the code of the registry and of the job lock (both embed its hash) and needs
+  a new config cell. Its lock can never change, so choose it carefully (`spec/registry.md` §1). The monitor must add
+  a recent block as a **header dep** to every clock update before it uses the new config cell.
+- Existing cells keep their old code. Runners register again under the new registry, with a new attestation and a new
+  stake consent (`CSR-STAKE-CONSENT-v2`). Publishers publish their manifests again. Job creators refund their old
+  jobs after `expiry_block` and create new jobs with the new deployment file.
+- The runner release with the new `deployments/<network>.json` goes out together with the deployment. Add its code
+  hashes to the known deployments in `runner/src/chain.rs` (`KNOWN_*`); the old ones stay there.

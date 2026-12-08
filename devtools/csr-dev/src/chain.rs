@@ -26,6 +26,12 @@ const TYPE_ID_CODE_HASH: [u8; 32] = {
     a
 };
 
+/// Genesis block hash of the public CKB testnet.
+pub const TESTNET_GENESIS: &str =
+    "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+/// A header newer than the local clock by more than this is not trusted (ms).
+pub const MAX_HEADER_AHEAD_MS: u64 = 10 * 60 * 1000;
+
 pub struct Chain {
     pub rpc: Rpc,
     pub devnet: bool,
@@ -82,6 +88,16 @@ impl Chain {
             ));
         }
         let devnet = name == "ckb_dev";
+        // The name comes from the node; on testnet the genesis block must also be the real one.
+        if !devnet {
+            let genesis = rpc.call("get_block_hash", json!(["0x0"]))?;
+            if genesis.as_str().map(str::to_ascii_lowercase).as_deref() != Some(TESTNET_GENESIS) {
+                return Err(
+                    "refusing to run: the node says ckb_testnet but its genesis block is not the testnet genesis"
+                        .into(),
+                );
+            }
+        }
         Ok(Chain { rpc, devnet })
     }
 
@@ -93,8 +109,15 @@ impl Chain {
         }
     }
 
-    pub fn tip_timestamp(&self) -> Result<u64, String> {
-        hex_u64(&self.rpc.call("get_tip_header", json!([]))?["timestamp"])
+    /// Timestamp (ms) and hash of the tip header, e.g. for a header dep. The hash is computed from the
+    /// header's fields here, and a timestamp ahead of the local clock is refused.
+    pub fn tip_header(&self) -> Result<(u64, packed::Byte32), String> {
+        let header = self.rpc.call("get_tip_header", json!([]))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        checked_header(&header, now)
     }
 
     pub fn wait_indexer(&self) -> Result<(), String> {
@@ -109,19 +132,28 @@ impl Chain {
         Err("indexer does not catch up with the tip".into())
     }
 
-    /// Pure cells (no type script, no data) under a lock script.
+    /// Pure cells (no type script, no data) under exactly this lock script.
     pub fn plain_cells(&self, lock: &Script) -> Result<Vec<LiveCell>, String> {
         self.wait_indexer()?;
         let key = json!({
             "script": json::Script::from(lock.clone()),
             "script_type": "lock",
+            "script_search_mode": "exact",
             "filter": {"script_len_range": ["0x0", "0x1"], "output_data_len_range": ["0x0", "0x1"]},
+            "with_data": true,
         });
         let r = self
             .rpc
             .call("get_cells", json!([key, "asc", "0x400", Value::Null]))?;
         let mut cells = Vec::new();
         for c in r["objects"].as_array().ok_or("get_cells: no objects")? {
+            let l: Result<json::Script, _> = serde_json::from_value(c["output"]["lock"].clone());
+            let plain = c["output"]["type"].is_null()
+                && c["output_data"].as_str().is_some_and(|d| d == "0x")
+                && l.is_ok_and(|l| Script::from(l) == *lock);
+            if !plain {
+                continue;
+            }
             cells.push(LiveCell {
                 out_point: out_point(
                     c["out_point"]["tx_hash"].as_str().unwrap_or(""),
@@ -133,6 +165,44 @@ impl Chain {
         Ok(cells)
     }
 
+    /// The output `op` as recorded in its creating transaction, which is hashed here: nothing the node
+    /// says about the cell itself is used. Returns `(capacity, lock, type, data)`.
+    pub fn verified_output(
+        &self,
+        op: &OutPoint,
+    ) -> Result<(u64, Script, Option<Script>, Vec<u8>), String> {
+        let hash = format!("0x{}", hex::encode(op.tx_hash().as_slice()));
+        let r = self.rpc.call("get_transaction", json!([hash]))?;
+        let tx: json::TransactionView = serde_json::from_value(r["transaction"].clone())
+            .map_err(|e| format!("get_transaction {hash}: {e}"))?;
+        let tx = packed::Transaction::from(tx.inner);
+        if tx.calc_tx_hash().as_slice() != op.tx_hash().as_slice() {
+            return Err(format!("the node's transaction for {hash} does not hash to it"));
+        }
+        let raw = tx.raw();
+        let i: u32 = op.index().unpack();
+        let out = raw
+            .outputs()
+            .get(i as usize)
+            .ok_or_else(|| format!("{hash} has no output {i}"))?;
+        let data = tx
+            .raw()
+            .outputs_data()
+            .get(i as usize)
+            .map(|d| d.raw_data().to_vec())
+            .ok_or_else(|| format!("{hash} has no data for output {i}"))?;
+        Ok((out.capacity().unpack(), out.lock(), out.type_().to_opt(), data))
+    }
+
+    /// Like `verified_output`, and the cell must be a plain cell (no type, no data) of exactly `lock`.
+    pub fn verified_plain_capacity(&self, op: &OutPoint, lock: &Script) -> Result<u64, String> {
+        let (cap, l, t, d) = self.verified_output(op)?;
+        if l != *lock || t.is_some() || !d.is_empty() {
+            return Err("an input is not a plain cell of the key's lock; refusing to sign".into());
+        }
+        Ok(cap)
+    }
+
     /// First live cell with this type script, with its data.
     pub fn cell_by_type(
         &self,
@@ -142,6 +212,7 @@ impl Chain {
         let key = json!({
             "script": json::Script::from(type_.clone()),
             "script_type": "type",
+            "script_search_mode": "exact",
             "with_data": true,
         });
         let r = self
@@ -238,8 +309,19 @@ impl Chain {
     pub fn build_funded(
         &self,
         key: &Key,
+        outs: Vec<Out>,
+        deps: Vec<CellDep>,
+    ) -> Result<TransactionView, String> {
+        self.build_funded_with(key, outs, deps, vec![])
+    }
+
+    /// `build_funded` with header deps (block hashes).
+    pub fn build_funded_with(
+        &self,
+        key: &Key,
         mut outs: Vec<Out>,
         mut deps: Vec<CellDep>,
+        header_deps: Vec<packed::Byte32>,
     ) -> Result<TransactionView, String> {
         deps.insert(0, self.secp_dep()?);
         let need: u64 = outs.iter().map(|o| o.capacity).sum();
@@ -254,8 +336,10 @@ impl Chain {
             if have >= need + reserve + change_min {
                 break;
             }
-            have += c.capacity;
-            picked.push(c);
+            // The capacity comes from the creating transaction, not from the node's cell listing.
+            let cap = self.verified_plain_capacity(&c.out_point, &lock)?;
+            have += cap;
+            picked.push(LiveCell { capacity: cap, ..c });
         }
         if have < need + reserve + change_min {
             return Err(format!(
@@ -277,6 +361,7 @@ impl Chain {
         let build = |outs: &[Out]| -> TransactionView {
             let mut b = TransactionBuilder::default()
                 .cell_deps(deps.clone())
+                .header_deps(header_deps.clone())
                 .inputs(inputs.clone());
             for (i, o) in outs.iter().enumerate() {
                 let type_ = if o.type_id {
@@ -351,18 +436,53 @@ impl Chain {
         let r = self
             .rpc
             .call("send_transaction", json!([jtx, "passthrough"]))?;
-        Ok(r.as_str().unwrap_or("").to_string())
+        let got = r.as_str().unwrap_or("").to_ascii_lowercase();
+        let want = format!("0x{}", hex::encode(tx.hash().as_slice()));
+        if got != want {
+            return Err(format!("the node answered with transaction hash {got}, expected {want}"));
+        }
+        Ok(want)
     }
 
     /// Sends and waits until committed (devnet: mines blocks meanwhile).
     pub fn send_and_wait(&self, tx: &TransactionView) -> Result<String, String> {
         let hash = self.send(tx)?;
+        self.wait_committed(&hash)?;
+        Ok(hash)
+    }
+
+    /// Like `send_and_wait`, and writes one progress line to `w` right after the transaction is sent and one
+    /// when it is committed: the step, the tx hash, the out point of output `index` and its capacity. After a
+    /// stop, the "sent" lines name the transactions that may be on chain without a deployments file.
+    pub fn send_and_wait_reporting(
+        &self,
+        tx: &TransactionView,
+        step: &str,
+        index: u32,
+        w: &mut dyn std::io::Write,
+    ) -> Result<String, String> {
+        let capacity = tx
+            .output(index as usize)
+            .map(|o| Unpack::<u64>::unpack(&o.capacity()))
+            .ok_or_else(|| format!("{step}: the transaction has no output {index}"))?;
+        let hash = self.send(tx)?;
+        let line = |state: &str| progress_line(state, step, &hash, index, capacity);
+        // Progress output must never stop a deployment that is under way.
+        let _ = writeln!(w, "{}", line("sent"));
+        let _ = w.flush();
+        self.wait_committed(&hash)?;
+        let _ = writeln!(w, "{}", line("committed"));
+        let _ = w.flush();
+        Ok(hash)
+    }
+
+    /// Waits until the transaction `hash` is committed and the indexer has caught up.
+    fn wait_committed(&self, hash: &str) -> Result<(), String> {
         for _ in 0..120 {
             let r = self.rpc.call("get_transaction", json!([hash]))?;
             match r["tx_status"]["status"].as_str() {
                 Some("committed") => {
-                    self.wait_indexer()?;
-                    return Ok(hash);
+                    return self.wait_indexer();
                 }
                 Some("rejected") => {
                     return Err(format!("transaction rejected: {}", r["tx_status"]))
@@ -378,6 +498,31 @@ impl Chain {
         }
         Err(format!("transaction {hash} was not committed in time"))
     }
+}
+
+/// One `deploy-contracts` progress line: `<state>: <step>, tx <hash>, out point <hash>:<index>, capacity <CKB>`.
+pub fn progress_line(state: &str, step: &str, tx_hash: &str, index: u32, capacity: u64) -> String {
+    format!(
+        "{state}: {step}, tx {tx_hash}, out point {tx_hash}:{index}, capacity {}.{:08} CKB",
+        capacity / CKB,
+        capacity % CKB
+    )
+}
+
+/// Checks a `get_tip_header` / `get_header` answer: the hash is computed from the header fields and the
+/// timestamp must not be more than `MAX_HEADER_AHEAD_MS` ahead of `now_ms` (the local clock).
+pub fn checked_header(header: &Value, now_ms: u64) -> Result<(u64, packed::Byte32), String> {
+    let hv: json::HeaderView =
+        serde_json::from_value(header.clone()).map_err(|e| format!("bad header: {e}"))?;
+    let local = packed::Header::from(hv.inner.clone()).calc_header_hash();
+    if local.as_slice() != hv.hash.as_bytes() {
+        return Err("the node's header does not hash to the hash it reports".into());
+    }
+    let ts: u64 = hv.inner.timestamp.into();
+    if ts > now_ms.saturating_add(MAX_HEADER_AHEAD_MS) {
+        return Err("the tip header's timestamp is ahead of the local clock; refusing to use it".into());
+    }
+    Ok((ts, local))
 }
 
 /// 2 shannons per byte (the node's minimum is 1) plus a constant.
@@ -472,4 +617,211 @@ pub fn ckb_to_shannons(s: &str) -> Result<u64, String> {
     int.checked_mul(CKB)
         .and_then(|v| v.checked_add(frac))
         .ok_or_else(bad)
+}
+
+#[cfg(test)]
+mod scan_g8_tests {
+    use super::*;
+    use ckb_types::core::{HeaderBuilder, TransactionBuilder};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    type Handler = Box<dyn Fn(&str, &Value) -> Value + Send>;
+
+    /// A mock node on 127.0.0.1:0; `seen` collects `(method, params)`.
+    fn mock(handler: Handler) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut st) = stream else { break };
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                let body = loop {
+                    let n = st.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text[..i]
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|r| r.split("\r\n").next())
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break Some(buf[i + 4..i + 4 + len].to_vec());
+                        }
+                    }
+                };
+                let Some(body) = body else { continue };
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let m = req["method"].as_str().unwrap().to_string();
+                s2.lock().unwrap().push((m.clone(), req["params"].clone()));
+                let result = handler(&m, &req["params"]);
+                let out = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+                let _ = write!(
+                    st,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    fn chain(url: &str) -> Chain {
+        Chain { rpc: Rpc::new(url).unwrap(), devnet: true }
+    }
+
+    fn lock_with(args: &[u8]) -> Script {
+        sighash_lock_for(args)
+    }
+
+    fn sighash_lock_for(args: &[u8]) -> Script {
+        let mut a = [0u8; 20];
+        a[..args.len().min(20)].copy_from_slice(&args[..args.len().min(20)]);
+        crate::keys::sighash_lock(&a)
+    }
+
+    fn cell_json(lock: &Script, extra_args: &[u8], cap: u64, n: u8) -> Value {
+        let mut args = lock.args().raw_data().to_vec();
+        args.extend_from_slice(extra_args);
+        let l = lock.clone().as_builder().args(Bytes::from(args).pack()).build();
+        json!({
+            "out_point": {"tx_hash": format!("0x{}", hex::encode([n; 32])), "index": "0x0"},
+            "output": {"capacity": format!("{cap:#x}"), "lock": json::Script::from(l), "type": null},
+            "output_data": "0x",
+        })
+    }
+
+    #[test]
+    fn scan_c28_cell_search_is_exact_and_checks_the_lock() {
+        let lock = lock_with(&[7; 20]);
+        let (l2, mine) = (lock.clone(), cell_json(&lock, &[], 100 * CKB, 2));
+        let dust = cell_json(&lock, &[0; 8], 69 * CKB, 1);
+        let (url, seen) = mock(Box::new(move |m, _| match m {
+            "get_tip_header" => json!({"number": "0x1"}),
+            "get_indexer_tip" => json!({"block_number": "0x1"}),
+            "get_cells" => json!({"objects": [dust.clone(), mine.clone()], "last_cursor": "0x"}),
+            _ => Value::Null,
+        }));
+        let cells = chain(&url).plain_cells(&l2).unwrap();
+        assert_eq!(cells.len(), 1, "a cell whose lock args only start with the key's is not the key's");
+        assert_eq!(cells[0].capacity, 100 * CKB);
+        let seen = seen.lock().unwrap();
+        let key = &seen.iter().find(|(m, _)| m == "get_cells").unwrap().1[0];
+        assert_eq!(key["script_search_mode"], "exact");
+    }
+
+    fn tx_with_output(lock: &Script, cap: u64, data: &[u8]) -> ckb_types::core::TransactionView {
+        TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(Pack::<packed::Uint64>::pack(&cap))
+                    .lock(lock.clone())
+                    .build(),
+            )
+            .output_data(Bytes::from(data.to_vec()).pack())
+            .build()
+    }
+
+    #[test]
+    fn scan_c41_input_values_come_from_the_creating_transaction() {
+        let lock = lock_with(&[7; 20]);
+        let tx = tx_with_output(&lock, 100 * CKB, &[]);
+        let tx_json = serde_json::to_value(json::TransactionView::from(tx.clone())).unwrap();
+        let honest = tx_json.clone();
+        let (url, _) = mock(Box::new(move |_, _| json!({"transaction": honest.clone()})));
+        let op = OutPoint::new(tx.hash(), 0);
+        assert_eq!(chain(&url).verified_plain_capacity(&op, &lock).unwrap(), 100 * CKB);
+        // Another lock, or data in the cell: refused.
+        assert!(chain(&url).verified_plain_capacity(&op, &lock_with(&[8; 20])).is_err());
+        let tx2 = tx_with_output(&lock, 100 * CKB, &[1]);
+        let t2 = serde_json::to_value(json::TransactionView::from(tx2.clone())).unwrap();
+        let (url, _) = mock(Box::new(move |_, _| json!({"transaction": t2.clone()})));
+        assert!(chain(&url).verified_plain_capacity(&OutPoint::new(tx2.hash(), 0), &lock).is_err());
+        // The node returns a different transaction for the out point: refused.
+        let other = serde_json::to_value(json::TransactionView::from(tx_with_output(&lock, 5 * CKB, &[]))).unwrap();
+        let (url, _) = mock(Box::new(move |_, _| json!({"transaction": other.clone()})));
+        assert!(chain(&url).verified_plain_capacity(&op, &lock).is_err());
+    }
+
+    #[test]
+    fn scan_c41_node_must_have_the_testnet_genesis_and_return_the_sent_hash() {
+        let (url, _) = mock(Box::new(|m, _| match m {
+            "get_blockchain_info" => json!({"chain": "ckb_testnet"}),
+            "get_block_hash" => json!(format!("0x{}", "ab".repeat(32))),
+            _ => Value::Null,
+        }));
+        assert!(Chain::connect(&url).is_err());
+        let (url, _) = mock(Box::new(|m, _| match m {
+            "get_blockchain_info" => json!({"chain": "ckb_testnet"}),
+            "get_block_hash" => json!(TESTNET_GENESIS),
+            _ => Value::Null,
+        }));
+        assert!(Chain::connect(&url).is_ok());
+        let (url, _) = mock(Box::new(|_, _| json!(format!("0x{}", "cd".repeat(32)))));
+        let tx = tx_with_output(&lock_with(&[7; 20]), CKB, &[]);
+        assert!(chain(&url).send(&tx).unwrap_err().contains("expected"));
+    }
+
+    #[test]
+    fn deploy_progress_lines_on_send_and_on_commit() {
+        let tx = tx_with_output(&lock_with(&[7; 20]), 97_485 * CKB + 1, &[1, 2, 3]);
+        let hash = format!("0x{}", hex::encode(tx.hash().as_slice()));
+        let node = |status: &'static str, hash: String| -> Handler {
+            Box::new(move |m, _| match m {
+                "send_transaction" => json!(hash.clone()),
+                "get_transaction" => json!({"tx_status": {"status": status}}),
+                "get_tip_header" => json!({"number": "0x1"}),
+                "get_indexer_tip" => json!({"block_number": "0x1"}),
+                _ => Value::Null,
+            })
+        };
+        let (url, _) = mock(node("committed", hash.clone()));
+        let mut out = Vec::new();
+        let got = chain(&url)
+            .send_and_wait_reporting(&tx, "code cell csr-registry", 0, &mut out)
+            .unwrap();
+        assert_eq!(got, hash);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let rest = format!(
+            "code cell csr-registry, tx {hash}, out point {hash}:0, capacity 97485.00000001 CKB"
+        );
+        assert_eq!(lines, vec![format!("sent: {rest}"), format!("committed: {rest}")]);
+        // A rejected transaction: the "sent" line is there (it may need checking), no "committed" line.
+        let (url, _) = mock(node("rejected", hash.clone()));
+        let mut out = Vec::new();
+        assert!(chain(&url).send_and_wait_reporting(&tx, "config cell", 0, &mut out).is_err());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.starts_with(&format!("sent: config cell, tx {hash}, out point {hash}:0, ")));
+        // A missing output is refused before anything is sent.
+        let (url, seen) = mock(node("committed", hash));
+        assert!(chain(&url).send_and_wait_reporting(&tx, "x", 1, &mut Vec::new()).is_err());
+        assert!(seen.lock().unwrap().iter().all(|(m, _)| m != "send_transaction"));
+    }
+
+    #[test]
+    fn scan_c42_tip_header_is_hashed_locally_and_not_ahead_of_the_clock() {
+        let hdr = |ts: u64| json::HeaderView::from(HeaderBuilder::default().timestamp(Pack::<packed::Uint64>::pack(&ts)).build());
+        let now = 1_800_000_000_000u64;
+        let good = serde_json::to_value(hdr(now - 1000)).unwrap();
+        assert_eq!(checked_header(&good, now).unwrap().0, now - 1000);
+        // A timestamp that is changed after hashing does not fit the hash.
+        let mut forged = good.clone();
+        forged["timestamp"] = json!("0xffffffffffffffff");
+        assert!(checked_header(&forged, now).is_err());
+        // A consistent header far in the future is refused too.
+        let future = serde_json::to_value(hdr(u64::MAX / 2)).unwrap();
+        assert!(checked_header(&future, now).unwrap_err().contains("ahead"));
+    }
 }

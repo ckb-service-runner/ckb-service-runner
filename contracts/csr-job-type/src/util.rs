@@ -42,6 +42,53 @@ pub fn cell_lock(i: usize, src: Source) -> Result<Vec<u8>, i8> {
     load_all(|b, o| syscalls::load_cell_by_field(b, o, i, src, CellField::Lock))
 }
 
+/// Compares the data of a cell with the job data `inp` (which must already parse) in chunks, so that only one copy
+/// is in memory. `Some(remaining_runs)` if both have the same length and differ at most in the last 4 bytes (the
+/// `remaining_runs` field; the data is then a valid job too), `None` otherwise.
+pub fn same_job(inp: &[u8], i: usize, src: Source) -> Result<Option<u32>, i8> {
+    let Some(fixed) = inp.len().checked_sub(4) else { return Ok(None) };
+    let mut buf = [0u8; 1024];
+    let mut runs = [0u8; 4];
+    let mut at = 0;
+    loop {
+        // the rest of the data from `at`: its length, and its first bytes in `buf`
+        let rest = match syscalls::load_cell_data(&mut buf, at, i, src) {
+            Ok(n) | Err(SysError::LengthNotEnough(n)) => n,
+            Err(e) => return Err(sys(e)),
+        };
+        if at.checked_add(rest) != Some(inp.len()) {
+            return Ok(None);
+        }
+        let n = rest.min(buf.len());
+        for (k, b) in buf[..n].iter().enumerate() {
+            match (at + k).checked_sub(fixed) {
+                Some(r) => runs[r] = *b,
+                None if inp[at + k] != *b => return Ok(None),
+                None => {}
+            }
+        }
+        at += n;
+        if at == inp.len() {
+            return Ok(Some(u32::from_le_bytes(runs)));
+        }
+    }
+}
+
+/// Whether a cell has no type script and empty data.
+pub fn is_plain(i: usize, src: Source) -> Result<bool, i8> {
+    let mut h = [0u8; 32];
+    match syscalls::load_cell_by_field(&mut h, 0, i, src, CellField::TypeHash) {
+        Ok(_) => return Ok(false),
+        Err(SysError::ItemMissing) => {}
+        Err(e) => return Err(sys(e)),
+    }
+    match syscalls::load_cell_data(&mut [], 0, i, src) {
+        Ok(n) => Ok(n == 0),
+        Err(SysError::LengthNotEnough(_)) => Ok(false),
+        Err(e) => Err(sys(e)),
+    }
+}
+
 /// Raw type script of a cell, `None` if the cell has no type script.
 pub fn cell_type(i: usize, src: Source) -> Result<Option<Vec<u8>>, i8> {
     match load_all(|b, o| syscalls::load_cell_by_field(b, o, i, src, CellField::Type)) {
@@ -89,26 +136,20 @@ pub fn input_with_lock_hash(want: &[u8]) -> Result<bool, i8> {
     Ok(found)
 }
 
-/// Σ capacity of the cells of `src` whose lock hash is `want`.
-pub fn capacity_with_lock_hash(src: Source, want: &[u8]) -> Result<u128, i8> {
-    let mut sum = 0u128;
-    let mut err = None;
+/// Σ capacity of the cells of `src` whose lock hash is `want`: `(all cells, plain cells only)`.
+pub fn capacity_with_lock_hash(src: Source, want: &[u8]) -> Result<(u128, u128), i8> {
+    let (mut all, mut plain) = (0u128, 0u128);
     for_each_hash(src, CellField::LockHash, |i, h| {
         if h.map_or(false, |h| h[..] == *want) {
-            match capacity(i, src) {
-                Ok(c) => sum += c as u128,
-                Err(e) => {
-                    err = Some(sys(e));
-                    return Ok(false);
-                }
+            let c = capacity(i, src).map_err(sys)? as u128;
+            all += c;
+            if is_plain(i, src)? {
+                plain += c;
             }
         }
         Ok(true)
     })?;
-    match err {
-        Some(e) => Err(e),
-        None => Ok(sum),
-    }
+    Ok((all, plain))
 }
 
 /// Number of cells (0 or 1) in a group source; `too_many` if there are more.

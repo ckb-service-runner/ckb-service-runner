@@ -130,6 +130,16 @@ reverse proxy in front that sets `X-Forwarded-Proto: https` (the session cookie 
 A dashboard password is required for wallet, registration, service and settings changes; without one
 these writes are refused, and only the read-only pages work.
 
+Login is per browser tab: the page keeps the session token in the tab (`sessionStorage`), so a new tab
+(or a copied cookie) needs a login. Sending CKB, changing the sweep address and installing an update ask
+for the password again; **Log out** and **Log out everywhere** are on the Settings page; an idle session
+ends after 30 minutes. Failed logins wait 15 s after the fifth, then twice as long for each further one
+(per client; an IPv6 address counts by its /64). `csr dashboard unlock` resets the waits of a running
+service. Behind a reverse proxy the client address is the proxy's, unless you list the proxy in
+`[dashboard] trusted_proxies = ["127.0.0.1"]`: only then is its `X-Forwarded-For` header used (the last
+address that is not a listed proxy). `csr set-password` is noticed by a running service within about 10
+seconds and ends all sessions; if the old password is still accepted after a minute, restart the service.
+
 ## Stolen disk
 
 The storage key lives in `keys/` beside the data it protects, so it does not help against a stolen disk
@@ -171,7 +181,11 @@ sudo setfacl -m u:csr:r /var/lib/ckb/data/network/secret_key
 sudo setfacl -m u:csr:x /var/lib/ckb /var/lib/ckb/data /var/lib/ckb/data/network
 ```
 
-or, if the node's files belong to a group of their own, add `csr` to it (`sudo usermod -aG ckb csr`) and
+(`scripts/install.sh` does this itself for a key it finds on disk or one given with `--key`. It does not
+grant access to a path only because `p2p_key_file` names it: when the configured key is not found by its
+search, it leaves the config and the ACLs as they are and asks for `--key`.)
+
+Or, if the node's files belong to a group of their own, add `csr` to it (`sudo usermod -aG ckb csr`) and
 make sure the file is group-readable (`chmod g+r`; not `o+r`). Restart CSR after changing
 `p2p_key_file`. Check it:
 
@@ -227,7 +241,8 @@ the path unit). Run `sudo systemctl daemon-reload` and restart `csr-update.path`
 
 When `ready.json` appears, `csr-update.service` runs `install-update.sh`, which
 
-1. copies the staged files into a root-only directory (read as the `csr` user),
+1. copies the staged files into a root-only directory (read as the `csr` user, at most 64 MiB for the
+   binary and 64 KiB for each other file; the update directory must belong to `csr`),
 2. lets the **installed** `/usr/local/bin/csr update verify` check them (signature, SHA-256, newer
    version; no network),
 3. keeps the current binary as `/usr/local/bin/csr.prev`, installs the new one
@@ -255,6 +270,39 @@ sudo systemctl start csr
 ```
 
 Data in `/var/lib/csr` is kept. Read `CHANGELOG.md` for config changes.
+
+## Registrations of old testnet deployments
+
+The CSR contracts on testnet were redeployed several times. A registration under an earlier registry still holds its
+capacity (about 540 CKB), and `csr register status` and `csr register remove` only look at the current registry.
+Check this before you approve services:
+
+```sh
+sudo -u csr csr --data-root /var/lib/csr register list-old
+```
+
+With one instance per network also pass its `--config` (for example `--config /var/lib/csr/csr-testnet.toml`). The
+command only reads. It lists each cell under an old registry whose lock names this runner: out point, capacity, the
+registry's code hash, and `owned`. An empty list means that there is nothing to do.
+
+- **`owned: true` and registry `0x411aceb3…`:** release **0.2.1** can remove it. The capacity goes to the runner wallet
+  (same key). Use your own synced node, and a copy of the data, because the old release cannot read the current
+  config or data:
+  1. Download release 0.2.1 and check its signature and checksum (see `docs/release.md`). Unpack it into a folder of
+     its own. Do not install it.
+  2. Stop CSR (`sudo systemctl stop csr@testnet`, or `csr`), so that nothing else uses the wallet.
+  3. Copy the data folder: `sudo cp -a /var/lib/csr /var/lib/csr-old`. The copy contains the runner's keys. Keep it
+     readable only for the `csr` user.
+  4. Create `/var/lib/csr-old/old.toml` with only `network = "testnet"` and, if your node uses another port, a
+     `[node]` section with `rpc_url`.
+  5. Run `sudo -u csr /path/to/0.2.1/csr --data-root /var/lib/csr-old --config /var/lib/csr-old/old.toml register
+     remove`. It removes one cell and prints the transaction. If it reports an error, nothing is removed.
+  6. Wait until the transaction is committed. If `register list-old` still shows such a cell, repeat step 5. Then
+     delete the copy (`sudo rm -r /var/lib/csr-old`) and start CSR again.
+- **Other cells:** there is no CSR release that can remove them with the runner's key. With `owned: false` only the
+  wallet that created the registration can remove it.
+
+A service's transaction can never spend these cells: the runner refuses to sign it.
 
 ## Uninstall
 

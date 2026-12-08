@@ -20,6 +20,12 @@ pub const RETRY_MS: i64 = 30 * 60 * 1000;
 pub const NO_SCRIPT: &str = "no manifest script in this deployment";
 
 const MAX_DATA_CELLS: usize = 4;
+/// Longest lock args of a manifest cell that enter the catalog (a normal lock has 20 to 33 bytes).
+const MAX_LOCK_ARGS: usize = 128;
+/// Rows kept in the catalog; manifest cells beyond this in one scan are skipped.
+pub const MAX_ROWS: usize = 2000;
+/// Removed entries are deleted after this time.
+const REMOVED_KEEP_MS: i64 = 14 * 86_400_000;
 
 /// The service ID (D49): the code hash for a single binary, else a hash over code hash, args and data hashes.
 pub fn service_id(code_hash: &[u8; 32], args: &[u8], data_hashes: &[[u8; 32]]) -> [u8; 32] {
@@ -206,6 +212,9 @@ fn parse_raw(c: &Value, network: &str) -> Option<RawManifest> {
         .try_into()
         .ok()?;
     let la = ckb_types::prelude::Unpack::<ckb_types::bytes::Bytes>::unpack(&lock.args()).to_vec();
+    if la.len() > MAX_LOCK_ARGS {
+        return None;
+    }
     let hash_type = u8::from(lock.hash_type());
     let address = crate::address::encode(
         network,
@@ -255,27 +264,39 @@ pub async fn read_manifests(
 ) -> Result<(Vec<RawManifest>, bool), String> {
     wait_indexer(rpc).await?;
     let mut script = serde_json::to_value(script).map_err(|e| e.to_string())?;
+    let mut mode = "prefix";
     if let Some(t) = type_id {
         script["args"] = json!(t);
+        mode = "exact";
     }
     let key = json!({
         "script": script,
         "script_type": "type",
-        "script_search_mode": "prefix",
+        "script_search_mode": mode,
         "with_data": true,
     });
+    // With a Type ID, only a cell with exactly this type script counts.
+    let wanted: Option<json::Script> = match type_id {
+        Some(_) => Some(serde_json::from_value(key["script"].clone()).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let fits = |c: &&Value| {
+        wanted.as_ref().is_none_or(|w| {
+            serde_json::from_value::<json::Script>(c["output"]["type"].clone()).is_ok_and(|t| t == *w)
+        })
+    };
     let mut out = Vec::new();
     let mut cursor = Value::Null;
     let mut complete = false;
-    for _ in 0..200 {
+    for _ in 0..3200 {
         let r = rpc
-            .call("get_cells", json!([key, "asc", "0x400", cursor]))
+            .call("get_cells", json!([key, "asc", "0x40", cursor]))
             .await
             .map_err(|e| format!("get_cells: {e}"))?;
         let page = r["objects"].as_array().ok_or("get_cells: no objects")?;
-        out.extend(page.iter().filter_map(|c| parse_raw(c, network)));
+        out.extend(page.iter().filter(fits).filter_map(|c| parse_raw(c, network)));
         cursor = r["last_cursor"].clone();
-        if page.len() < 0x400 || cursor.is_null() {
+        if page.len() < 0x40 || cursor.is_null() {
             complete = true;
             break;
         }
@@ -340,14 +361,13 @@ pub fn apply_scan(
     now_ms: i64,
 ) -> Result<ScanReport, String> {
     let initialised = db.get_setting(INITIALISED)?.is_some();
-    let known: HashMap<String, i64> = db
-        .catalog()?
-        .into_iter()
-        .map(|r| (r.type_id, r.first_seen_ms))
-        .collect();
+    let known = db.catalog_first_seen()?;
     let mut report = ScanReport::default();
     let mut live = Vec::new();
-    for raw in cells {
+    // A scan with more cells than the table holds keeps the first ones and never marks anything removed.
+    let complete = complete && cells.len() <= MAX_ROWS;
+    report.invalid += cells.len().saturating_sub(MAX_ROWS);
+    for raw in cells.iter().take(MAX_ROWS) {
         let mut row = match row_of(raw, now_ms) {
             Ok(r) => r,
             Err(e) => {
@@ -370,6 +390,7 @@ pub fn apply_scan(
     if complete {
         db.mark_catalog_removed(&live)?;
     }
+    db.prune_catalog(now_ms - REMOVED_KEEP_MS, MAX_ROWS)?;
     let mut list = unseen(db);
     for t in &report.new {
         if !list.contains(t) {
@@ -429,7 +450,7 @@ pub async fn scan_guarded(st: &crate::app::AppState, cfg: &Config) -> Result<Sca
         }
     }
     let _reset = Reset(&st.catalog_busy);
-    let r2 = st.node.read().unwrap().report.state;
+    let r2 = st.r2_state();
     let res = if r2 != crate::node::r2::R2State::Synced {
         Err(format!("node not synced (R2: {})", r2.as_str()))
     } else {
@@ -462,10 +483,18 @@ fn added_by_id(db: &Db) -> Result<HashMap<String, crate::db::ServiceRow>, String
 pub fn items(db: &Db, csr_version: &str) -> Result<Vec<Value>, String> {
     let added = added_by_id(db)?;
     let open = db.open_by_service()?;
-    Ok(db
-        .catalog()?
+    let mut rows = db.catalog()?;
+    rows.retain(|r| !r.removed);
+    // Anyone can publish a manifest for code that is public, so several publishers can use one service ID.
+    let mut publishers: HashMap<String, HashSet<String>> = HashMap::new();
+    for r in &rows {
+        publishers
+            .entry(r.service_id.to_ascii_lowercase())
+            .or_default()
+            .insert(r.publisher_lock_hash.clone());
+    }
+    Ok(rows
         .into_iter()
-        .filter(|r| !r.removed)
         .map(|r| {
             let svc = added.get(&r.service_id.to_ascii_lowercase());
             let (jobs, tips) = open.get(&r.service_id.to_ascii_lowercase()).copied().unwrap_or((0, 0));
@@ -477,6 +506,9 @@ pub fn items(db: &Db, csr_version: &str) -> Result<Vec<Value>, String> {
                 "outpoint": r.outpoint,
                 "publisher_lock_hash": r.publisher_lock_hash,
                 "publisher_address": r.publisher_address,
+                // The lock of the manifest cell does not prove who published it (until the new contract).
+                "publisher_verified": false,
+                "publishers": publishers.get(&r.service_id.to_ascii_lowercase()).map_or(1, HashSet::len),
                 "name": r.name,
                 "version": r.version,
                 "description": r.description,
@@ -529,16 +561,41 @@ pub fn unknown(db: &Db) -> Result<Vec<Value>, String> {
 /// `{unseen, newest}` for `/api/status`.
 pub fn status_json(db: &Db) -> Value {
     let unseen = unseen(db);
-    let rows = db.catalog().unwrap_or_default();
-    let newest = unseen
-        .iter()
-        .rev()
-        .find_map(|t| rows.iter().find(|r| &r.type_id == t && !r.removed))
-        .map(|r| json!({"name": r.name, "type_id": r.type_id}));
+    let newest = db
+        .catalog_newest_live(&unseen)
+        .unwrap_or_default()
+        .map(|(name, type_id)| json!({"name": name, "type_id": type_id}));
     json!({"unseen": unseen.len(), "newest": newest})
 }
 
 /// The body of `GET /api/catalog` and `csr service catalog --json`.
+/// The lines `csr service catalog` prints without `--json`. Text from the chain is made safe for a terminal.
+pub fn cli_lines(v: &Value) -> Vec<String> {
+    use crate::logs::terminal_text as t;
+    let field = |i: &Value, k: &str, max: usize| t(i[k].as_str().unwrap_or(""), max);
+    let mut out = Vec::new();
+    for i in v["items"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} {} {} {} added={} jobs={} {}",
+            field(i, "type_id", 80),
+            field(i, "name", 200),
+            field(i, "version", 80),
+            field(i, "service_id", 80),
+            i["added"],
+            i["open_jobs"],
+            field(i, "description", 1000)
+        ));
+    }
+    for u in v["unknown"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} (seen on chain, no manifest) jobs={}",
+            field(u, "service_id", 80),
+            u["open_jobs"]
+        ));
+    }
+    out
+}
+
 pub fn catalog_json(db: &Db, cfg: &Config) -> Result<Value, String> {
     let reason = off_reason(cfg).unwrap_or_else(|e| Some(e));
     let last: Option<i64> = db.get_setting(LAST_SCAN)?.and_then(|v| v.parse().ok());
@@ -680,6 +737,22 @@ mod tests {
     }
 
     #[test]
+    fn publishers_of_one_service_id_are_counted() {
+        let db = Db::open_memory();
+        // The same code by two publishers (one of them twice), and other code by one of them.
+        let mut cells = [raw(1, "a"), raw(2, "b"), raw(3, "c"), raw(4, "other")];
+        cells[1].lock_hash = hx(&[8; 32]);
+        let mut m = sample_manifest("other");
+        m.code_hash = [0x22; 32];
+        cells[3].data = encode_manifest(&m);
+        apply_scan(&db, &cells, true, 100).unwrap();
+        for i in items(&db, "0.7.0").unwrap() {
+            assert_eq!(i["publishers"], if i["name"] == "other" { 1 } else { 2 });
+            assert_eq!(i["publisher_verified"], false);
+        }
+    }
+
+    #[test]
     fn scan_upserts_and_marks_removed() {
         let db = Db::open_memory();
         apply_scan(&db, &[raw(1, "one"), raw(2, "two")], true, 100).unwrap();
@@ -809,3 +882,98 @@ mod tests {
 #[cfg(test)]
 #[path = "../../acceptance/aiworker-csr-service-catalog/service_id_tests.rs"]
 mod aiworker_service_id_tests;
+
+#[cfg(test)]
+mod scan_g5_tests {
+    use super::*;
+
+    const HOSTILE: &str = "Good\x1b[2A\x1b[2K\rfake row\n\x1b]52;c;AAAA\x07\u{9b}31m\u{202e}rtl\u{200b}z\u{2028}end";
+
+    /// Rule: on-chain text is never written raw to a terminal.
+    #[test]
+    fn scan_c6_catalog_listing_escapes_control_characters() {
+        let v = json!({
+            "items": [{"type_id": "0xaa", "name": HOSTILE, "version": HOSTILE, "service_id": "0xbb",
+                       "added": false, "open_jobs": 0, "description": HOSTILE}],
+            "unknown": [{"service_id": HOSTILE, "open_jobs": 1}],
+        });
+        let lines = cli_lines(&v);
+        assert_eq!(lines.len(), 2, "one line per item, no forged rows: {lines:?}");
+        for l in &lines {
+            assert!(!l.chars().any(|c| c.is_control()), "{l:?}");
+            assert!(!l.contains('\u{202e}') && !l.contains('\u{200b}') && !l.contains('\u{2028}'), "{l:?}");
+        }
+        assert!(lines[0].contains("\\u{1b}[2A"), "escaped, still readable: {}", lines[0]);
+        assert!(lines[0].starts_with("0xaa Good"));
+    }
+
+    /// The same rule for the longest values: a long text is cut.
+    #[test]
+    fn scan_c7_catalog_listing_text_is_cut() {
+        let v = json!({"items": [{"type_id": "0xaa", "name": "n".repeat(100_000), "version": "1", "service_id": "0xbb",
+                       "added": true, "open_jobs": 2, "description": "d".repeat(100_000)}]});
+        let l = &cli_lines(&v)[0];
+        assert!(l.len() < 2000, "{}", l.len());
+        assert!(l.contains("added=true jobs=2"));
+    }
+
+    fn raw_n(n: u32) -> RawManifest {
+        let mut r = sample_raw(0, &sample_manifest("m"), 0);
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        r.type_id = hx(&id);
+        r
+    }
+
+    #[test]
+    fn scan_c47_lock_args_are_bounded() {
+        let cell = |n: usize| {
+            json!({
+                "output": {
+                    "capacity": "0x1",
+                    "lock": {"code_hash": format!("0x{}", "11".repeat(32)), "hash_type": "type",
+                             "args": format!("0x{}", "ab".repeat(n))},
+                    "type": {"code_hash": format!("0x{}", "22".repeat(32)), "hash_type": "type",
+                             "args": format!("0x{}", "33".repeat(32))},
+                },
+                "output_data": "0x",
+                "out_point": {"tx_hash": format!("0x{}", "44".repeat(32)), "index": "0x0"},
+            })
+        };
+        assert!(parse_raw(&cell(20), "ckb_testnet").is_some());
+        assert!(parse_raw(&cell(129), "ckb_testnet").is_none());
+        assert!(parse_raw(&cell(100_000), "ckb_testnet").is_none());
+    }
+
+    #[test]
+    fn scan_c11_rows_are_bounded_and_removed_rows_expire() {
+        let db = Db::open_memory();
+        let cells: Vec<_> = (0..2500).map(raw_n).collect();
+        let r = apply_scan(&db, &cells, true, 100).unwrap();
+        assert!(db.catalog().unwrap().len() <= 2000);
+        assert!(r.invalid >= 500);
+        // Everything disappears; after the retention time the rows are deleted.
+        let few: Vec<_> = (0..3).map(raw_n).collect();
+        apply_scan(&db, &few, true, 200).unwrap();
+        apply_scan(&db, &few, true, 100 + 30 * 86_400_000).unwrap();
+        assert_eq!(db.catalog().unwrap().len(), 3);
+        apply_scan(&db, &[], true, 100 + 60 * 86_400_000).unwrap();
+        assert!(db.catalog().unwrap().is_empty(), "removed rows are deleted after a while");
+    }
+
+    #[test]
+    fn scan_c40_status_does_not_need_the_whole_table() {
+        let db = Db::open_memory();
+        apply_scan(&db, &[raw_n(1)], true, 100).unwrap();
+        apply_scan(&db, &[raw_n(1), raw_n(2)], true, 200).unwrap();
+        let ids = unseen(&db);
+        let row = db.catalog_newest_live(&ids).unwrap().unwrap();
+        assert_eq!(row.1, hx(&{
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&2u32.to_le_bytes());
+            id
+        }));
+        assert_eq!(status_json(&db)["newest"]["name"], "m");
+        assert!(db.catalog_newest_live(&[]).unwrap().is_none());
+    }
+}

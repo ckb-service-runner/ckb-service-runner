@@ -3,12 +3,13 @@
 //! - Type ID semantics (`ckb_std::type_id`): at most one cell with this type script per transaction side, and a
 //!   new cell's args are the Type ID of its first input and output index.
 //! - Data `monitor_pubkey (33) ‖ clock_ms (u64 LE) ‖ reserved`, at least 41 bytes.
-//! - Update: `monitor_pubkey` unchanged, `clock_ms` not smaller (decision D24 A).
+//! - Update: lock and `monitor_pubkey` unchanged, `clock_ms` not smaller (decision D24 A).
+//! - Creation and every larger `clock_ms`: a header dep with `clock_ms ≤ header timestamp + 600,000 ms`.
 //! - Destroying the cell is refused.
 #![no_std]
 #![no_main]
 
-use ckb_std::ckb_constants::Source;
+use ckb_std::ckb_constants::{CellField, Source};
 use ckb_std::error::SysError;
 use ckb_std::syscalls;
 
@@ -21,6 +22,12 @@ const ERR_DATA: i8 = 7;
 const ERR_MONITOR_KEY: i8 = 8;
 const ERR_CLOCK_BACKWARD: i8 = 9;
 const ERR_DESTROY: i8 = 10;
+const ERR_NO_HEADER_DEP: i8 = 11;
+const ERR_CLOCK_AHEAD: i8 = 12;
+const ERR_LOCK_CHANGED: i8 = 13;
+
+/// How far `clock_ms` may be ahead of the header dep's timestamp.
+const MAX_CLOCK_AHEAD_MS: u64 = 600_000;
 
 const MIN_DATA: usize = 41;
 
@@ -77,6 +84,34 @@ fn head(src: Source) -> Result<[u8; MIN_DATA], i8> {
     }
 }
 
+fn lock_hash(src: Source) -> Result<[u8; 32], i8> {
+    let mut h = [0u8; 32];
+    syscalls::load_cell_by_field(&mut h, 0, 0, src, CellField::LockHash).map_err(sys)?;
+    Ok(h)
+}
+
+/// At least one header dep whose timestamp plus the tolerance reaches `clock_ms`. Header deps are blocks of the
+/// chain, so an older one only makes the limit stricter.
+fn check_header(clock_ms: u64) -> Result<(), i8> {
+    let mut err = ERR_NO_HEADER_DEP;
+    for i in 0.. {
+        // molecule Header: version (4) ‖ compact_target (4) ‖ timestamp (u64 LE, ms) ‖ …
+        let mut b = [0u8; 16];
+        match syscalls::load_header(&mut b, 0, i, Source::HeaderDep) {
+            Ok(n) | Err(SysError::LengthNotEnough(n)) if n >= b.len() => {}
+            Ok(_) => return Err(3),
+            Err(SysError::IndexOutOfBound) => break,
+            Err(e) => return Err(sys(e)),
+        }
+        let timestamp = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        if clock_ms as u128 <= timestamp as u128 + MAX_CLOCK_AHEAD_MS as u128 {
+            return Ok(());
+        }
+        err = ERR_CLOCK_AHEAD;
+    }
+    Err(err)
+}
+
 fn run() -> Result<(), i8> {
     if args_len()? != 32 {
         return Err(ERR_ARGS_LEN);
@@ -88,16 +123,22 @@ fn run() -> Result<(), i8> {
     if !has_out {
         return Err(ERR_DESTROY);
     }
+    let clock = |d: &[u8; MIN_DATA]| u64::from_le_bytes(d[33..41].try_into().unwrap());
     let out = head(Source::GroupOutput)?;
     if has_in {
         let inp = head(Source::GroupInput)?;
         if inp[..33] != out[..33] {
             return Err(ERR_MONITOR_KEY);
         }
-        let clock = |d: &[u8; MIN_DATA]| u64::from_le_bytes(d[33..41].try_into().unwrap());
         if clock(&out) < clock(&inp) {
             return Err(ERR_CLOCK_BACKWARD);
         }
+        if lock_hash(Source::GroupInput)? != lock_hash(Source::GroupOutput)? {
+            return Err(ERR_LOCK_CHANGED);
+        }
+        if clock(&out) == clock(&inp) {
+            return Ok(());
+        }
     }
-    Ok(())
+    check_header(clock(&out))
 }

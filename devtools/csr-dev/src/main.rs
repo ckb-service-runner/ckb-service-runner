@@ -262,8 +262,9 @@ fn config_type_with(code_hash: &[u8], args: &[u8]) -> Script {
         .build()
 }
 
-/// Deploys a binary as a code cell of the funder; returns `(data hash, tx hash)`.
-fn deploy_code(ctx: &Ctx, bin: Vec<u8>) -> Result<(String, String), String> {
+/// Deploys a binary as a code cell of the funder; returns `(data hash, tx hash)`. `step` names the
+/// transaction in the progress lines on stderr.
+fn deploy_code(ctx: &Ctx, step: &str, bin: Vec<u8>) -> Result<(String, String), String> {
     let lock = ctx.funder.lock();
     let cap = occupied(&lock, &None, bin.len()) * CKB;
     let code_hash = h(data_hash(&bin));
@@ -278,7 +279,10 @@ fn deploy_code(ctx: &Ctx, bin: Vec<u8>) -> Result<(String, String), String> {
         }],
         vec![],
     )?;
-    Ok((code_hash, ctx.chain.send_and_wait(&tx)?))
+    let tx_hash = ctx
+        .chain
+        .send_and_wait_reporting(&tx, step, 0, &mut std::io::stderr())?;
+    Ok((code_hash, tx_hash))
 }
 
 /// `scripts.anyone_can_pay`: the vendored binary as a code cell on the devnet, the public
@@ -298,7 +302,7 @@ fn deploy_acp(ctx: &Ctx, acp: &Path) -> Result<Value, String> {
             acp.display()
         ));
     }
-    let (code_hash, tx_hash) = deploy_code(ctx, bin)?;
+    let (code_hash, tx_hash) = deploy_code(ctx, "code cell anyone-can-pay", bin)?;
     Ok(json!({
         "code_hash": code_hash, "hash_type": "data1", "tx_hash": tx_hash, "index": 0, "dep_type": "code",
     }))
@@ -368,6 +372,10 @@ fn deploy(
         if chain.cell_by_type(&script)?.is_none() {
             return Err("--keep-config: the kept config cell is not live".into());
         }
+        // A registration must never serve two job-lock versions (`docs/release.md`): the config cell (the registry's
+        // args) and an unchanged registry give the same registry type hash as before.
+        let new_hash = |name: &str| data_hash(&bins.iter().find(|(n, _)| *n == name).expect("listed").1);
+        check_job_lock_rule(k, &new_hash("job_lock"), &new_hash("registry"))?;
     }
     let mut scripts = serde_json::Map::new();
     let mut hashes = std::collections::HashMap::new();
@@ -383,7 +391,8 @@ fn deploy(
                 }
             }
         }
-        let (code_hash, tx_hash) = deploy_code(ctx, bin)?;
+        let file = CONTRACTS.iter().find(|(n, _)| *n == name).expect("listed").1;
+        let (code_hash, tx_hash) = deploy_code(ctx, &format!("code cell {file}"), bin)?;
         hashes.insert(name, code_hash.clone());
         scripts.insert(
             name.into(),
@@ -410,10 +419,11 @@ fn deploy(
         None => {
             // Monitor config cell: type csr-config-type (args = Type ID), data = pubkey || clock_ms ||
             // reserved, lock = monitor key.
-            let clock = chain.tip_timestamp()?;
+            // The clock needs a header dep (`spec/registry.md` §1).
+            let (clock, header) = chain.tip_header()?;
             let data = config_data(&ctx.monitor.pubkey, clock);
             let code = hex_arg(&hashes["config_type"], 32, "hash")?;
-            let tx = chain.build_funded(
+            let tx = chain.build_funded_with(
                 &ctx.funder,
                 vec![Out {
                     capacity: CONFIG_CELL_CKB * CKB,
@@ -423,13 +433,15 @@ fn deploy(
                     type_id: true,
                 }],
                 vec![dep_script(&json!({"scripts": scripts.clone()}), "config_type")?.1],
+                vec![header],
             )?;
             let type_script = tx
                 .output(0)
                 .and_then(|o| o.type_().to_opt())
                 .ok_or("config cell has no type")?;
             let config_type_hash = type_script.calc_script_hash();
-            let tx_hash = chain.send_and_wait(&tx)?;
+            let tx_hash =
+                chain.send_and_wait_reporting(&tx, "config cell", 0, &mut std::io::stderr())?;
             (
                 json!({
                     "type_hash": h(config_type_hash.as_slice()),
@@ -442,21 +454,12 @@ fn deploy(
             )
         }
     };
-    let registry_type = Script::new_builder()
-        .code_hash(
-            packed::Byte32::from_slice(&hex_arg(&hashes["registry"], 32, "hash")?)
-                .map_err(|e| e.to_string())?,
-        )
-        .hash_type(packed::Byte::new(ScriptHashType::Data2 as u8))
-        // contracts v3: the registry's args are the config id (`spec/registry.md` §2)
-        .args(Bytes::copy_from_slice(&config_id).pack())
-        .build();
     let mut d = json!({
         "contracts": "v3",
         "network": chain.network_name(),
         "scripts": scripts,
         "config_cell": config_cell,
-        "registry_type_hash": h(registry_type.calc_script_hash().as_slice()),
+        "registry_type_hash": registry_type_hash(&hex_arg(&hashes["registry"], 32, "hash")?, &config_id),
         "monitor_pubkey": monitor_pubkey,
     });
     if chain.devnet {
@@ -464,6 +467,31 @@ fn deploy(
     }
     write_json(out, &d)?;
     Ok(json!({"file": out, "deployments": d, "reused": reused}))
+}
+
+/// Type hash of the registry with this code hash; its args are the config id (`spec/registry.md` §2).
+fn registry_type_hash(code_hash: &[u8], config_id: &[u8]) -> String {
+    // the same form as csr-config-type: data2, 32-byte args
+    h(config_type_with(code_hash, config_id).calc_script_hash().as_slice())
+}
+
+/// The deployment rule of `docs/release.md` (AD14) for a deployment that keeps the config cell of `old`: another
+/// job lock needs another registry type hash. Both hashes are the data hashes of the new binaries.
+fn check_job_lock_rule(old: &Value, job_lock: &[u8], registry: &[u8]) -> Result<(), String> {
+    let field = |v: &Value, what: &str| hex_arg(v.as_str().unwrap_or(""), 32, what);
+    let old_lock = field(&old["scripts"]["job_lock"]["code_hash"], "scripts.job_lock.code_hash")?;
+    let old_registry = field(&old["scripts"]["registry"]["code_hash"], "scripts.registry.code_hash")?;
+    let config_id = field(&old["config_cell"]["type_args"], "config_cell.type_args")?;
+    let recorded = h(field(&old["registry_type_hash"], "registry_type_hash")?);
+    let new = registry_type_hash(registry, &config_id);
+    if old_lock != job_lock && (new == recorded || new == registry_type_hash(&old_registry, &config_id)) {
+        return Err(
+            "--keep-config: the job lock changed but the registry type hash would stay the same; \
+             deploy without --keep-config (a new config cell gives a new registry type hash)"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// A kept script entry can be reused: its `code_hash` is the new binary's data hash and its code cell is live.
@@ -534,9 +562,15 @@ fn clock_update(ctx: &Ctx, path: &Path) -> Result<Value, String> {
         return Err("config cell data is malformed".into());
     }
     let type_script = config_type_script(&dep)?;
-    // csr-config-type lets clock_ms only grow or stay (D24 A).
+    // The cell as the node listed it must be what its creating transaction says.
+    let (vcap, vlock, vtype, vdata) = chain.verified_output(&cell.out_point)?;
+    if vcap != cell.capacity || vlock != lock || vtype.as_ref() != Some(&type_script) || vdata != data {
+        return Err("the node's config cell differs from its creating transaction; refusing to sign".into());
+    }
+    // csr-config-type lets clock_ms only grow or stay (D24 A), and only up to a header dep's timestamp + 10 minutes.
     let old_clock = u64::from_le_bytes(data[33..41].try_into().unwrap());
-    let clock = chain.tip_timestamp()?.max(old_clock);
+    let (tip_time, header) = chain.tip_header()?;
+    let clock = tip_time.max(old_clock);
     let mut new_data = data.clone();
     new_data[33..41].copy_from_slice(&clock.to_le_bytes());
     let secp = chain.secp_dep()?;
@@ -555,6 +589,7 @@ fn clock_update(ctx: &Ctx, path: &Path) -> Result<Value, String> {
         ckb_types::core::TransactionBuilder::default()
             .cell_deps(type_dep.clone())
             .cell_dep(secp.clone())
+            .header_dep(header.clone())
             .input(packed::CellInput::new(cell.out_point.clone(), 0))
             .output(out)
             .output_data(Bytes::from(new_data.clone()).pack())
@@ -836,7 +871,8 @@ fn reclaim(ctx: &Ctx, outpoints: &[String], key: &str) -> Result<Value, String> 
                 "{s} is not locked by the key's secp256k1 lock; refusing to reclaim it"
             ));
         }
-        let cap: u64 = cell.output.capacity.into();
+        // Capacity, lock and type come from the creating transaction, not from the cell listing.
+        let cap = ctx.chain.verified_plain_capacity(&op, &lock)?;
         cells.push((op, cap));
     }
     if cells
@@ -1124,6 +1160,33 @@ mod tests {
         assert_eq!(ckb_to_shannons("0.5").unwrap(), CKB / 2);
         assert!(ckb_to_shannons("1.123456789").is_err());
         assert!(ckb_to_shannons("x").is_err());
+    }
+
+    #[test]
+    fn audit_p6_7_job_lock_change_needs_new_registry_type_hash() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deployments/testnet.json");
+        let old: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let bytes = |v: &Value| hex_arg(v.as_str().unwrap(), 32, "hash").unwrap();
+        let lock = bytes(&old["scripts"]["job_lock"]["code_hash"]);
+        let registry = bytes(&old["scripts"]["registry"]["code_hash"]);
+        let id = bytes(&old["config_cell"]["type_args"]);
+        // The computed hash is the one of the real deployment.
+        assert_eq!(registry_type_hash(&registry, &id), old["registry_type_hash"].as_str().unwrap());
+        assert!(check_job_lock_rule(&old, &[1; 32], &registry).unwrap_err().contains("registry type hash"));
+        // Allowed: the same job lock, or a new registry.
+        check_job_lock_rule(&old, &lock, &registry).unwrap();
+        check_job_lock_rule(&old, &lock, &[2; 32]).unwrap();
+        check_job_lock_rule(&old, &[1; 32], &[2; 32]).unwrap();
+        // The recorded hash counts too, when it does not fit the recorded registry code.
+        let mut other = old.clone();
+        other["scripts"]["registry"]["code_hash"] = json!(h([3u8; 32]));
+        assert!(check_job_lock_rule(&other, &[1; 32], &registry).is_err());
+        // A wrong recorded hash does not hide an unchanged registry, and a missing one is an error.
+        let mut other = old.clone();
+        other["registry_type_hash"] = json!(h([4u8; 32]));
+        assert!(check_job_lock_rule(&other, &[1; 32], &registry).is_err());
+        other["registry_type_hash"] = Value::Null;
+        assert!(check_job_lock_rule(&other, &[1; 32], &[2; 32]).is_err());
     }
 
     #[test]

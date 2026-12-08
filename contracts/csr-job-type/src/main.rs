@@ -10,8 +10,9 @@ mod job;
 #[allow(dead_code)]
 mod util;
 
-use ckb_std::ckb_constants::Source;
-use job::Trigger;
+use ckb_std::ckb_constants::{CellField, Source};
+use ckb_std::syscalls;
+use job::{Job, Trigger, JOB_PAYLOAD_MAX};
 use util::*;
 
 ckb_std::entry!(program_entry);
@@ -23,6 +24,10 @@ const ERR_RUNS: i8 = 7;
 const ERR_CAPACITY: i8 = 8;
 const ERR_UPDATE: i8 = 9;
 const ERR_UPDATE_FIELDS: i8 = 10;
+/// The payload is larger than `JOB_PAYLOAD_MAX`.
+const ERR_PAYLOAD: i8 = 11;
+/// An update changes the lock.
+const ERR_UPDATE_LOCK: i8 = 12;
 
 const SHANNONS_PER_BYTE: u64 = 100_000_000;
 
@@ -47,16 +52,10 @@ fn occupied(data_len: usize) -> Result<u64, i8> {
     bytes.checked_mul(SHANNONS_PER_BYTE).ok_or(ERR_CAPACITY)
 }
 
-fn create() -> Result<(), i8> {
-    let data = cell_data(0, Source::GroupOutput)?;
-    let job = job::parse(&data).ok_or(ERR_DATA)?;
-    let runs = job.remaining_runs;
-    let every = matches!(job.trigger, Trigger::Every(_));
-    if runs == 0 || (!every && runs != 1) {
-        return Err(ERR_RUNS);
-    }
+/// Group output 0 holds its occupied capacity + `runs × (tip + max_fee)`.
+fn check_funding(job: &Job, runs: u32, data_len: usize) -> Result<(), i8> {
     let per_run = (job.tip_shannons as u128) + (job.max_fee_shannons as u128);
-    let need = occupied(data.len())? as u128 + (runs as u128) * per_run;
+    let need = occupied(data_len)? as u128 + (runs as u128) * per_run;
     let cap = capacity(0, Source::GroupOutput).map_err(sys)?;
     if (cap as u128) < need {
         return Err(ERR_CAPACITY);
@@ -64,18 +63,40 @@ fn create() -> Result<(), i8> {
     Ok(())
 }
 
+fn lock_hash(src: Source) -> Result<[u8; 32], i8> {
+    let mut h = [0u8; 32];
+    syscalls::load_cell_by_field(&mut h, 0, 0, src, CellField::LockHash).map_err(sys)?;
+    Ok(h)
+}
+
+fn create() -> Result<(), i8> {
+    let data = cell_data(0, Source::GroupOutput)?;
+    let job = job::parse(&data).ok_or(ERR_DATA)?;
+    if job.payload_len > JOB_PAYLOAD_MAX {
+        return Err(ERR_PAYLOAD);
+    }
+    let runs = job.remaining_runs;
+    let every = matches!(job.trigger, Trigger::Every(_));
+    if runs == 0 || (!every && runs != 1) {
+        return Err(ERR_RUNS);
+    }
+    check_funding(&job, runs, data.len())
+}
+
 fn update() -> Result<(), i8> {
     let in_data = cell_data(0, Source::GroupInput)?;
-    let out_data = cell_data(0, Source::GroupOutput)?;
     let inp = job::parse(&in_data).ok_or(ERR_DATA)?;
-    let out = job::parse(&out_data).ok_or(ERR_DATA)?;
     if !matches!(inp.trigger, Trigger::Every(_)) {
         return Err(ERR_UPDATE);
     }
-    if out.remaining_runs == 0 || !job::is_next_run(&in_data, inp.remaining_runs, &out_data, out.remaining_runs) {
+    let runs = same_job(&in_data, 0, Source::GroupOutput)?.ok_or(ERR_UPDATE_FIELDS)?;
+    if runs == 0 || inp.remaining_runs.checked_sub(1) != Some(runs) {
         return Err(ERR_UPDATE_FIELDS);
     }
-    Ok(())
+    if lock_hash(Source::GroupInput)? != lock_hash(Source::GroupOutput)? {
+        return Err(ERR_UPDATE_LOCK);
+    }
+    check_funding(&inp, runs, in_data.len())
 }
 
 fn run() -> Result<(), i8> {

@@ -50,6 +50,8 @@ pub struct DashboardCfg {
     pub password_hash: String,
     /// Dashboard URL of this machine's other instance (testnet <-> mainnet, D32); empty = none.
     pub peer_url: String,
+    /// Addresses of reverse proxies whose `X-Forwarded-For` header is believed (empty = the header is ignored).
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -61,6 +63,9 @@ pub struct RankingCfg {
     /// Public URL of the ping listener (`https://host:port` or `http://host:port`, at most 128 bytes),
     /// written into the registry cell (`endpoint`) so that the monitor can call the runner; empty = none.
     pub public_endpoint: String,
+    /// Addresses of reverse proxies in front of the ping listener (empty = none). Only for connections from
+    /// these addresses the client address is taken from `X-Forwarded-For`.
+    pub trusted_proxies: Vec<String>,
 }
 
 fn check_monitor(name: &str, m: &MonitorCfg) -> Result<(), String> {
@@ -100,6 +105,12 @@ pub struct RuntimeCfg {
     pub enabled: bool,
     pub allowed_services: Vec<String>,
     pub min_ckb_per_mcycle: f64,
+    /// A run starts only while `tip + expiry_margin < expiry_block` (blocks).
+    pub expiry_margin: u64,
+    /// The tip rate of a job counts at least this many cycles.
+    pub min_job_cycles: u64,
+    /// A transaction is final when its block is this deep and still on the main chain (blocks).
+    pub confirmations: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -221,6 +232,7 @@ impl Default for DashboardCfg {
             bind: "127.0.0.1:8130".into(),
             password_hash: String::new(),
             peer_url: String::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -231,6 +243,7 @@ impl Default for RankingCfg {
             ping_mode: "inbound".into(),
             ping_bind: "0.0.0.0:8131".into(),
             public_endpoint: String::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -240,6 +253,9 @@ impl Default for RuntimeCfg {
             enabled: false,
             allowed_services: Vec::new(),
             min_ckb_per_mcycle: 0.0,
+            expiry_margin: 30,
+            min_job_cycles: 1_000_000,
+            confirmations: 24,
         }
     }
 }
@@ -393,7 +409,18 @@ impl Config {
 
     /// Reads a config file without validating it (missing file = defaults).
     pub fn load_unvalidated(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
+        Self::load_unvalidated_from(path, false)
+    }
+
+    /// `load_unvalidated`; with `nofollow` a link at `path` is not read.
+    fn load_unvalidated_from(path: &Path, nofollow: bool) -> Result<Config, String> {
+        let read = if nofollow {
+            crate::safe_fs::read_nofollow(path)
+                .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+        } else {
+            std::fs::read_to_string(path)
+        };
+        match read {
             Ok(text) => toml::from_str(&text).map_err(|e| format!("invalid config: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
@@ -402,40 +429,61 @@ impl Config {
 
     /// Atomically writes the config (mode 0600, it may hold the password hash).
     /// An existing file is kept as `<path>.bak`.
+    #[cfg_attr(not(test), allow(dead_code))] // the program writes through `update_file`
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
+        self.save_as(path, crate::safe_fs::running_as_root())
+    }
+
+    /// `save`; `as_root` = the process runs as root. Helper files are never written through a link. As root on a
+    /// path another account can change, a config that is a link is refused, the old one is read without following
+    /// links, and the new files keep the owner of the old config.
+    fn save_as(&self, path: &Path, as_root: bool) -> Result<(), String> {
+        use crate::safe_fs;
         let text =
             toml::to_string_pretty(self).map_err(|e| format!("cannot serialise config: {e}"))?;
         let err = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| err("cannot create directory for", e))?;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = path.with_file_name(format!("{name}.tmp"));
+        let guard = safe_fs::guarded(path, as_root);
+        let owner = if guard { safe_fs::regular_file_owner(path)? } else { None };
+        let old = if guard { safe_fs::read_nofollow(path) } else { std::fs::read(path) };
         let mut bak = path.as_os_str().to_owned();
         bak.push(".bak");
-        let write = || -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut f = opts.open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            if path.exists() {
-                std::fs::copy(path, &bak)?;
-            }
-            std::fs::rename(&tmp, path)
-        };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            err("cannot write", e)
-        })
+        match old {
+            Ok(old) => safe_fs::replace_file(Path::new(&bak), &old, 0o600, owner)
+                .map_err(|e| err("cannot write the backup of", e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err("cannot read", e)),
+        }
+        safe_fs::replace_file(path, text.as_bytes(), 0o600, owner).map_err(|e| err("cannot write", e))
+    }
+
+    /// Changes the config file under a lock that works between processes: the file is read again after the lock
+    /// is taken, `change` edits only what it needs, and the result is validated and saved. Returns what was saved.
+    /// Every writer (CLI, dashboard, service actions) goes through here, so one writer never restores
+    /// values another one changed.
+    pub fn update_file(
+        path: &Path,
+        change: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, String> {
+        Self::update_file_as(path, crate::safe_fs::running_as_root(), change)
+    }
+
+    /// `update_file`; `as_root` = the process runs as root (see `save_as`).
+    fn update_file_as(
+        path: &Path,
+        as_root: bool,
+        change: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, String> {
+        let guard = crate::safe_fs::guarded(path, as_root);
+        let owner = if guard { crate::safe_fs::regular_file_owner(path)? } else { None };
+        let _lock = FileLock::take(path, owner)?;
+        let mut cfg = Config::load_unvalidated_from(path, guard)?;
+        change(&mut cfg)?;
+        cfg.validate()?;
+        cfg.save_as(path, as_root)?;
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -464,6 +512,22 @@ impl Config {
             &["inbound", "outbound", "both"],
         )?;
         validate_peer_url(&self.dashboard.peer_url)?;
+        if self.dashboard.trusted_proxies.len() > 16 {
+            return Err("dashboard.trusted_proxies has at most 16 entries".into());
+        }
+        for p in &self.dashboard.trusted_proxies {
+            if p.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("dashboard.trusted_proxies: \"{}\" is not an IP address", p.chars().take(64).collect::<String>()));
+            }
+        }
+        if self.ranking.trusted_proxies.len() > 16 {
+            return Err("ranking.trusted_proxies has at most 16 entries".into());
+        }
+        for p in &self.ranking.trusted_proxies {
+            if p.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("ranking.trusted_proxies: \"{}\" is not an IP address", p.chars().take(64).collect::<String>()));
+            }
+        }
         one_of(
             "logging.level",
             &self.logging.level,
@@ -505,6 +569,9 @@ impl Config {
         if !self.runtime.min_ckb_per_mcycle.is_finite() || self.runtime.min_ckb_per_mcycle < 0.0 {
             return Err("runtime.min_ckb_per_mcycle must be >= 0".into());
         }
+        range("runtime.expiry_margin", self.runtime.expiry_margin, 10, 100_000)?;
+        range("runtime.min_job_cycles", self.runtime.min_job_cycles, 1, 1_000_000_000_000)?;
+        range("runtime.confirmations", self.runtime.confirmations, 1, 1000)?;
 
         let l = &self.limits;
         range(
@@ -613,8 +680,164 @@ pub fn parse_pubkey(s: &str) -> Result<secp256k1::PublicKey, String> {
     secp256k1::PublicKey::from_slice(&bytes).map_err(|e| format!("not a valid secp256k1 key: {e}"))
 }
 
+/// A lock between processes, held next to the config file while it is changed (`<config>.lock`).
+struct FileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl FileLock {
+    /// `owner`: when root takes the lock in a directory of another account, a lock file it creates gets the owner
+    /// of the config, so that account can still lock it later.
+    fn take(config: &Path, owner: Option<(u32, u32)>) -> Result<FileLock, String> {
+        let name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let path = config.with_file_name(format!("{name}.lock"));
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let err = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Never through a link: the lock file lives next to the config, in a directory its owner can change.
+            let file = crate::safe_fs::nofollow(
+                std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600),
+            )
+            .open(&path)
+            .map_err(err)?;
+            if let Some((uid, gid)) = owner {
+                std::os::unix::fs::fchown(&file, Some(uid), Some(gid)).map_err(err)?;
+            }
+            // SAFETY: flock on a descriptor that stays open as long as the guard lives.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(err(std::io::Error::last_os_error()));
+            }
+            Ok(FileLock { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = owner;
+            let start = std::time::Instant::now();
+            loop {
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(_) => return Ok(FileLock { path }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // A lock older than a minute was left by a process that died.
+                        let stale = std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|a| a > std::time::Duration::from_secs(60));
+                        if stale {
+                            let _ = std::fs::remove_file(&path);
+                        } else if start.elapsed() > std::time::Duration::from_secs(15) {
+                            return Err(format!("{} is locked by another process", path.display()));
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    // Scan group 3: config writes in a directory another account can change (here: links in a scratch directory).
+    #[cfg(unix)]
+    fn scan_setup() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = crate::test_tmp();
+        let path = d.path().join("csr-testnet.toml");
+        super::Config::default().save(&path).unwrap();
+        (d, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_backup_and_temp_links_are_not_followed() {
+        let (d, path) = scan_setup();
+        let bak_victim = d.path().join("bak-victim");
+        let tmp_victim = d.path().join("tmp-victim");
+        std::fs::write(&bak_victim, "VICTIM-BAK\n").unwrap();
+        std::fs::write(&tmp_victim, "VICTIM-TMP\n").unwrap();
+        std::os::unix::fs::symlink(&bak_victim, d.path().join("csr-testnet.toml.bak")).unwrap();
+        std::os::unix::fs::symlink(&tmp_victim, d.path().join("csr-testnet.toml.tmp")).unwrap();
+        let r = super::Config::update_file(&path, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        });
+        assert_eq!(std::fs::read_to_string(&bak_victim).unwrap(), "VICTIM-BAK\n");
+        assert_eq!(std::fs::read_to_string(&tmp_victim).unwrap(), "VICTIM-TMP\n");
+        if r.is_ok() {
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            assert!(m.is_file(), "the config is a regular file after the save");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("8140"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_root_refuses_a_linked_config() {
+        let (d, _) = scan_setup();
+        let victim = d.path().join("victim.toml");
+        let text = "network = \"testnet\"\n";
+        std::fs::write(&victim, text).unwrap();
+        let path = d.path().join("linked.toml");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        // As root (injected) in a directory that belongs to another user (this test user): refused.
+        let r = super::Config::update_file_as(&path, true, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        });
+        assert!(r.unwrap_err().contains("symbolic link"));
+        assert!(super::Config::default().save_as(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), text);
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(!d.path().join("linked.toml.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_root_save_of_a_regular_config_still_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, path) = scan_setup();
+        let saved = super::Config::update_file_as(&path, true, |c| {
+            c.dashboard.peer_url = "http://127.0.0.1:8140".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.dashboard.peer_url, "http://127.0.0.1:8140");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8140"));
+        let bak = d.path().join("csr-testnet.toml.bak");
+        assert!(!std::fs::read_to_string(&bak).unwrap().contains("8140"));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 3, "config, .bak and .lock only: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_c57_lock_link_is_not_followed() {
+        let (d, path) = scan_setup();
+        let target = d.path().join("created-through-lock");
+        std::os::unix::fs::symlink(&target, d.path().join("csr-testnet.toml.lock")).unwrap();
+        let _ = super::Config::update_file(&path, |_| Ok(()));
+        assert!(!target.exists(), "the lock link was followed and created a file");
+    }
+
 
     #[test]
     fn peer_url_validation() {
@@ -718,6 +941,12 @@ mod tests {
         assert!(Config::parse("[limits]\npause_above_cpu_percent = 101").is_err());
         assert!(Config::parse("[limits]\nmax_cycles_per_job = 0").is_err());
         assert!(Config::parse("[runtime]\nmin_ckb_per_mcycle = -0.5").is_err());
+        assert!(Config::parse("[runtime]\nexpiry_margin = 9").is_err());
+        assert!(Config::parse("[runtime]\nexpiry_margin = 10\nmin_job_cycles = 1").is_ok());
+        assert!(Config::parse("[runtime]\nmin_job_cycles = 0").is_err());
+        assert_eq!(Config::default().runtime.confirmations, 24);
+        assert!(Config::parse("[runtime]\nconfirmations = 0").is_err());
+        assert!(Config::parse("[runtime]\nconfirmations = 1").is_ok());
         assert!(Config::parse("[storage]\nper_service_quota_mb = 999").is_err());
     }
 

@@ -44,7 +44,7 @@ dt{color:var(--mut)}dd{margin:0;word-break:break-all}
 /* status pills */
 .pill{display:inline-flex;align-items:center;gap:.35rem;padding:.12rem .6rem;border-radius:999px;font-size:.75rem;font-weight:700;letter-spacing:.05em;
   border:1px solid var(--bd);color:var(--mut);background:var(--card2);white-space:nowrap}
-.pill.Synced,.pill.on,.pill.ok,.pill.Settled,.pill.Running,.pill.Submitting,.pill.approved_enabled,.pill.proven,.pill.deposited,.pill.valid{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
+.pill.Synced,.pill.on,.pill.ok,.pill.Settled,.pill.Running,.pill.Submitting,.pill.Committed,.pill.approved_enabled,.pill.proven,.pill.deposited,.pill.valid{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
 .pill.Syncing,.pill.paused,.pill.Degraded,.pill.inactive,.pill.warn,.pill.Paused,.pill.Queued,.pill.Scheduled,.pill.approved_disabled{color:var(--warn);border-color:var(--warn-bd);background:var(--warn-bg)}
 .pill.Unreachable,.pill.bad,.pill.Failed,.pill.Rejected,.pill.Lost,.pill.Expired,.pill.mismatch,.pill.unreadable{color:var(--bad);border-color:var(--bad-bd);background:var(--bad-bg)}
 .pills{display:flex;flex-wrap:wrap;gap:.4rem}

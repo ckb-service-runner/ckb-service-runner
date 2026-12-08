@@ -5,7 +5,14 @@ use crate::config::Config;
 use crate::db::{Db, JobCellRow};
 use crate::registry::ENABLED;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// The longest payload of a job that is run.
+pub const JOB_PAYLOAD_MAX: usize = 65536;
+
+/// Bytes a job cell occupies besides its data: the capacity field, and a lock and a type script with
+/// 32-byte args.
+const JOB_CELL_BYTES: u128 = 8 + 2 * (32 + 1 + 32);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trigger {
@@ -27,6 +34,20 @@ impl Trigger {
             Trigger::Every(n) => format!("every:{n}"),
         }
     }
+
+    /// Whether the trigger has a valid `since` (`keeper::since_for`): the value has 56 bits, and the
+    /// index of an epoch is below its length (a length of 0 means the whole epoch).
+    pub fn well_formed(&self) -> bool {
+        match *self {
+            Trigger::OnDemand => true,
+            Trigger::AtBlock(n) | Trigger::Every(n) => n >> 56 == 0,
+            Trigger::AtTimestamp(ms) => ms.div_ceil(1000) >> 56 == 0,
+            Trigger::AtEpoch(e) => {
+                let (index, length) = ((e >> 24) & 0xffff, (e >> 40) & 0xffff);
+                e >> 56 == 0 && (length == 0 || index < length)
+            }
+        }
+    }
 }
 
 /// A decoded job cell.
@@ -43,6 +64,8 @@ pub struct Job {
     pub refund_lock_hash: Vec<u8>,
     pub remaining_runs: u32,
     pub capacity: u64,
+    /// Length of the cell's data.
+    pub data_len: usize,
     /// Block that created the cell (the base of `Every`).
     pub block: u64,
 }
@@ -112,9 +135,19 @@ impl Job {
             .map_or_else(|| self.trigger.label(), |op| watch_label(&op))
     }
 
-    /// `(tip / 1e8) / (max_cycles / 1e6)`: CKB per million cycles.
-    pub fn tip_rate(&self) -> f64 {
-        (self.tip_shannons as f64 / 1e8) / (self.max_cycles.max(1) as f64 / 1e6)
+    /// `(tip / 1e8) / (cycles / 1e6)`: CKB per million cycles. The creator chooses `max_cycles`, so at
+    /// least `min_cycles` (`runtime.min_job_cycles`) count.
+    pub fn tip_rate(&self, min_cycles: u64) -> f64 {
+        let cycles = self.max_cycles.max(min_cycles).max(1);
+        (self.tip_shannons as f64 / 1e8) / (cycles as f64 / 1e6)
+    }
+
+    /// The funding rule of `csr-job-type`: the occupied capacity and the tip and fee of every remaining run.
+    pub fn funded(&self) -> bool {
+        let occupied = (JOB_CELL_BYTES + self.data_len as u128) * crate::chain::CKB as u128;
+        let per_run = self.tip_shannons as u128 + self.max_fee_shannons as u128;
+        // At most 2^32 * 2^65: no overflow.
+        self.capacity as u128 >= occupied + self.remaining_runs.max(1) as u128 * per_run
     }
 }
 
@@ -183,6 +216,7 @@ pub fn decode(raw: &RawJob) -> Option<Job> {
         refund_lock_hash: f[6].to_vec(),
         remaining_runs: u32_at(f[7], 0)?,
         capacity: raw.capacity,
+        data_len: raw.data.len(),
         block: raw.block,
     })
 }
@@ -218,10 +252,23 @@ pub fn trigger_due(job: &Job, tip: &TipInfo) -> bool {
 pub enum Exclusion {
     NotAllowlisted,
     Expired,
+    ExpiresTooSoon,
+    BadTrigger,
+    PayloadTooLarge,
+    Underfunded,
     TriggerNotDue,
     AboveMaxCycles,
     BelowMinRate,
+    ServiceFailing,
     WaitingForCell,
+    // Found by the keeper: the `delete_on_consume` rules of the service cannot be read.
+    StorageUnreadable,
+    // Found by the trial settlement (`keeper.rs`).
+    NotVerified,
+    RefundLockUnknown,
+    FeeAboveLimit,
+    CheckFailed,
+    RunnerNotReady,
 }
 
 impl Exclusion {
@@ -229,22 +276,81 @@ impl Exclusion {
         match self {
             Exclusion::NotAllowlisted => "not_allowlisted",
             Exclusion::Expired => "expired",
+            Exclusion::ExpiresTooSoon => "expires_too_soon",
+            Exclusion::BadTrigger => "bad_trigger",
+            Exclusion::PayloadTooLarge => "payload_too_large",
+            Exclusion::Underfunded => "underfunded",
             Exclusion::TriggerNotDue => "trigger_not_due",
             Exclusion::AboveMaxCycles => "above_max_cycles",
             Exclusion::BelowMinRate => "below_min_rate",
+            Exclusion::ServiceFailing => "service_failing",
             Exclusion::WaitingForCell => "waiting_for_cell",
+            Exclusion::StorageUnreadable => "storage_unreadable",
+            Exclusion::NotVerified => "not_verified",
+            Exclusion::RefundLockUnknown => "refund_lock_unknown",
+            Exclusion::FeeAboveLimit => "fee_above_limit",
+            Exclusion::CheckFailed => "check_failed",
+            Exclusion::RunnerNotReady => "runner_not_ready",
         }
     }
+}
+
+/// Whether a run may start at block `tip`: the job expires more than `margin` blocks later.
+pub fn expiry_ok(tip: u64, margin: u64, expiry_block: u64) -> bool {
+    tip.checked_add(margin).is_some_and(|t| t < expiry_block)
 }
 
 pub struct Plan {
     pub tip: u64,
     pub capacity: u32,
+    /// `runtime.min_job_cycles`, for the tip rates.
+    pub min_cycles: u64,
     pub selected: Vec<Job>,
     pub excluded: Vec<(Job, Exclusion)>,
 }
 
 impl Plan {
+    fn sort(&mut self) {
+        let min = self.min_cycles;
+        self.selected.sort_by(|a, b| {
+            b.tip_rate(min)
+                .total_cmp(&a.tip_rate(min))
+                .then_with(|| a.outpoint.cmp(&b.outpoint))
+        });
+        self.excluded.sort_by(|a, b| a.0.outpoint.cmp(&b.0.outpoint));
+    }
+
+    /// Excludes these jobs, if they are selected or wait only for a watched cell.
+    pub fn exclude(&mut self, reasons: &HashMap<String, Exclusion>) {
+        if reasons.is_empty() {
+            return;
+        }
+        for (j, r) in &mut self.excluded {
+            if let (Exclusion::WaitingForCell, Some(new)) = (*r, reasons.get(&j.outpoint)) {
+                *r = *new;
+            }
+        }
+        for j in std::mem::take(&mut self.selected) {
+            match reasons.get(&j.outpoint) {
+                Some(r) => self.excluded.push((j, *r)),
+                None => self.selected.push(j),
+            }
+        }
+        self.sort();
+    }
+
+    /// Selects the jobs that waited only for one of these cells.
+    pub fn cells_consumed(&mut self, dead: &HashSet<[u8; 36]>) {
+        for (j, r) in std::mem::take(&mut self.excluded) {
+            if r == Exclusion::WaitingForCell && watch_due(&j.payload, dead) {
+                self.selected.push(j);
+            } else {
+                self.excluded.push((j, r));
+            }
+        }
+        self.sort();
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "tip": self.tip,
@@ -254,7 +360,7 @@ impl Plan {
                 "code_hash": j.code_hash,
                 "tip_shannons": j.tip_shannons,
                 "max_cycles": j.max_cycles,
-                "tip_rate": j.tip_rate(),
+                "tip_rate": j.tip_rate(self.min_cycles),
             })).collect::<Vec<_>>(),
             "excluded": self.excluded.iter().map(|(j, r)| json!({
                 "outpoint": j.outpoint,
@@ -282,14 +388,18 @@ pub fn allowlist(db: &Db, cfg: &Config) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Applies the exclusion rules (first match wins) and orders the rest by tip rate.
+/// Applies the exclusion rules that need no node request (first match wins) and orders the rest by tip rate.
+/// `failing` = the services that are skipped (`Db::failing_services`). `WaitingForCell` is the last rule, so
+/// such a job passes all the others.
 pub fn select(
     cfg: &Config,
     allow: &[String],
     tip: &TipInfo,
     dead: &HashSet<[u8; 36]>,
+    failing: &HashSet<String>,
     jobs: Vec<Job>,
 ) -> Plan {
+    let rt = &cfg.runtime;
     let mut selected = Vec::new();
     let mut excluded = Vec::new();
     for j in jobs {
@@ -297,14 +407,24 @@ pub fn select(
             Some(Exclusion::NotAllowlisted)
         } else if tip.number >= j.expiry_block {
             Some(Exclusion::Expired)
+        } else if !expiry_ok(tip.number, rt.expiry_margin, j.expiry_block) {
+            Some(Exclusion::ExpiresTooSoon)
+        } else if !j.trigger.well_formed() {
+            Some(Exclusion::BadTrigger)
+        } else if j.payload.len() > JOB_PAYLOAD_MAX {
+            Some(Exclusion::PayloadTooLarge)
+        } else if !j.funded() {
+            Some(Exclusion::Underfunded)
         } else if !trigger_due(&j, tip) {
             Some(Exclusion::TriggerNotDue)
-        } else if j.watched().is_some_and(|_| !watch_due(&j.payload, dead)) {
-            Some(Exclusion::WaitingForCell)
         } else if j.max_cycles > cfg.limits.max_cycles_per_job {
             Some(Exclusion::AboveMaxCycles)
-        } else if j.tip_rate() < cfg.runtime.min_ckb_per_mcycle {
+        } else if j.tip_rate(rt.min_job_cycles) < rt.min_ckb_per_mcycle {
             Some(Exclusion::BelowMinRate)
+        } else if failing.contains(&j.code_hash.to_ascii_lowercase()) {
+            Some(Exclusion::ServiceFailing)
+        } else if j.watched().is_some_and(|_| !watch_due(&j.payload, dead)) {
+            Some(Exclusion::WaitingForCell)
         } else {
             None
         };
@@ -313,25 +433,24 @@ pub fn select(
             None => selected.push(j),
         }
     }
-    selected.sort_by(|a, b| {
-        b.tip_rate()
-            .total_cmp(&a.tip_rate())
-            .then_with(|| a.outpoint.cmp(&b.outpoint))
-    });
-    excluded.sort_by(|a, b| a.0.outpoint.cmp(&b.0.outpoint));
-    Plan {
+    let mut plan = Plan {
         tip: tip.number,
         capacity: cfg.limits.max_concurrent_jobs,
+        min_cycles: rt.min_job_cycles,
         selected,
         excluded,
-    }
+    };
+    plan.sort();
+    plan
 }
 
-/// Reads the live job cells and the tip, and computes the plan.
+/// Reads the live job cells and the tip, and computes the plan. The keeper also makes a trial settlement
+/// of each selected job before it runs it; this overview does not.
 pub async fn plan_now(chain: &Chain, db: &Db, cfg: &Config) -> Result<Plan, String> {
     let tip = chain.tip_info().await?;
     let jobs: Vec<Job> = chain.job_cells().await?.jobs.iter().filter_map(decode).collect();
-    Ok(select(cfg, &allowlist(db, cfg)?, &tip, &db.watched_dead()?, jobs))
+    let failing = db.failing_services(tip.number)?;
+    Ok(select(cfg, &allowlist(db, cfg)?, &tip, &db.watched_dead()?, &failing, jobs))
 }
 
 /// Stores a plan as the set of discovered jobs (eligible ones as `discovered`).
@@ -383,7 +502,8 @@ mod tests {
             expiry_block: 1000,
             refund_lock_hash: vec![0; 32],
             remaining_runs: 1,
-            capacity: 0,
+            capacity: u64::MAX,
+            data_len: 116,
             block: 10,
         }
     }
@@ -520,7 +640,7 @@ mod tests {
             foreign,
             expired,
         ];
-        let p = select(&cfg, &allow, &tip(100), &HashSet::new(), jobs);
+        let p = select(&cfg, &allow, &tip(100), &HashSet::new(), &HashSet::new(), jobs);
         let sel: Vec<_> = p.selected.iter().map(|j| j.outpoint.as_str()).collect();
         assert_eq!(sel, ["c", "a", "b"]);
         let why: std::collections::HashMap<_, _> = p
@@ -533,6 +653,38 @@ mod tests {
         assert_eq!(why["nd"], "trigger_not_due");
         assert_eq!(why["f"], "not_allowlisted");
         assert_eq!(why["e"], "expired");
+    }
+
+    #[test]
+    fn triggers_without_a_valid_since_are_refused() {
+        let epoch = |number: u64, index: u64, length: u64| Trigger::AtEpoch(number | index << 24 | length << 40);
+        for ok in [epoch(5, 0, 0), epoch(5, 3, 0), epoch(5, 3, 4), Trigger::Every(0), Trigger::AtBlock(1 << 55)] {
+            assert!(ok.well_formed(), "{ok:?}");
+        }
+        for bad in [epoch(0, 4, 4), epoch(0, 9, 4), Trigger::AtEpoch(1 << 56), Trigger::AtBlock(1 << 56)] {
+            assert!(!bad.well_formed(), "{bad:?}");
+        }
+        let cfg = Config::default();
+        let j = job("a", 1, 1, epoch(0, 4, 4));
+        assert!(trigger_due(&j, &tip(100)));
+        let none = HashSet::new();
+        let p = select(&cfg, &["0xaa".into()], &tip(100), &HashSet::new(), &none, vec![j]);
+        assert!(p.selected.is_empty());
+        assert_eq!(p.excluded[0].1, Exclusion::BadTrigger);
+    }
+
+    #[test]
+    fn funding_rule_matches_the_job_type() {
+        let mut j = job("a", 2, 1, Trigger::Every(1));
+        (j.max_fee_shannons, j.remaining_runs) = (1000, 3);
+        let need = (8 + 65 + 65 + 116) * 100_000_000 + 3 * (200_000_000 + 1000);
+        j.capacity = need;
+        assert!(j.funded());
+        j.capacity = need - 1;
+        assert!(!j.funded());
+        // The sum does not wrap.
+        (j.capacity, j.tip_shannons, j.remaining_runs) = (u64::MAX, u64::MAX, u32::MAX);
+        assert!(!j.funded());
     }
 }
 

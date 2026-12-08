@@ -58,12 +58,17 @@ and shows it on the Network page. The runner does **not** read the stat cell. On
 Local check, in code, not configurable:
 
 - the node RPC must be loopback; remote URLs are refused;
-- the check (not in initial block download, tip within a few blocks of the best known tip, outbound peers, indexer
-  available) is read **once per block**, not once per job;
+- the check (genesis hash equal to the built-in hash of the network, not in initial block download, tip within a few
+  blocks of the best known tip and not older than 15 minutes, not more than 5 minutes ahead of the local clock (a node
+  that was `Synced` since the start or the last outage only loses that state after 3 old tips in a row; polls that
+  cannot check the tip's age keep the count), outbound peers, indexer available) is polled **every 10 seconds** by one
+  shared node client (the whole poll is limited to 8 seconds); it is not asked once per job. A `Synced` result older
+  than 20 seconds counts as unknown, and the keeper reads it again after getting the wallet lock and right before the
+  programs run. The node URL and network of the start stay in use until a restart;
 - if the check fails, the runner starts no new run. A run that has started is not interrupted; pauses happen only
   **before a run starts** (decision D4 A).
 
-Remote proof is the monitor's daily full-node check over P2P (above). Residual gap: nobody can prove from outside
+R2 protects an honest operator. R2 is not a remote proof of a full node. Remote proof is the monitor's daily full-node check over P2P (above). Residual gap: nobody can prove from outside
 that a node verified scripts.
 
 Proof of the node identity:
@@ -95,7 +100,7 @@ Deliberately absent: outbound network, file system, processes, wall clock. Cycle
 limits come from the config.
 
 Job trigger `OnCellConsumed`: not a chain trigger. It is an `OnDemand` job whose payload starts with the
-`CSRW` watch header; the keeper checks the watched cells with `get_live_cell` on every new block and selects
+`CSRW` watch header; the keeper follows the spends of the watched cells (`consumed.rs`) on every new block and selects
 the job only after the cell was seen consumed (`spec/job-cell-standard.md`, section 2).
 
 This interface is the main candidate for an RFC.
@@ -108,12 +113,14 @@ This interface is the main candidate for an RFC.
 - layout (storage format version 2): `<root>/<code_hash hex>/<HMAC(service key, name tag ‖ key)>.e`;
   the service key is derived from the runner key and the code hash, and the service is part of the
   AAD, so an entry cannot be moved to another service; version 1 data is migrated at `csr run` start
-- `delete_on_consume` rules live in `rules.bin` (max 256 per service) and count in the quota
-- per-service and total quotas; over quota returns an error
-- event-driven deletion runs even when the service is stopped: `csr run` checks the out points of
-  all `delete_on_consume` rules with `get_live_cell` on every new block and deletes the entries of
-  consumed cells, for every service including disabled ones; deletions are logged (time and cell,
-  never content). `csr storage simulate-consumed` stays as a manual tool
+- one lock per service, between threads and processes, for every change; files are written with unique temporary names
+- `delete_on_consume` rules and consumed markers live in `rules.bin` (max 256 per service together); if it cannot be
+  read, only that service stops
+- per-service and total quotas (4 KiB steps, number of entries), kept in an index; over quota returns an error
+- event-driven deletion runs even when the service is stopped (`consumed.rs`): on every new block `csr run` checks
+  some of the out points of all `delete_on_consume` rules, also of disabled services. It deletes an entry only when
+  the node is Synced and the spending transaction is verified and `runtime.confirmations` deep. Deletions are logged
+  (time and cell, never content). `csr storage simulate-consumed` stays as a manual tool
 - entries marked secret are excluded from backups and exports
 
 Known limit: deletion is enforced by honest software, not by maths.
@@ -124,6 +131,29 @@ With `runtime.enabled`, `csr run` discovers job cells (`csr-job-lock`/`csr-job-t
 services and sends the run transaction: inputs `[runner wallet cell, job cell, skeleton inputs…]`. The tip goes to
 the runner wallet; the fee comes from the job cell. The **runner wallet** is the set of plain cells of the service
 key's lock. It pays the registration and the fees and receives the tips; surplus is swept to `sweep_address`.
+
+### Wallet journal
+
+Every transaction that CSR signs (settlements, sweeps, sends, registration and `csr service publish`) is in the table
+`wallet_journal` of `csr.db`. The daemon and the CLI share this database, and SQLite's write transactions are the lock
+between them. For the wallet commands and for publishing, the cells are chosen, and the signed transaction and its
+inputs are stored, in one such transaction. A settlement and its run are stored the same way, after checking that no
+input is taken. Only then is anything sent. `wallet_reserved` holds the inputs; a reserved cell is never chosen.
+
+| State | Meaning | Inputs |
+|---|---|---|
+| `sent` | stored; sent, or the node's answer was unclear | reserved |
+| `committed` | in a block (number and hash are stored) | spent, and still reserved in case the block leaves the chain |
+| `confirmed` | `runtime.confirmations` blocks deep | free |
+| `refused` | refused when it was first sent, or not sent | free |
+| `rejected`, `replaced` | accepted or unclear at first, then definitely rejected, or replaced by another transaction | free |
+
+The daemon follows the journal at each block, on every network and also while the runtime is off. CLI commands that
+send from the runner wallet do it first, and `csr wallet status` updates the states as well. A transaction that a
+synced node does not know is sent again: wallet transactions by the daemon and by the sending commands, settlements
+only by the keeper. Nothing is rejected or confirmed while the node is not Synced. Rejected and replaced ones are
+checked for `runtime.confirmations` more blocks, in case they are committed after all. `csr wallet status` and the
+dashboard show them for 30 days. If a command reports "no clear answer", do not repeat it: the transaction is pending.
 
 ## Service catalog
 
@@ -143,8 +173,8 @@ contract version or fixed limit does.
 ## Registration
 
 A registration cell (`csr-registry` type, `csr-dual-lock`) is owned by the runner and references a **stake**: a
-Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. The stake owner consents once by
-signing a text. The runner signs and sends all of its own transactions: registration, update, removal, settlement,
+Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. The stake owner consents by
+signing a text (`CSR-STAKE-CONSENT-v2`: deposit, node, owner, registry and expiry). The runner signs and sends all of its own transactions: registration, update, removal, settlement,
 sweep and `wallet send`. It never signs for the operator.
 
 ## Operator safety rules

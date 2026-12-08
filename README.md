@@ -65,14 +65,14 @@ step). It talks to the node over local RPC only.
 
 What the runner does:
 
-- **Full-node check (R2).** Is the node synced, connected and indexed? The RPC must be loopback. The check is read once per block;
-  no new run starts while it fails.
+- **Full-node check (R2).** Is the node synced, connected and indexed? The RPC must be loopback. The node is polled every 10 seconds (the whole poll has a limit of 8 seconds), and the keeper reads the
+  result again right before a batch runs; a `Synced` result older than 20 seconds counts as unknown. It also checks the genesis hash and the age of the tip. No new run starts while the check fails. R2 protects an honest operator; it is not a remote proof of a full node.
 - **Ranking.** With `ranking.join = true` the CSR Network Monitor pings the node (inbound or outbound), checks it daily over P2P and ranks it.
 - **Node identity.** The service key and the node's P2P key sign a binding, so the monitor can prove that the service key belongs to the node's peer ID.
 - **Services in a RISC-V sandbox (CKB-VM).** Approved services run with a small host interface (`spec/host-interface.md`), encrypted storage, a CSPRNG call and limits.
 - **Jobs and tips.** With `runtime.enabled = true`, `csr run` discovers job cells, runs the approved service, sends the run transaction and collects the **tip**.
 - **Runner wallet.** The plain cells of the runner's own key: it pays the registration and the fees, receives the tips and sweeps surplus to your address.
-- **Registration with a Nervos DAO stake.** A registry cell references a DAO deposit of at least 10,000 CKB that stays in your wallet; you consent once by signing a text.
+- **Registration with a Nervos DAO stake.** A registry cell references a DAO deposit of at least 10,000 CKB that stays in your wallet; you consent by signing a text that names the deposit, the runner and an expiry.
 
 What it signs and sends: CSR signs with its **service key** only (`<data-root>/<network>/keys/`). It sends the transactions of the
 runner wallet: registration (create, update, refresh), removal of the registration, job settlements (run transactions), sweeps to
@@ -114,7 +114,7 @@ Per-network state lives in `<data-root>/<network>/` (keys, SQLite database, logs
 
 ## Dashboard
 
-Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a password (`csr set-password`). All writes need the session cookie and the CSRF token.
+Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a password (`csr set-password`). Every login is per browser tab: the login answer gives the page its CSRF token, which it keeps in that tab's `sessionStorage`, and every request (reads included) sends it with the session cookie. A new tab needs a new login; a stolen cookie alone is not enough. **Log out** and **Log out everywhere** are on the Settings page; an idle session ends after 30 minutes. Sending CKB, changing `payout.sweep_address` and installing an update ask for the password again. Failed logins wait longer each time (per client, IPv6 per /64); `csr dashboard unlock` resets the limits. `csr set-password` also takes effect in a running service within seconds and ends all sessions.
 
 | Page | Content |
 |---|---|
@@ -132,7 +132,7 @@ Open `http://127.0.0.1:8130/` after `csr run`. A non-loopback bind requires a pa
 JSON API (`web/routes.rs`): `GET /healthz`, `GET /api/status`, `/api/node`, `/api/network`, `/api/resources`, `/api/resources/history`, `/api/logs`,
 `/api/session`, `POST /api/login`, `GET|PUT /api/settings`, `GET /api/services`, `POST /api/services/{hash}/{verb}`, `GET /api/runner-cell`,
 `/api/wallet`, `POST /api/wallet/send`, `GET /api/registry`, `POST /api/registry/consent-message`, `/api/registry/create`, `/api/registry/remove`,
-`GET /api/jobs`, `/api/jobs/{id}`, `/api/earnings`, `/api/events`. The Network page is fed by the monitor's public API (`spec/monitor-public-api.md`, cached 5 min; stale data is flagged).
+`GET /api/jobs` (pages of at most 100 runs without results and logs: `?states=A,B&before=<id>&limit=<n>`, with `counts` by state and `next`), `/api/jobs/{id}`, `/api/earnings` (confirmed and unconfirmed tips), `/api/events`. The Network page is fed by the monitor's public API (`spec/monitor-public-api.md`, cached 5 min; stale data is flagged).
 
 ## Ranking (ping responder)
 
@@ -146,7 +146,8 @@ Protocol details: `spec/ping-protocol.md`. The default monitor URL and key per n
 
 ## Services and jobs
 Build the example services with `bash scripts/build-services.sh`, then
-`csr service run-local --manifest services/manifests/hello-rust.toml --payload 0x0102`.
+`csr service run-local --manifest services/manifests/hello-rust.toml --allow-dir services/rust/target --payload 0x0102`
+(a temporary data root; the manifest's files must be inside its folder or an `--allow-dir` folder).
 Register with `csr service add-local --manifest PATH` or `csr service add-onchain`, manage with `csr service list|approve|revoke|enable|disable`
 or on the dashboard. `csr jobs plan --json` shows the job selection. Host interface: `spec/host-interface.md`; job cells: `spec/job-cell-standard.md`.
 
@@ -175,7 +176,7 @@ fee (below 1 CKB) and a change cell of at least 61 CKB, which makes about 601 CK
 
 The **runner wallet** is the set of plain cells of the runner's own key. The job **tips** go into it. With `[payout] sweep_address` set, the runner sends `sweep_amount_ckb` (default 1,000) there whenever the wallet holds `sweep_threshold_ckb` (default 1,500); `csr wallet send --to ADDRESS --ckb N` sends by hand.
 
-A registration references a **stake**: a Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. Its owner consents by signing one line of text ("Sign message" in Neuron): `csr register consent-message --stake 0x<tx>:<index>` prints it, `csr register create --stake … --consent 0x<signature>` registers (CSR signs the transaction itself), `csr register remove` returns the registry cell's CKB to the wallet. Details: `spec/registry.md` §4.2 and §9, `docs/decisions.md` (D-A8-1).
+A registration references a **stake**: a Nervos DAO deposit of at least 10,000 CKB that stays in the operator's wallet. Its owner consents by signing one line of text ("Sign message" in Neuron): `csr register consent-message --stake 0x<tx>:<index>` prints it with its expiry, `csr register create --stake … --consent 0x<signature> --consent-expiry <ms>` registers (CSR signs the transaction itself), `csr register remove` returns the registry cell's CKB to the wallet. Details: `spec/registry.md` §4.2 and §9, `docs/decisions.md` (D-A8-1).
 
 ## What it costs an operator
 
@@ -205,6 +206,8 @@ stake. Testers on testnet can ask the project for the 10,000 testnet CKB stake.
 | [`docs/roadmap.md`](docs/roadmap.md), [`docs/open-questions.md`](docs/open-questions.md) | what is done and what is open |
 | [`docs/security-model.md`](docs/security-model.md) | what CSR reads, sends and which privileges it has |
 | [`docs/security-review.md`](docs/security-review.md) | summary of the security review of v0.7.0 and fix status |
+| [`docs/security-review-2026-12.md`](docs/security-review-2026-12.md) | detailed report of the findings fixed in 0.7.1 |
+| [`docs/security-testing.md`](docs/security-testing.md) | what the security tests cover and how to run them |
 | [`docs/decisions.md`](docs/decisions.md) | design decisions and their reasons |
 | [`docs/testing.md`](docs/testing.md), [`docs/release.md`](docs/release.md) | devnet tests, making a release (developers) |
 | [`docs/publishing-a-service.md`](docs/publishing-a-service.md) | for app developers: publish a service and its manifest |

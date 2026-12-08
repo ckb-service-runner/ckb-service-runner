@@ -6,7 +6,9 @@ use crate::storage::{Put, Store, MAX_KEY_BYTES};
 use ckb_vm::registers::{A0, A1, A2, A3, A4, A5, A7};
 use ckb_vm::{Error, Memory, Register, SupportMachine, Syscalls};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Domain prefix of service signatures (`sign`, 7020).
 pub const SIGN_DOMAIN: &[u8] = b"CSR-SERVICE-SIGN-v1\n";
@@ -18,6 +20,12 @@ pub const MAX_DEBUG_LINE_BYTES: usize = 1024;
 const SYSCALL_CYCLES: u64 = 500;
 /// Extra cycles for a call that makes a node RPC (chain_read, cells_query).
 pub const NODE_CALL_CYCLES: u64 = 100_000;
+/// Extra cycles for a call that writes to the storage (kv_put, kv_delete, kv_mark_secret, delete_on_consume).
+pub const STORAGE_WRITE_CYCLES: u64 = 100_000;
+/// Storage write calls per run; more return `SVC_QUOTA_EXCEEDED`.
+pub const MAX_STORAGE_WRITES: u32 = 256;
+/// Largest object `chain_read` hands to a service.
+pub const MAX_CHAIN_READ_BYTES: usize = 1024 * 1024;
 /// The debug call (2177) reads at most this many bytes looking for the terminating zero.
 pub const MAX_DEBUG_SCAN: usize = 1024;
 /// Most bytes one `random_bytes` (7050) call returns.
@@ -40,6 +48,8 @@ pub const SVC_NOT_SUPPORTED: u64 = 2;
 pub const SVC_QUOTA_EXCEEDED: u64 = 10;
 pub const SVC_TOO_LARGE: u64 = 11;
 pub const SVC_INVALID_ARGUMENT: u64 = 12;
+/// `kv_put`: a `delete_on_consume` rule for this key was applied before the key existed.
+pub const SVC_CONSUMED: u64 = 13;
 
 /// Tags carried in `Error::External` to stop a run with a specific status.
 pub const STOP_RESULT_TOO_LARGE: &str = "csr:result_too_large";
@@ -64,20 +74,49 @@ pub struct HostState {
     pub signer: Option<(secp256k1::SecretKey, [u8; 32])>,
     /// Node access for `chain_read` / `cells_query`; `None` (local runs) makes them return 2.
     pub chain: Option<Box<dyn ChainAccess>>,
+    /// End of the run's wall time; no host call starts or waits after it. Set by `runtime::run`.
+    pub deadline: Option<Instant>,
+    /// Set from outside to stop the run (the service is no longer approved, or the runner shuts down).
+    pub stop: Arc<AtomicBool>,
+    /// A node call failed because the node cannot be reached or is behind.
+    pub node_unavailable: bool,
+    /// Storage write calls so far.
+    storage_writes: u32,
 }
 
 /// Maximum number of out points `cells_query` returns.
 pub const MAX_QUERY_RESULTS: usize = 64;
 
-/// Blocking node access for the chain service calls (`spec/host-interface.md`).
+/// Why a node call gave no answer.
+#[derive(Debug, PartialEq)]
+pub enum ChainError {
+    /// The deadline of the run has passed.
+    Deadline,
+    /// The node cannot be reached or is behind: the run may be tried again.
+    Unavailable(String),
+    Failed(String),
+}
+
+/// Blocking node access for the chain service calls (`spec/host-interface.md`). A call returns
+/// `ChainError::Deadline` at `deadline` at the latest.
 pub trait ChainAccess: Send {
     /// `kind` 0 = live cell output (molecule `CellOutput`), 1 = live cell data (key = 36-byte out
     /// point), 2 = header (molecule `Header`), 3 = transaction (molecule `Transaction`) (key =
     /// 32-byte hash). `Ok(None)` = not found / not live.
-    fn read(&self, kind: u64, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
+    fn read(
+        &self,
+        kind: u64,
+        key: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, ChainError>;
     /// Live cells whose lock (`script_type` 0) or type (1) matches `script` (molecule `Script`,
-    /// args as prefix): 36-byte out points, at most `MAX_QUERY_RESULTS`.
-    fn query(&self, script: &[u8], script_type: u64) -> Result<Option<Vec<[u8; 36]>>, String>;
+    /// args as prefix): 36-byte out points, at most `MAX_QUERY_RESULTS`. `Ok(None)` = `script` is malformed.
+    fn query(
+        &self,
+        script: &[u8],
+        script_type: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<[u8; 36]>>, ChainError>;
 }
 
 impl HostState {
@@ -91,7 +130,21 @@ impl HostState {
             store: None,
             signer: None,
             chain: None,
+            deadline: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            node_unavailable: false,
+            storage_writes: 0,
         }
+    }
+
+    /// Whether the run must end now: its wall time is over, or it was stopped from outside.
+    fn must_stop(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = stop;
+        self
     }
 
     pub fn with_store(mut self, store: Store) -> Self {
@@ -140,16 +193,52 @@ fn write_partial<Mac: SupportMachine>(
         .memory_mut()
         .load64(&Mac::REG::from_u64(len_ptr))?
         .to_u64();
+    let start = offset.min(data.len() as u64) as usize;
+    let n = usize::try_from(cap)
+        .unwrap_or(usize::MAX)
+        .min(data.len() - start);
+    m.add_cycles(data_cycles(n))?;
+    copy_partial(m, data, addr, len_ptr, offset)
+}
+
+/// As `write_partial`, for data that is already charged with its full size.
+fn copy_partial<Mac: SupportMachine>(
+    m: &mut Mac,
+    data: &[u8],
+    addr: u64,
+    len_ptr: u64,
+    offset: u64,
+) -> Result<u64, Error> {
+    let cap = m
+        .memory_mut()
+        .load64(&Mac::REG::from_u64(len_ptr))?
+        .to_u64();
     let full = data.len() as u64;
     let start = offset.min(full) as usize;
-    let n = (cap as usize).min(data.len() - start);
-    m.add_cycles(data_cycles(n))?;
+    let n = usize::try_from(cap)
+        .unwrap_or(usize::MAX)
+        .min(data.len() - start);
     if n > 0 {
         m.memory_mut().store_bytes(addr, &data[start..start + n])?;
     }
     m.memory_mut()
         .store64(&Mac::REG::from_u64(len_ptr), &Mac::REG::from_u64(full))?;
     Ok(SUCCESS)
+}
+
+/// Charges `bytes` of host work.
+fn charge<Mac: SupportMachine>(m: &mut Mac, bytes: u64) -> Result<(), Error> {
+    m.add_cycles(bytes.div_ceil(4))
+}
+
+/// Charges a storage write and counts it; false when the run has no writes left.
+fn charge_write<Mac: SupportMachine>(m: &mut Mac, writes: &mut u32) -> Result<bool, Error> {
+    if *writes >= MAX_STORAGE_WRITES {
+        return Ok(false);
+    }
+    *writes += 1;
+    m.add_cycles(STORAGE_WRITE_CYCLES)?;
+    Ok(true)
 }
 
 fn storage_error(e: String) -> Error {
@@ -213,6 +302,9 @@ impl<Mac: SupportMachine> Syscalls<Mac> for Host {
         let ret = {
             let state = self.state.clone();
             let mut st = state.lock().unwrap();
+            if st.must_stop() {
+                return Err(Error::Pause);
+            }
             self.dispatch(m, &mut st, n, [a0, a1, a2, a3, a4, a5])?
         };
         m.set_register(A0, Mac::REG::from_u64(ret));
@@ -261,14 +353,17 @@ impl Host {
             // load_witness(addr, len, offset, index, source)
             2074 => match witness_at(&st.vtx, a3, a4) {
                 Ok(i) => {
-                    let d = st.vtx.witnesses[i].clone();
-                    write_partial(m, &d, a0, a1, a2)?
+                    write_partial(m, &st.vtx.witnesses[i], a0, a1, a2)?
                 }
                 Err(code) => code,
             },
             // load_cell_by_field(addr, len, offset, index, source, field)
             2081 => match cell_at(&st.vtx, a3, a4) {
                 Lookup::Cell(c) => {
+                    // The first load of a data hash pays for hashing the whole data.
+                    if a5 == 1 && c.hash.get().is_none() {
+                        charge(m, c.data.len() as u64)?;
+                    }
                     let d: Option<Vec<u8>> = match a5 {
                         0 => Some(c.capacity.to_le_bytes().to_vec()),
                         1 => Some(c.data_hash().to_vec()),
@@ -341,8 +436,7 @@ impl Host {
             }
             // job_payload(addr, len_ptr, offset)
             7001 => {
-                let d = st.vtx.witnesses[0].clone();
-                write_partial(m, &d, a0, a1, a2)?;
+                write_partial(m, &st.vtx.witnesses[0], a0, a1, a2)?;
                 SVC_OK
             }
             // block_info(addr): tip number, packed epoch, median time (ms), u64 LE each
@@ -377,9 +471,11 @@ impl Host {
                 let Some(key) = read_key(m, a0, a1)? else {
                     return Ok(SVC_INVALID_ARGUMENT);
                 };
+                // The whole value is read and decrypted, however much is copied.
+                charge(m, store.value_len(&key))?;
                 match store.get(&key).map_err(storage_error)? {
                     Some(v) => {
-                        write_partial(m, &v, a2, a3, a4)?;
+                        copy_partial(m, &v, a2, a3, a4)?;
                         SVC_OK
                     }
                     None => SVC_MISSING,
@@ -394,12 +490,21 @@ impl Host {
                     return Ok(SVC_TOO_LARGE);
                 }
                 let key = read_mem(m, a0, a1)?;
+                if key.is_empty() {
+                    return Ok(SVC_INVALID_ARGUMENT);
+                }
+                if !charge_write(m, &mut st.storage_writes)? {
+                    return Ok(SVC_QUOTA_EXCEEDED);
+                }
+                // The old value and the rules file are read too.
+                charge(m, store.value_len(&key).saturating_add(store.rules_len()))?;
                 let val = read_mem(m, a2, a3)?;
                 match store.put(&key, &val).map_err(storage_error)? {
                     Put::Ok => SVC_OK,
                     Put::QuotaExceeded => SVC_QUOTA_EXCEEDED,
                     Put::TooLarge => SVC_TOO_LARGE,
                     Put::InvalidArgument => SVC_INVALID_ARGUMENT,
+                    Put::Consumed => SVC_CONSUMED,
                 }
             }
             // kv_delete(key, key_len)
@@ -410,9 +515,15 @@ impl Host {
                 let Some(key) = read_key(m, a0, a1)? else {
                     return Ok(SVC_INVALID_ARGUMENT);
                 };
+                if !charge_write(m, &mut st.storage_writes)? {
+                    return Ok(SVC_QUOTA_EXCEEDED);
+                }
                 let found = if n == 7012 {
+                    charge(m, store.rules_len())?;
                     store.delete(&key)
                 } else {
+                    // The whole value is read and written again.
+                    charge(m, store.value_len(&key).saturating_mul(2))?;
                     store.mark_secret(&key)
                 };
                 if found.map_err(storage_error)? {
@@ -430,6 +541,10 @@ impl Host {
                     return Ok(SVC_INVALID_ARGUMENT);
                 };
                 let op: [u8; 36] = read_mem(m, a2, 36)?.try_into().expect("36 bytes");
+                if !charge_write(m, &mut st.storage_writes)? {
+                    return Ok(SVC_QUOTA_EXCEEDED);
+                }
+                charge(m, store.rules_len())?;
                 match store.delete_on_consume(&key, &op).map_err(storage_error)? {
                     Put::Ok => SVC_OK,
                     Put::QuotaExceeded => SVC_QUOTA_EXCEEDED,
@@ -482,9 +597,14 @@ impl Host {
                 };
                 m.add_cycles(NODE_CALL_CYCLES)?;
                 let key = read_mem(m, a1, key_len)?;
-                match chain.read(a0, &key).map_err(chain_error)? {
+                let answer = chain.read(a0, &key, st.deadline);
+                st.node_unavailable |= matches!(answer, Err(ChainError::Unavailable(_)));
+                match answer.map_err(chain_error)? {
+                    Some(d) if d.len() > MAX_CHAIN_READ_BYTES => SVC_TOO_LARGE,
                     Some(d) => {
-                        write_partial(m, &d, a2, a3, a4)?;
+                        // The size is only known now: the whole object is charged, however much is copied.
+                        charge(m, d.len() as u64)?;
+                        copy_partial(m, &d, a2, a3, a4)?;
                         SVC_OK
                     }
                     None => SVC_MISSING,
@@ -500,7 +620,9 @@ impl Host {
                 }
                 m.add_cycles(NODE_CALL_CYCLES)?;
                 let script = read_mem(m, a0, a1)?;
-                match chain.query(&script, a2).map_err(chain_error)? {
+                let answer = chain.query(&script, a2, st.deadline);
+                st.node_unavailable |= matches!(answer, Err(ChainError::Unavailable(_)));
+                match answer.map_err(chain_error)? {
                     Some(ops) => {
                         write_partial(m, &out_point_vec(&ops), a3, a4, a5)?;
                         SVC_OK
@@ -514,8 +636,11 @@ impl Host {
     }
 }
 
-fn chain_error(e: String) -> Error {
-    Error::External(format!("csr:chain: {e}"))
+fn chain_error(e: ChainError) -> Error {
+    match e {
+        ChainError::Deadline => Error::Pause,
+        ChainError::Unavailable(e) | ChainError::Failed(e) => Error::External(format!("csr:chain: {}", crate::presign::printable(&e))),
+    }
 }
 
 /// Molecule `OutPointVec` (fixvec: item count u32 LE, then 36-byte items).
@@ -685,5 +810,119 @@ mod tests {
         assert_eq!(v.len(), 4 + 72);
         assert_eq!(&v[..4], &2u32.to_le_bytes());
         assert_eq!(v[4 + 36], 2);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use ckb_vm::machine::{DefaultCoreMachine, VERSION2};
+    use ckb_vm::memory::sparse::SparseMemory;
+    use ckb_vm::{CoreMachine, ISA_B, ISA_IMC, ISA_MOP};
+
+    type Core = DefaultCoreMachine<u64, SparseMemory<u64>>;
+
+    /// Makes a call with "k" at 0x1000 and zeros elsewhere; returns the result and the cycles.
+    fn call(h: &mut Host, n: u64, args: [u64; 6], max_cycles: u64) -> (Result<u64, Error>, u64) {
+        let mut m = Core::new(ISA_IMC | ISA_B | ISA_MOP, VERSION2, max_cycles);
+        m.memory_mut().store_bytes(0x1000, b"k").unwrap();
+        m.set_register(A7, n);
+        for (r, v) in [A0, A1, A2, A3, A4, A5].into_iter().zip(args) {
+            m.set_register(r, v);
+        }
+        let r = h.ecall(&mut m).map(|_| m.registers()[A0]);
+        (r, m.cycles())
+    }
+
+    fn host(state: HostState) -> Host {
+        Host { state: Arc::new(Mutex::new(state)) }
+    }
+
+    #[test]
+    fn audit_p1_9_kv_get_charged_full_size() {
+        const MIB: u64 = 1024 * 1024;
+        let tmp = crate::test_tmp();
+        let store = || Store::new(tmp.path(), &"aa".repeat(32), [7; 32], 2, 10);
+        store().put(b"k", &vec![0; MIB as usize]).unwrap();
+        assert_eq!(store().value_len(b"k"), MIB);
+        assert_eq!(store().value_len(b"missing"), 0);
+        let vtx = VirtualTx::new(vec![], vec![], vec![], vec![]);
+        let mut h = host(HostState::new(vtx, [0; 3]).with_store(store()));
+
+        // A buffer of length 0 (`*len_ptr` = 0): the whole value is charged.
+        let get = [0x1000, 1, 0x3000, 0x2000, 0, 0];
+        let full = SYSCALL_CYCLES + 1 + MIB / 4;
+        let (r, cycles) = call(&mut h, 7010, get, u64::MAX);
+        assert_eq!((r.unwrap(), cycles), (SVC_OK, full));
+        // It is charged before the read: without the cycles, even an unreadable entry is not opened.
+        for e in std::fs::read_dir(tmp.path().join("aa".repeat(32))).unwrap().flatten() {
+            std::fs::write(e.path(), vec![0u8; MIB as usize]).unwrap();
+        }
+        let (r, _) = call(&mut h, 7010, get, full / 2);
+        assert!(matches!(r, Err(Error::CyclesExceeded)), "{r:?}");
+        let (r, _) = call(&mut h, 7010, get, u64::MAX);
+        assert!(matches!(r, Err(Error::External(_))), "{r:?}");
+
+        // Writes have a fixed cost and a limit per run.
+        let put = [0x1000, 1, 0x1000, 1, 0, 0];
+        let tmp = crate::test_tmp();
+        let store = Store::new(tmp.path(), &"bb".repeat(32), [7; 32], 2, 10);
+        let vtx = VirtualTx::new(vec![], vec![], vec![], vec![]);
+        let mut h = host(HostState::new(vtx, [0; 3]).with_store(store));
+        for _ in 0..MAX_STORAGE_WRITES {
+            let (r, cycles) = call(&mut h, 7011, put, u64::MAX);
+            assert_eq!(r.unwrap(), SVC_OK);
+            assert!(cycles >= SYSCALL_CYCLES + STORAGE_WRITE_CYCLES, "{cycles}");
+        }
+        for (n, args) in [(7011, put), (7012, get), (7013, get), (7014, get)] {
+            assert_eq!(call(&mut h, n, args, u64::MAX).0.unwrap(), SVC_QUOTA_EXCEEDED, "{n}");
+        }
+        // Reading is still possible, and nothing was deleted.
+        assert_eq!(call(&mut h, 7010, get, u64::MAX).0.unwrap(), SVC_OK);
+    }
+
+    #[test]
+    fn audit_p1_9_data_hash_charged_full_size() {
+        let program = vec![0u8; 500_000];
+        let vtx = VirtualTx::new(program.clone(), vec![], vec![], vec![]);
+        let mut h = host(HostState::new(vtx, [0; 3]));
+        // The data hash of the program, into a buffer of length 0.
+        let load = [0x3000, 0x2000, 0, 0, SRC_CELL_DEP, 1];
+        let full = SYSCALL_CYCLES + 500_000 / 4;
+        // Charged before the work: without the cycles nothing is hashed.
+        let (r, _) = call(&mut h, 2081, load, full - 1);
+        assert!(matches!(r, Err(Error::CyclesExceeded)), "{r:?}");
+        assert!(h.state.lock().unwrap().vtx.cell_deps[0].hash.get().is_none());
+        let (r, cycles) = call(&mut h, 2081, load, u64::MAX);
+        assert_eq!((r.unwrap(), cycles), (SUCCESS, full));
+        // Computed once per cell, then reused.
+        let known = h.state.lock().unwrap().vtx.cell_deps[0].hash.get().copied();
+        assert_eq!(known, Some(super::super::vtx::ckb_hash(&program)));
+        let (r, cycles) = call(&mut h, 2081, load, u64::MAX);
+        assert_eq!((r.unwrap(), cycles), (SUCCESS, SYSCALL_CYCLES));
+
+        // `chain_read`: the whole object is charged, and its size is limited.
+        struct Node(usize);
+        impl ChainAccess for Node {
+            fn read(&self, _: u64, _: &[u8], _: Option<Instant>) -> Result<Option<Vec<u8>>, ChainError> {
+                Ok(Some(vec![0; self.0]))
+            }
+            fn query(
+                &self,
+                _: &[u8],
+                _: u64,
+                _: Option<Instant>,
+            ) -> Result<Option<Vec<[u8; 36]>>, ChainError> {
+                Ok(None)
+            }
+        }
+        let max = MAX_CHAIN_READ_BYTES;
+        for (size, code, cost) in [(max, SVC_OK, max as u64 / 4), (max + 1, SVC_TOO_LARGE, 0)] {
+            let vtx = VirtualTx::new(vec![], vec![], vec![], vec![]);
+            let mut h = host(HostState::new(vtx, [0; 3]).with_chain(Box::new(Node(size))));
+            let (r, cycles) = call(&mut h, 7003, [1, 0x1000, 0x3000, 0x2000, 0, 0], u64::MAX);
+            assert_eq!(r.unwrap(), code);
+            assert_eq!(cycles, SYSCALL_CYCLES + NODE_CALL_CYCLES + 9 + cost);
+        }
     }
 }

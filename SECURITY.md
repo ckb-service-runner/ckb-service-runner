@@ -25,5 +25,6 @@ Still pre-alpha. Mainnet runs as a node dashboard only, and the Service Runtime 
 findings are closed. Do not run on mainnet with value at stake. What CSR reads, sends and which privileges it has:
 [docs/security-model.md](docs/security-model.md).
 
-Security review of v0.7.0 (summary, fix status, what operators should do until 0.7.1):
-[docs/security-review.md](docs/security-review.md).
+Security review of v0.7.0 (summary, fix status, what operators should do): [docs/security-review.md](docs/security-review.md);
+detailed report of the findings fixed in 0.7.1: [docs/security-review-2026-12.md](docs/security-review-2026-12.md);
+what the security tests cover and how to run them: [docs/security-testing.md](docs/security-testing.md).

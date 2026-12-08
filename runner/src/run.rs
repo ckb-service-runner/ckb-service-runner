@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::db::{Db, Sample};
 use crate::identity::{ConfiguredP2pKey, Identity};
-use crate::node::{self, rpc::RpcClient, Polled};
+use crate::node::{self, Polled};
 use crate::resources::Monitor;
 use crate::{logs, ping, web};
 use std::path::{Path, PathBuf};
@@ -94,45 +94,77 @@ pub fn write_marker(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Whether the keeper waits for a pending sweep or attestation refresh. After `SWEEP_PENDING_AFTER_BLOCKS`
+/// blocks it no longer does: the transaction is still followed, and the journal keeps its cells reserved.
+fn holds_jobs(db: &Db, tip: Option<u64>) -> bool {
+    use crate::journal::{REFRESH, SWEEP};
+    [SWEEP, REFRESH].iter().any(|kind| {
+        let entry = db.journal_pending(kind).and_then(|tx| match tx {
+            Some(tx) => db.journal_entry(&tx),
+            None => Ok(None),
+        });
+        match entry {
+            Ok(Some(e)) => !tip.is_some_and(|t| crate::keeper::sweep_given_up(e.sent_block, t)),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    })
+}
+
+/// Why new runs must not start now: the R2 state and the resources; no resource data is a hold.
+pub fn run_hold(state: &AppState, cfg: &Config, r2: crate::node::r2::R2State) -> Option<String> {
+    match state.resources.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(r) => crate::resources::hold_reason(&cfg.limits, r, r2),
+        None => Some("no resource data yet".to_string()),
+    }
+}
+
+/// Follows the transactions in the wallet journal at every new block, on every network and also while the
+/// runtime is off.
+#[derive(Default)]
+struct Follower {
+    tip: Option<u64>,
+}
+
+impl Follower {
+    async fn step(&mut self, state: &AppState, cfg: &Config) {
+        if !state.db.journal_active().unwrap_or(false) {
+            return;
+        }
+        let follow = async {
+            let chain = crate::chain::Chain::connect_wallet(cfg, &state.service_pubkey).await?;
+            let tip = chain.tip_number().await?;
+            if self.tip == Some(tip) {
+                return Ok(());
+            }
+            let r2 = state.r2_state();
+            let follow = crate::journal::Follow {
+                tip,
+                confirmations: cfg.runtime.confirmations,
+                synced: r2 == crate::node::r2::R2State::Synced,
+                resend: true,
+            };
+            crate::journal::follow(&state.db, &chain, follow).await?;
+            self.tip = Some(tip);
+            Ok::<_, String>(())
+        };
+        if let Err(e) = follow.await {
+            tracing::debug!("cannot follow the wallet transactions: {e}");
+        }
+    }
+}
+
 /// The automatic sweep of the runner wallet (`payout.sweep_*`).
 #[derive(Default)]
 struct Sweeper {
     /// When the last sweep check ran (the first one runs as soon as the node is reachable).
     checked: Option<Instant>,
-    /// The sweep transaction not committed yet.
-    pending: Option<String>,
-    /// The block at which the pending sweep was sent.
-    sent_block: u64,
     warned: bool,
     /// The "no sweep address" warning was checked for this start.
     sweep_warned: bool,
 }
 
-const SWEEP_KEY: &str = "sweep_pending";
-
 impl Sweeper {
-    /// Loads a sweep that was pending when the runner stopped (`"<hash>:<block>"`).
-    fn load(db: &Db) -> Sweeper {
-        let mut s = Sweeper::default();
-        if let Ok(Some(v)) = db.get_setting(SWEEP_KEY) {
-            if let Some((h, b)) = v.rsplit_once(':') {
-                if let Ok(b) = b.parse::<u64>() {
-                    s.pending = Some(h.to_string());
-                    s.sent_block = b;
-                }
-            }
-        }
-        s
-    }
-
-    /// Ends the pending sweep (committed, failed or given up).
-    fn clear(&mut self, db: &Db) {
-        self.pending = None;
-        if let Err(e) = db.put_setting(SWEEP_KEY, "") {
-            tracing::warn!("cannot clear the pending sweep: {e}");
-        }
-    }
-
     async fn step(&mut self, state: &Arc<AppState>, cfg: &Config) {
         let due = self
             .checked
@@ -154,11 +186,11 @@ impl Sweeper {
                 }
             }
         }
-        if self.pending.is_none() && (!due || cfg.payout.sweep_address().is_none()) {
+        if !due || cfg.payout.sweep_address().is_none() {
             return;
         }
         let chain = match crate::chain::Chain::connect_wallet(cfg, &state.service_pubkey).await {
-            Ok(c) => c.with_service_key(state.service_key),
+            Ok(c) => c.with_service_key(state.service_key).with_db(state.db.clone()),
             Err(e) => {
                 if !self.warned {
                     tracing::warn!("runner wallet sweep unavailable: {e}");
@@ -167,104 +199,21 @@ impl Sweeper {
                 return;
             }
         };
-        if let Some(tx) = self.pending.clone() {
-            let tip = chain.tip_info().await.ok().map(|t| t.number);
-            match chain.tx_status(&tx).await {
-                Ok((s, _)) if s == "committed" => {
-                    tracing::info!("runner wallet: sweep {tx} committed");
-                    self.clear(&state.db);
-                }
-                Ok((s, _)) if s == "pending" || s == "proposed" => {
-                    if tip.is_some_and(|t| crate::keeper::sweep_given_up(self.sent_block, t)) {
-                        tracing::warn!("runner wallet: sweep {tx} is still {s}, giving it up");
-                        self.clear(&state.db);
-                    } else {
-                        return;
-                    }
-                }
-                Ok((s, _)) => {
-                    tracing::warn!("runner wallet: sweep {tx} was not committed ({s})");
-                    self.clear(&state.db);
-                }
-                Err(_) => {
-                    if tip.is_some_and(|t| crate::keeper::sweep_given_up(self.sent_block, t)) {
-                        tracing::warn!("runner wallet: sweep {tx} cannot be followed, giving it up");
-                        self.clear(&state.db);
-                    } else {
-                        return;
-                    }
-                }
-            }
-        }
-        if !due {
-            return;
-        }
-        // One runner transaction at a time: not while keeper transactions are pending.
-        let busy = state
-            .db
-            .runs_in(&[crate::keeper::SUBMITTING])
-            .map(|r| !r.is_empty())
-            .unwrap_or(true);
-        if busy {
-            return;
-        }
         self.checked = Some(Instant::now());
+        // Like the renewal, only on a synced node (R2 checks the chain and the tip), never on what a stand-in on
+        // the RPC port says.
+        if state.r2_state() != crate::node::r2::R2State::Synced {
+            return;
+        }
         let _wallet = state.wallet_tx.lock().await;
-        match crate::wallet::sweep(&chain, cfg, &state.net_dir).await {
-            Ok(v) if v["swept"] == true => {
-                self.pending = v["tx_hash"].as_str().map(str::to_string);
-                if let Some(h) = &self.pending {
-                    self.sent_block = chain.tip_info().await.map(|t| t.number).unwrap_or(0);
-                    let value = format!("{h}:{}", self.sent_block);
-                    if let Err(e) = state.db.put_setting(SWEEP_KEY, &value) {
-                        tracing::warn!("cannot store the pending sweep: {e}");
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("runner wallet sweep failed: {e}"),
+        // One runner transaction at a time: not while keeper transactions, a sweep or a refresh are pending.
+        if crate::wallet::busy_reason(&state.db).is_some() {
+            return;
+        }
+        if let Err(e) = crate::wallet::sweep(&chain, cfg).await {
+            tracing::warn!("runner wallet sweep failed: {e}");
         }
     }
-}
-
-/// One check of the `delete_on_consume` rules: consumed out points (`chain::cell_consumed`) are applied;
-/// live cells, cells of unknown transactions, RPC errors and missing methods keep the rules.
-async fn watch_consumed(client: &RpcClient, root: &Path, key: &[u8; 32]) -> Result<(), String> {
-    let ops = crate::storage::rule_outpoints(root, key)?;
-    if ops.is_empty() {
-        return Ok(());
-    }
-    let mut answers = std::collections::HashMap::new();
-    for op in ops {
-        let tx_hash = format!("0x{}", hex::encode(&op[..32]));
-        let index = u32::from_le_bytes(op[32..].try_into().unwrap());
-        let answer = match crate::chain::cell_consumed(client, &tx_hash, index).await {
-            Ok(consumed) => Ok(!consumed),
-            Err(_) => Err("get_live_cell failed".to_string()),
-        };
-        answers.insert(op, answer);
-    }
-    let mut log = Vec::new();
-    let res = crate::storage::apply_consumed(
-        root,
-        key,
-        &mut |o: &[u8; 36]| answers.get(o).cloned().unwrap_or(Ok(true)),
-        &mut log,
-    );
-    if !log.is_empty() {
-        for line in String::from_utf8_lossy(&log).lines() {
-            tracing::info!("{line}");
-        }
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("deletions.log"))
-        {
-            let _ = f.write_all(&log);
-        }
-    }
-    res.map(|_| ())
 }
 
 /// The background renewal: every 30 minutes, two days before the expiry.
@@ -275,14 +224,13 @@ struct Renewer {
 
 impl Renewer {
     async fn step(&mut self, state: &AppState, cfg: &Config) {
-        crate::renew::follow_pending(state, cfg).await;
         let every = period(RENEW_INTERVAL);
         if self.checked.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         // Auto renew is its own setting (on by default), independent of the service runtime; the
         // node must be synced for the refresh transaction.
-        let r2 = state.node.read().unwrap().report.state;
+        let r2 = state.r2_state();
         if !cfg.registry.auto_renew
             || r2 != crate::node::r2::R2State::Synced
             || crate::wallet::busy_reason(&state.db).is_some()
@@ -290,7 +238,7 @@ impl Renewer {
             return;
         }
         let chain = match crate::chain::Chain::connect(cfg, &state.service_pubkey).await {
-            Ok(c) => c.with_service_key(state.service_key),
+            Ok(c) => c.with_service_key(state.service_key).with_db(state.db.clone()),
             Err(_) => return,
         };
         let due = match chain.renewal_state().await {
@@ -307,7 +255,12 @@ impl Renewer {
             return;
         }
         let _wallet = state.wallet_tx.lock().await;
-        match crate::renew::renew(&chain, cfg, &state.service_key, &state.service_pubkey, &state.db).await {
+        // Checked again: a transaction may have been sent before the lock was free.
+        if crate::wallet::busy_reason(&state.db).is_some() {
+            self.checked = None;
+            return;
+        }
+        match crate::renew::renew(&chain, cfg, &state.service_key, &state.service_pubkey).await {
             Ok(v) => {
                 let _ = state.db.put_setting(crate::renew::RENEWAL_ERROR, "");
                 tracing::info!(
@@ -341,8 +294,9 @@ pub async fn run(
     }
 
     // First contact with the node happens before anything is written to disk.
-    let client = RpcClient::new(&cfg.node.rpc_url);
-    let first = node::poll(&client, &cfg.network).await;
+    // The one node client of this run: its URL and network stay as they are until a restart.
+    let client = Arc::new(node::NodeClient::new(&cfg.node.rpc_url, &cfg.network));
+    let first = client.poll().await;
     let mut contacted = node::first_contact(&first.snap, &cfg.network)?;
 
     std::fs::create_dir_all(&net_dir)
@@ -352,8 +306,9 @@ pub async fn run(
     }
     let set_log_level = logs::init(&net_dir.join("logs").join("csr.log"), &cfg.logging.level)?;
     let identity = Identity::load_or_create(&net_dir)?;
-    // Read now only for its peer ID; the key is read again (and erased) for each proof. Never logged.
-    let p2p_key = ConfiguredP2pKey::load(&cfg.node.p2p_key_file);
+    // Read now (for its peer ID) only when `ranking.join` is on, i.e. when proofs are due; the key is read again
+    // (and erased) for each proof. Never logged.
+    let p2p_key = ConfiguredP2pKey::load_if(&cfg.node.p2p_key_file, cfg.ranking.join);
     let identity_status = p2p_key.status(first.snap.node_id.as_deref());
     let db = Db::open(&net_dir.join("csr.db"))?;
     let monitor = Arc::new(Monitor::new(data_root.clone()));
@@ -374,6 +329,7 @@ pub async fn run(
         set_log_level,
         peer_id: RwLock::new(first.snap.node_id.clone()),
         node: RwLock::new(first),
+        node_client: client.clone(),
         resources: RwLock::new(Some(monitor.sample())),
         last_check_ok_at: AtomicI64::new(0),
         clock_skew_at: AtomicI64::new(0),
@@ -390,7 +346,11 @@ pub async fn run(
         identity_proofs: Default::default(),
         net_rpc_missing: Default::default(),
         catalog_busy: Default::default(),
+        bound_addr: Default::default(),
     });
+    if let Ok(a) = listener.local_addr() {
+        let _ = state.bound_addr.set(a);
+    }
     tracing::info!(
         "csr {} started on {} ({}), service key {}",
         env!("CARGO_PKG_VERSION"),
@@ -402,6 +362,7 @@ pub async fn run(
         "off" => tracing::info!(
             "node identity: off (node.p2p_key_file not set; monitors will not rank the node once they require the proof)"
         ),
+        "not_read" => tracing::info!("node identity: key file not read (ranking.join is off)"),
         "proven" | "unknown" => tracing::info!(
             "node identity: P2P key loaded ({})",
             identity_status.state
@@ -419,10 +380,14 @@ pub async fn run(
         );
     }
 
-    // Storage format version 2: convert old entries before anything reads or deletes them.
+    // Before anything reads or deletes entries: remove leftover temporary files, count the used space, and
+    // convert old entries to storage format version 2.
     {
         let root = crate::service::storage_root(&state.config.read().unwrap(), &data_root);
         let key = state.storage_key;
+        for e in crate::storage::start(&root) {
+            tracing::warn!("storage: {e}");
+        }
         let n = crate::storage::migrate_v1(&root, &key)
             .map_err(|e| format!("storage migration failed: {e}"))?;
         tracing::info!("storage: migrated {n} version 1 entries");
@@ -438,7 +403,8 @@ pub async fn run(
     {
         let state = state.clone();
         let mut stop = stop_rx.clone();
-        let network = state.config.read().unwrap().network.clone();
+        let client = state.node_client.clone();
+        let network = client.network().to_string();
         let h = tasks.spawn(async move {
             let p = period(R2_INTERVAL);
             let mut tick = interval_at(TokioInstant::now() + p, p);
@@ -448,7 +414,7 @@ pub async fn run(
                     _ = tick.tick() => {},
                     _ = stop.changed() => return,
                 }
-                let polled: Polled = node::poll(&client, &network).await;
+                let polled: Polled = client.poll().await;
                 if !contacted {
                     match node::first_contact(&polled.snap, &network) {
                         Ok(c) => contacted = c,
@@ -470,7 +436,9 @@ pub async fn run(
                         polled.report.reasons
                     );
                 }
-                *state.node.write().unwrap() = polled;
+                if !state.set_polled(polled) {
+                    tracing::warn!("a node result of another client was refused");
+                }
             }
         });
         names.insert(h.id(), "R2 guard");
@@ -537,7 +505,8 @@ pub async fn run(
             let mut keeper: Option<crate::keeper::Keeper> = None;
             let mut last_tip = None;
             let mut warned = false;
-            let mut sweeper = Sweeper::load(&state.db);
+            let mut follower = Follower::default();
+            let mut sweeper = Sweeper::default();
             let mut last_prune: Option<Instant> = None;
             let mut renewer = Renewer::default();
             loop {
@@ -551,26 +520,31 @@ pub async fn run(
                         Ok(n) => tracing::debug!("pruned {n} old job run(s)"),
                         Err(e) => tracing::warn!("cannot prune old job runs: {e}"),
                     }
+                    if let Err(e) = state.db.prune_journal(now()) {
+                        tracing::warn!("cannot prune the wallet journal: {e}");
+                    }
                 }
                 let cfg = state.config.read().unwrap().clone();
+                follower.step(&state, &cfg).await;
                 sweeper.step(&state, &cfg).await;
                 renewer.step(&state, &cfg).await;
                 // Never start keeper transactions while a sweep is pending: both spend the wallet.
                 // Submitted transactions are still followed.
                 // The same holds for a pending attestation refresh.
-                if sweeper.pending.is_some() || crate::wallet::refresh_pending(&state.db) {
+                let tip = state.node.read().unwrap().report.tip;
+                if holds_jobs(&state.db, tip) {
                     if let Some(k) = keeper.as_mut() {
-                        if let Err(e) = k.follow(&state).await {
+                        if let Err(e) = k.follow(&state, &cfg).await {
                             tracing::warn!("job tracking: {e}");
                         }
                     }
                     continue;
                 }
-                let r2 = state.node.read().unwrap().report.state;
-                let (rt, reason) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
+                let r2 = state.r2_state();
+                let (rt, _) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
                 let submitting = state
                     .db
-                    .runs_in(&[crate::keeper::SUBMITTING])
+                    .runs_in(&[crate::keeper::SUBMITTING, crate::keeper::COMMITTED])
                     .map(|r| !r.is_empty())
                     .unwrap_or(false);
                 // Off / mainnet-gated: nothing runs; only transactions already submitted are followed.
@@ -581,7 +555,7 @@ pub async fn run(
                     match crate::chain::Chain::connect(&cfg, &state.service_pubkey).await {
                         Ok(c) => {
                             keeper = Some(crate::keeper::Keeper::new(
-                                c.with_service_key(state.service_key),
+                                c.with_service_key(state.service_key).with_db(state.db.clone()),
                             ))
                         }
                         Err(e) => {
@@ -604,15 +578,20 @@ pub async fn run(
                 if last_tip == Some(chain_tip) {
                     continue;
                 }
-                let hold = if rt == "on" {
-                    let res = state.resources.read().unwrap().clone();
-                    res.and_then(|r| crate::resources::hold_reason(&cfg.limits, &r, r2))
-                } else {
-                    reason
-                };
                 // Errors are retried at the next block.
                 last_tip = Some(chain_tip);
                 let _wallet = state.wallet_tx.lock().await;
+                // Read again after the wallet lock: the lock can be held for a long time.
+                let (r2, rt, reason) = {
+                    let r2 = state.r2_state();
+                    let (rt, reason) = crate::app::runtime_state(cfg.runtime.enabled, &cfg.network, r2);
+                    (r2, rt, reason)
+                };
+                let hold = if rt == "on" {
+                    run_hold(&state, &cfg, r2)
+                } else {
+                    reason
+                };
                 match k
                     .tick(&state, &cfg, rt != "off" && rt != "inactive", hold)
                     .await
@@ -680,8 +659,8 @@ pub async fn run(
         names.insert(h.id(), "catalog scan");
     }
 
-    // Consumed-cell watch: on every new block check the out points of all delete_on_consume rules
-    // (all services, also disabled ones, independent of the runtime) and apply the consumed ones.
+    // Consumed-cell watch: on every new block check out points of the delete_on_consume rules (all services,
+    // also disabled ones, independent of the runtime) and apply those whose spend is final.
     {
         let state = state.clone();
         let mut stop = stop_rx.clone();
@@ -690,13 +669,14 @@ pub async fn run(
             let mut tick = interval_at(TokioInstant::now() + Duration::from_millis(750), p);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut last_tip: Option<u64> = None;
+            let mut rules = crate::consumed::RuleWatch::new();
             loop {
                 tokio::select! {
                     _ = tick.tick() => {},
                     _ = stop.changed() => return,
                 }
                 let cfg = state.config.read().unwrap().clone();
-                let client = RpcClient::new(&cfg.node.rpc_url);
+                let client = state.node_client.rpc().clone();
                 let tip = match client.call("get_tip_block_number", serde_json::json!([])).await {
                     Ok(v) => match node::rpc::hex_u64(&v) {
                         Some(t) => t,
@@ -708,8 +688,7 @@ pub async fn run(
                     continue;
                 }
                 last_tip = Some(tip);
-                let root = state.net_dir.join(&cfg.storage.path);
-                if let Err(e) = watch_consumed(&client, &root, &state.storage_key).await {
+                if let Err(e) = rules.round(&state, &cfg, &client).await {
                     tracing::warn!("delete_on_consume check failed: {e}");
                 }
             }
@@ -718,16 +697,26 @@ pub async fn run(
     }
 
     let app = web::router(state.clone());
+    let dash_proxies: Vec<std::net::IpAddr> = state
+        .config
+        .read()
+        .unwrap()
+        .dashboard
+        .trusted_proxies
+        .iter()
+        .filter_map(|p| p.parse().ok())
+        .collect();
     let mut srv_stop = stop_rx.clone();
     let h = tasks.spawn(async move {
-        if let Err(e) = axum::serve(
+        if let Err(e) = crate::server::serve_with_limits(
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-            .with_graceful_shutdown(async move {
+            app,
+            crate::server::ServerLimits::dashboard().with_proxies(dash_proxies),
+            async move {
                 let _ = srv_stop.changed().await;
-            })
-            .await
+            },
+        )
+        .await
         {
             tracing::error!("dashboard server failed: {e}");
         }
@@ -749,20 +738,22 @@ pub async fn run(
                 .await
                 .map_err(|e| format!("cannot listen on {pbind}: {e}"))?;
             tracing::info!("ping responder listening on {pbind}");
-            let app = ping::inbound::router(ping::inbound::Responder::new(state.clone()))
-                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let responder = ping::inbound::Responder::new(state.clone());
+            let limits = crate::server::ServerLimits::ping(responder.trusted());
+            let app = ping::inbound::router(responder);
             let mut st = stop_rx.clone();
             let h = tasks.spawn(async move {
-                let _ = axum::serve(l, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = st.changed().await;
-                    })
-                    .await;
+                let _ = crate::server::serve_with_limits(l, app, limits, async move {
+                    let _ = st.changed().await;
+                })
+                .await;
             });
             names.insert(h.id(), "ping responder");
         }
     }
 
+    let h = tasks.spawn(web::watch_password(state.clone(), stop_rx.clone()));
+    names.insert(h.id(), "password watch");
     let h = tasks.spawn(ping::outbound::run(state.clone(), stop_rx.clone()));
     names.insert(h.id(), "outbound check-in");
     let h = tasks.spawn(ping::outbound::identity_loop(state.clone(), stop_rx.clone()));
@@ -798,6 +789,14 @@ pub async fn run(
         while tasks.join_next().await.is_some() {}
     })
     .await;
+    if result.is_ok() {
+        // A requested stop: end the keeper (its drop stops the sandbox), then do not count the runs it
+        // interrupted. After a crash or an error they stay counted.
+        let _ = tokio::time::timeout(Duration::from_secs(1), tasks.shutdown()).await;
+        if let Err(e) = state.db.end_all_run_starts() {
+            tracing::warn!("cannot update the interrupted job runs: {e}");
+        }
+    }
     result
 }
 
@@ -807,25 +806,97 @@ mod tests {
 
     #[test]
     fn pending_sweep_survives_a_restart() {
-        let db = Db::open_memory();
-        assert!(Sweeper::load(&db).pending.is_none());
-        db.put_setting(SWEEP_KEY, "0xabc:1234").unwrap();
-        let mut s = Sweeper::load(&db);
-        assert_eq!(s.pending.as_deref(), Some("0xabc"));
-        assert_eq!(s.sent_block, 1234);
-        s.clear(&db);
-        assert!(s.pending.is_none());
-        assert!(Sweeper::load(&db).pending.is_none());
+        let tmp = crate::test_tmp();
+        let file = tmp.path().join("csr.db");
+        let db = Db::open(&file).unwrap();
+        assert!(!crate::wallet::sweep_pending(&db));
+        // The marker of an earlier version moves into the journal at the next start.
+        db.put_setting("sweep_pending", "0xabc:1234").unwrap();
+        db.put_setting("refresh_pending", "0xdef:1235").unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = Db::open(&file).unwrap();
+            assert!(crate::wallet::sweep_pending(&db) && crate::wallet::refresh_pending(&db));
+            let sweep = db.journal_entry("0xabc").unwrap().unwrap();
+            assert_eq!((sweep.sent_block, sweep.state.as_str()), (1234, crate::journal::SENT));
+            assert_eq!(db.get_setting("sweep_pending").unwrap(), None);
+        }
+        let db = Db::open(&file).unwrap();
+        // It holds back the jobs for 500 blocks. After that it stays pending, but the jobs go on.
+        db.journal_end("0xdef", crate::journal::REJECTED, 1300, None, None).unwrap();
+        assert!(holds_jobs(&db, None) && holds_jobs(&db, Some(1733)) && !holds_jobs(&db, Some(1734)));
+        assert!(crate::wallet::sweep_pending(&db));
+        db.journal_end("0xabc", crate::journal::REJECTED, 1300, None, None).unwrap();
+        assert!(!crate::wallet::sweep_pending(&Db::open(&file).unwrap()));
     }
 
     #[test]
     fn garbage_sweep_setting_is_ignored() {
-        let db = Db::open_memory();
-        db.put_setting(SWEEP_KEY, "nonsense").unwrap();
-        assert!(Sweeper::load(&db).pending.is_none());
+        let tmp = crate::test_tmp();
+        let file = tmp.path().join("csr.db");
+        Db::open(&file).unwrap().put_setting("sweep_pending", "nonsense").unwrap();
+        assert!(!crate::wallet::sweep_pending(&Db::open(&file).unwrap()));
     }
 }
 
 #[cfg(test)]
 #[path = "../../acceptance/aiworker-csr-07-security/run_tests.rs"]
 mod aiworker_07_run_tests;
+
+#[cfg(test)]
+mod audit_presign_tests {
+    use crate::chain::CKB;
+    use crate::testnode::{cap, rig, Rig};
+    use serde_json::json;
+
+    /// A testnet runner with a sweep address, the default sweep amounts and one 100,000 CKB wallet cell.
+    async fn sweep_rig() -> (Rig, String) {
+        let mut r = rig().await;
+        r.cfg.payout.sweep_address = crate::address::sighash_address("testnet", &[7u8; 20]);
+        r.cfg.validate().unwrap();
+        *r.st.config.write().unwrap() = r.cfg.clone();
+        let op = r.add_wallet(100_000 * CKB);
+        (r, op)
+    }
+
+    async fn sweep(r: &Rig) -> usize {
+        super::Sweeper::default().step(&r.st, &r.cfg).await;
+        r.sent().len()
+    }
+
+    #[tokio::test]
+    async fn audit_p8_1_understated_wallet_capacity_not_signed() {
+        let claimed = json!(format!("0x{:x}", 1_600 * CKB));
+
+        // The listed capacity must be the one of the creating transaction.
+        let (r, op) = sweep_rig().await;
+        r.w.lock().unwrap().listed(&op)["output"]["capacity"] = claimed.clone();
+        assert_eq!(r.chain().await.wallet_capacity().await.unwrap(), 1_600 * CKB);
+        assert_eq!(sweep(&r).await, 0);
+
+        // The creating transaction must have the hash of the out point.
+        let (r, op) = sweep_rig().await;
+        let hash = crate::chain::parse_out_point(&op).unwrap().0;
+        {
+            let mut w = r.w.lock().unwrap();
+            w.listed(&op)["output"]["capacity"] = claimed.clone();
+            w.txs.get_mut(&hash).unwrap()["transaction"]["outputs"][0]["capacity"] = claimed.clone();
+        }
+        assert_eq!(sweep(&r).await, 0);
+
+        // The creating transaction must be known.
+        let (r, op) = sweep_rig().await;
+        {
+            let mut w = r.w.lock().unwrap();
+            w.listed(&op)["output"]["capacity"] = claimed;
+            w.txs.clear();
+        }
+        assert_eq!(sweep(&r).await, 0);
+
+        // Control: the same sweep with an honest node is sent, and its real fee is small.
+        let (r, _) = sweep_rig().await;
+        assert_eq!(sweep(&r).await, 1);
+        let out: u64 = r.sent()[0]["outputs"].as_array().unwrap().iter().map(cap).sum();
+        assert!(100_000 * CKB - out < crate::presign::MAX_FEE_SHANNONS);
+    }
+}

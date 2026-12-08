@@ -88,15 +88,26 @@ rpc_url_from_ckb_toml "${c}" || echo none-c; rpc_url_from_ckb_toml "${e}" || ech
     ['http://127.0.0.1:8112', 'http://127.0.0.1:8124', 'none-c', 'none-e']);
 });
 
-test('find_nodes with --rpc URLs: one line per network, testnet first, first URL wins', async () => {
+test('find_nodes with --rpc URLs: one line per network, testnet first', async () => {
   const main1 = await fakeNode('ckb');
   const test1 = await fakeNode('ckb_testnet');
-  const main2 = await fakeNode('ckb');
   const dev = await fakeNode('ckb_dev');
   const dead = await closedPort();
-  const r = await sh(`RPCS=("${dead}" "${main1}" "${dev}" "${main2}" "${test1}"); find_nodes`, { LOG: '/dev/null' });
+  const r = await sh(`RPCS=("${dead}" "${main1}" "${dev}" "${test1}"); find_nodes`, { LOG: '/dev/null' });
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split('\n'), [`testnet ${test1}`, `mainnet ${main1}`]);
+});
+
+// Since csr-071-audit (choose_rpc), several answering URLs for one network are no longer decided silently by
+// order: the installer asks on a terminal and refuses without one (exit 2, "Pass --rpc").
+test('find_nodes with several --rpc URLs for one network refuses without a terminal', async () => {
+  const main1 = await fakeNode('ckb');
+  const main2 = await fakeNode('ckb');
+  const test1 = await fakeNode('ckb_testnet');
+  const r = await sh(`RPCS=("${main1}" "${test1}" "${main2}"); find_nodes`, { LOG: '/dev/null' });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /several RPC URLs answer for the mainnet network/);
+  assert.match(r.stderr, /Pass --rpc/);
 });
 
 test('find_nodes without --rpc reads the ckb.toml next to each found key', async () => {

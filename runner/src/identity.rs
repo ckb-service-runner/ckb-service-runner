@@ -143,6 +143,13 @@ impl Identity {
     }
 
     pub fn load_or_create(net_dir: &Path) -> Result<Identity, String> {
+        Self::load_or_create_as(net_dir, crate::safe_fs::running_as_root())
+    }
+
+    /// `load_or_create`; `as_root` = the process runs as root. Root does not create or change key files in a
+    /// directory that another account can change (the data root of the service account): it refuses.
+    pub fn load_or_create_as(net_dir: &Path, as_root: bool) -> Result<Identity, String> {
+        crate::safe_fs::refuse_foreign_as_root(net_dir, as_root)?;
         let dir = net_dir.join("keys");
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         #[cfg(unix)]
@@ -165,13 +172,35 @@ impl Identity {
 }
 
 /// The CKB node's P2P secret key. Never logged, printed or serialised; erased on drop.
+/// The 32 bytes live in one heap buffer that is never copied: a `SecretKey` is made from it only inside
+/// `with_secret`, for one operation, and erased there.
 pub struct P2pKey {
-    secret: SecretKey,
+    bytes: Box<[u8; 32]>,
+}
+
+/// Whether each place that held the P2P key was erased, per test thread. Only the result is kept, never the
+/// bytes: a copy here would be found by the memory scan.
+#[cfg(test)]
+mod erased {
+    use std::cell::RefCell;
+    thread_local!(static SEEN: RefCell<Vec<(&'static str, bool)>> = const { RefCell::new(Vec::new()) });
+
+    /// `fill` is the value an erase leaves in every byte: 1 for `non_secure_erase`, 0 for `zeroize`.
+    pub fn record(what: &'static str, left: &[u8], fill: u8) {
+        let ok = left.iter().all(|b| *b == fill);
+        SEEN.with(|s| s.borrow_mut().push((what, ok)));
+    }
+
+    pub fn take() -> Vec<(&'static str, bool)> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
 }
 
 impl Drop for P2pKey {
     fn drop(&mut self) {
-        self.secret.non_secure_erase();
+        self.bytes.zeroize();
+        #[cfg(test)]
+        erased::record("buffer", &self.bytes[..], 0);
     }
 }
 
@@ -182,13 +211,31 @@ impl std::fmt::Debug for P2pKey {
 }
 
 impl P2pKey {
+    /// Runs `f` with the secret key made from the buffer, and erases the secret key afterwards.
+    fn with_secret<T>(bytes: &[u8; 32], f: impl FnOnce(&SecretKey) -> T) -> Option<T> {
+        let mut secret = SecretKey::from_slice(bytes).ok()?;
+        let out = f(&secret);
+        secret.non_secure_erase();
+        std::hint::black_box(&secret);
+        #[cfg(test)]
+        erased::record("secret", secret.as_ref(), 1);
+        Some(out)
+    }
+
     /// Compressed (33 bytes).
     pub fn public_key_bytes(&self) -> [u8; 33] {
-        PublicKey::from_secret_key(&Secp256k1::new(), &self.secret).serialize()
+        Self::with_secret(&self.bytes, |s| PublicKey::from_secret_key(&Secp256k1::new(), s).serialize())
+            .expect("the key was validated when it was read")
     }
 
     pub fn peer_id(&self) -> String {
         peer_id_from_pubkey(&self.public_key_bytes())
+    }
+
+    /// The one signing function: the signature of `message` (see `ping::protocol::sign`).
+    fn sign(&self, message: &str) -> String {
+        Self::with_secret(&self.bytes, |s| crate::ping::protocol::sign(s, message))
+            .expect("the key was validated when it was read")
     }
 }
 
@@ -252,25 +299,24 @@ pub fn valid_peer_id(s: &str) -> bool {
 
 /// 32 raw bytes, or 64 hex characters (optional 0x, surrounding whitespace); a valid secp256k1 secret.
 pub fn parse_p2p_key(bytes: &[u8]) -> Result<P2pKey, String> {
-    let mut raw = [0u8; 32];
+    let bad = || "the P2P key is neither 32 raw bytes nor 64 hex characters".to_string();
+    let mut raw = Box::new([0u8; 32]);
     if bytes.len() == 32 {
         raw.copy_from_slice(bytes);
     } else {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| "the P2P key is neither 32 raw bytes nor 64 hex characters".to_string())?;
+        let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
         let t = text.trim();
         let t = t.strip_prefix("0x").unwrap_or(t);
-        if t.len() != 64 || hex::decode_to_slice(t, &mut raw).is_err() {
-            raw.fill(0);
-            return Err("the P2P key is neither 32 raw bytes nor 64 hex characters".into());
+        if t.len() != 64 || hex::decode_to_slice(t, &mut raw[..]).is_err() {
+            raw.zeroize();
+            return Err(bad());
         }
     }
-    let secret = SecretKey::from_slice(&raw);
-    raw.fill(0);
-    std::hint::black_box(&raw);
-    secret
-        .map(|secret| P2pKey { secret })
-        .map_err(|_| "the P2P key is not a valid secp256k1 secret key".into())
+    if P2pKey::with_secret(&raw, |_| ()).is_none() {
+        raw.zeroize();
+        return Err("the P2P key is not a valid secp256k1 secret key".into());
+    }
+    Ok(P2pKey { bytes: raw })
 }
 
 /// Why the P2P key file could not be used.
@@ -306,22 +352,58 @@ pub fn load_p2p_key_file(path: &Path) -> Result<P2pKey, P2pKeyError> {
     }
     #[cfg(not(unix))]
     tracing::info!("permission checks for {} are skipped on Windows", path.display());
-    let mut bytes = fs::read(path).map_err(|e| err(format!("cannot read {}: {e}", path.display())))?;
-    let key = parse_p2p_key(&bytes).map_err(|e| err(format!("{}: {e}", path.display())));
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    // One fixed buffer, erased after use; a longer file is not a key.
+    let mut buf = [0u8; 256];
+    let n = read_up_to(path, &mut buf).map_err(|e| err(format!("cannot read {}: {e}", path.display())));
+    let key = match n {
+        Ok(n) => parse_p2p_key(&buf[..n]).map_err(|e| err(format!("{}: {e}", path.display()))),
+        Err(e) => Err(e),
+    };
+    buf.zeroize();
+    std::hint::black_box(&buf);
+    #[cfg(test)]
+    erased::record("file", &buf, 0);
     key
 }
 
-/// The P2P key as configured: off (`node.p2p_key_file` empty), unreadable, or known by path and peer ID.
-/// No variant holds the key: the file is read again for each proof and the key is erased at once.
+/// Reads the file into `buf`; fails if it is longer.
+fn read_up_to(path: &Path, buf: &mut [u8; 256]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut n = 0;
+    loop {
+        if n == buf.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is too long for a key"));
+        }
+        let r = f.read(&mut buf[n..])?;
+        if r == 0 {
+            return Ok(n);
+        }
+        n += r;
+    }
+}
+
+/// The P2P key as configured: off (`node.p2p_key_file` empty), not read yet, unreadable, or known by path and
+/// peer ID. No variant holds the key: the file is read again for each proof and the key is erased at once.
 pub enum ConfiguredP2pKey {
     Off,
+    /// Configured, but the file has not been read: no proof is due (`ranking.join` is off, or `csr check`
+    /// without `--check-key`).
+    NotRead,
     Unreadable(String),
     Known { path: std::path::PathBuf, peer_id: String },
 }
 
 impl ConfiguredP2pKey {
+    /// Like `load`, but reads the key file only when `proof_due`.
+    pub fn load_if(p2p_key_file: &str, proof_due: bool) -> ConfiguredP2pKey {
+        if proof_due || p2p_key_file.trim().is_empty() {
+            Self::load(p2p_key_file)
+        } else {
+            ConfiguredP2pKey::NotRead
+        }
+    }
+
     pub fn load(p2p_key_file: &str) -> ConfiguredP2pKey {
         if p2p_key_file.trim().is_empty() {
             return ConfiguredP2pKey::Off;
@@ -341,6 +423,10 @@ impl ConfiguredP2pKey {
     pub fn status(&self, node_id: Option<&str>) -> IdentityStatus {
         let (state, message) = match (self, node_id) {
             (ConfiguredP2pKey::Off, _) => ("off", None),
+            (ConfiguredP2pKey::NotRead, _) => (
+                "not_read",
+                Some("the key file is read only when a node-identity proof is due".to_string()),
+            ),
             (ConfiguredP2pKey::Unreadable(e), _) => ("unreadable", Some(e.clone())),
             (ConfiguredP2pKey::Known { .. }, None) => {
                 ("unknown", Some("the node does not report its node ID yet".to_string()))
@@ -412,12 +498,51 @@ pub fn identity_proof(
         "network": network,
         "ts": ts,
         "p2p_pubkey": format!("0x{}", hex::encode(p2p.public_key_bytes())),
-        "p2p_sig": crate::ping::protocol::sign(&p2p.secret, &msg),
+        "p2p_sig": p2p.sign(&msg),
         "service_sig": crate::ping::protocol::sign(service, &msg),
     })
 }
 
-/// "/ip4/…/tcp/8115/p2p/Qm…" (or /ip6, /dns4, /dns6) → (peer_id, address without /p2p/…)
+/// Whether `ip` is a public address the node may be asked to connect to: not loopback, private, link-local,
+/// shared (100.64.0.0/10), multicast, unspecified, documentation, benchmarking or otherwise reserved.
+/// IPv4 inside IPv6 is checked as IPv4.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..32).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // Only global unicast (2000::/3), without the special ranges inside it.
+            (s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x0200) // protocol assignments, Teredo, ORCHID
+                && !(s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                && s[0] != 0x2002 // 6to4
+                && (s[0] & 0xfff0) != 0x3ff0 // 3fff::/20 documentation
+        }
+    }
+}
+
+/// "/ip4/…/tcp/8115/p2p/Qm…" (or /ip6) → (peer_id, address without /p2p/…). Only public IP addresses are
+/// accepted; DNS names are refused (they could point somewhere else when the node resolves them).
 pub fn parse_monitor_p2p(multiaddr: &str) -> Option<(String, String)> {
     let (addr, peer_id) = multiaddr.trim().rsplit_once("/p2p/")?;
     let parts: Vec<&str> = addr.split('/').collect();
@@ -427,9 +552,8 @@ pub fn parse_monitor_p2p(multiaddr: &str) -> Option<(String, String)> {
     };
     let ok = empty.is_empty()
         && match proto {
-            "ip4" => host.parse::<std::net::Ipv4Addr>().is_ok(),
-            "ip6" => host.parse::<std::net::Ipv6Addr>().is_ok(),
-            "dns4" | "dns6" => !host.is_empty(),
+            "ip4" => host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| is_public_ip(a.into())),
+            "ip6" => host.parse::<std::net::Ipv6Addr>().is_ok_and(|a| is_public_ip(a.into())),
             _ => false,
         }
         && tcp == "tcp"
@@ -459,6 +583,23 @@ mod tests {
         let (args, hash) = id.runner_lock().unwrap();
         assert_eq!(args, "0xc8328aabcd9b9e8e64fbc566c4385c3bdeb219d7");
         assert_eq!(hash.len(), 66);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_n2_identity_as_root_refuses_a_foreign_dir() {
+        let tmp = crate::test_tmp();
+        let victim = tmp.path().join("victimdir");
+        fs::create_dir(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        let net = tmp.path().join("testnet");
+        fs::create_dir(&net).unwrap();
+        std::os::unix::fs::symlink(&victim, net.join("keys")).unwrap();
+        // As root (injected) in a directory that belongs to another user (this test user): refused.
+        let e = Identity::load_or_create_as(&net, true).err().expect("refused");
+        assert!(e.contains("another account"), "{e}");
+        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0, "keys were written through the link");
     }
 
     #[cfg(unix)]
@@ -548,12 +689,153 @@ mod tests {
     }
 
     #[test]
+    fn audit_p2_8_key_not_read_without_proof() {
+        let tmp = crate::test_tmp();
+        let f = tmp.path().join("secret_key");
+        fs::write(&f, [7u8; 32]).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = f.to_str().unwrap();
+        // No proof due (`ranking.join` off, `csr check` without `--check-key`): the file is not opened at all.
+        // A file that cannot be a key shows it: it is not reported as unreadable.
+        let k = ConfiguredP2pKey::load_if(path, false);
+        assert_eq!(k.status(Some("QmAny")).state, "not_read");
+        fs::remove_file(&f).unwrap();
+        let k = ConfiguredP2pKey::load_if(path, false);
+        assert_eq!(k.status(None).state, "not_read");
+        let sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        assert!(k.sign_identity_proof(Some("QmAny"), &sk, "0x02", "testnet", 1).is_err());
+        // When a proof is due the file is read (and a missing one is reported).
+        assert_eq!(ConfiguredP2pKey::load_if(path, true).status(None).state, "unreadable");
+        assert_eq!(ConfiguredP2pKey::load_if("", false).status(None).state, "off");
+        // A file longer than a key is refused without reading it all into one buffer.
+        fs::write(&f, vec![b'a'; 10_000]).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_p2p_key_file(&f).is_err());
+    }
+
+    #[test]
     fn monitor_p2p_rejects_bad_hosts() {
         let id = "QmS7sXpV62pY1jHiAkiVkftGxJvimJZTLdLuzerj7yafdS";
-        assert!(parse_monitor_p2p(&format!("/ip6/2001:db8::1/tcp/8115/p2p/{id}")).is_some());
+        assert!(parse_monitor_p2p(&format!("/ip6/2606:4700::1111/tcp/8115/p2p/{id}")).is_some());
         assert!(parse_monitor_p2p(&format!("/ip4/999.1.1.1/tcp/8115/p2p/{id}")).is_none());
         assert!(parse_monitor_p2p(&format!("/ip4/1.2.3.4/udp/8115/p2p/{id}")).is_none());
         assert!(parse_monitor_p2p("/ip4/1.2.3.4/tcp/8115/p2p/Qmshort").is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod audit_p2p_key_tests {
+    use super::*;
+
+    /// A key file whose key is never in this process's memory: only the masked form is (every byte XOR 0x5a).
+    fn key_file(path: &Path) -> [u8; 32] {
+        let mut masked = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut masked);
+        masked[0] = 0x5a ^ 0x11; // always a valid secret key
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();
+        for b in masked {
+            f.write_all(&[b ^ 0x5a]).unwrap();
+        }
+        masked
+    }
+
+    /// Addresses of the key in the writable memory of this process. The read buffer is skipped and wiped.
+    fn find(masked: &[u8; 32]) -> Vec<String> {
+        use std::os::unix::fs::FileExt;
+        const PAGE: usize = 4096;
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let mem = fs::File::open("/proc/self/mem").unwrap();
+        let mut buf = vec![0u8; PAGE + 31];
+        let own = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
+        let mut hits = Vec::new();
+        for l in maps.lines() {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if !f[1].starts_with("rw") {
+                continue;
+            }
+            let (a, b) = f[0].split_once('-').unwrap();
+            let (a, b) = (usize::from_str_radix(a, 16).unwrap(), usize::from_str_radix(b, 16).unwrap());
+            for page in (a..b).step_by(PAGE) {
+                // A guard page gives an error and is skipped.
+                let n = mem
+                    .read_at(&mut buf, page as u64)
+                    .or_else(|_| mem.read_at(&mut buf[..PAGE], page as u64))
+                    .unwrap_or(0);
+                for o in 0..n.saturating_sub(31).min(PAGE) {
+                    if buf[o] == masked[0] ^ 0x5a
+                        && !own.contains(&(page + o))
+                        && (1..32).all(|i| buf[o + i] == masked[i] ^ 0x5a)
+                    {
+                        hits.push(format!("{:#x} ({})", page + o, f.get(5).unwrap_or(&"anonymous")));
+                    }
+                }
+                // The slice: zeroizing the `Vec` would also empty it.
+                buf[..].zeroize();
+            }
+        }
+        hits
+    }
+
+    /// Runs `f` deeper in the stack, so that the scan afterwards does not overwrite its old frames.
+    #[inline(never)]
+    fn deep<T>(f: impl FnOnce() -> T) -> T {
+        let pad = std::hint::black_box([0u8; 65536]);
+        let r = f();
+        std::hint::black_box(&pad);
+        r
+    }
+
+    #[test]
+    fn audit_p2_5_p2p_key_erased_after_each_use() {
+        let tmp = crate::test_tmp();
+        let path = tmp.path().join("p2p");
+        key_file(&path);
+        let service = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let check = |what: &str, secrets: usize| {
+            let seen = erased::take();
+            for (kind, ok) in &seen {
+                assert!(*ok, "{what}: the {kind} is not erased");
+            }
+            let n = |k: &str| seen.iter().filter(|(x, _)| *x == k).count();
+            assert_eq!((n("file"), n("buffer")), (1, 1), "{what}: the key is read once and dropped");
+            assert!(n("secret") >= secrets, "{what}: {seen:?}");
+        };
+        erased::take();
+        let k = ConfiguredP2pKey::load(path.to_str().unwrap());
+        check("start", 2);
+        let ConfiguredP2pKey::Known { peer_id, .. } = &k else { panic!("not loaded") };
+        let proof = k.sign_identity_proof(Some(peer_id), &service, "0x02aa", "testnet", 1).unwrap();
+        assert_eq!(proof["peer_id"], json_str(peer_id));
+        check("proof", 3);
+        // Between two proofs only the path and the peer ID are kept: without the file nothing is signed.
+        fs::remove_file(&path).unwrap();
+        assert!(k.sign_identity_proof(Some(peer_id), &service, "0x02aa", "testnet", 1).is_err());
+    }
+
+    fn json_str(s: &str) -> serde_json::Value {
+        serde_json::Value::String(s.to_string())
+    }
+
+    /// Also run in the release profile, because the compiler decides which copies it makes (`named.mjs`).
+    #[test]
+    fn audit_p2_5_no_p2p_key_copy_in_memory() {
+        let tmp = crate::test_tmp();
+        let path = tmp.path().join("p2p");
+        let masked = key_file(&path);
+        let file = path.to_str().unwrap();
+        let service = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        assert_eq!(find(&masked), Vec::<String>::new(), "before the key file is read");
+        let k = deep(|| ConfiguredP2pKey::load(file));
+        assert_eq!(find(&masked), Vec::<String>::new(), "after the read at start");
+        let ConfiguredP2pKey::Known { peer_id, .. } = &k else { panic!("not loaded") };
+        deep(|| k.sign_identity_proof(Some(peer_id), &service, "0x02aa", "testnet", 1)).unwrap();
+        assert_eq!(find(&masked), Vec::<String>::new(), "after a proof");
+        // Control: the scan finds a key that is in memory.
+        let live = load_p2p_key_file(&path).unwrap();
+        assert!(!find(&masked).is_empty(), "the scan does not work");
+        drop(std::hint::black_box(live));
     }
 }
 

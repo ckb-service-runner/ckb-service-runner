@@ -1,11 +1,17 @@
 //! Stake consent (`spec/registry.md` §4.2): the text the stake owner signs, its digest (Neuron's "Sign message"
 //! format) and the signature format. `no_std`, no allocation; shared with the contract tests via `#[path]`.
 //!
-//! Text: `CSR-STAKE-CONSENT-v1|<network>|0x<stake tx hash>:<stake index>|0x<service_pubkey>|<peer_id>`.
+//! Text: `CSR-STAKE-CONSENT-v2|<network>|0x<stake tx hash>:<stake index>|0x<service_pubkey>|
+//! 0x<owner lock hash>|0x<registry type hash>|<expiry_ms>|<peer_id>` (one line). `peer_id` is last because it is the
+//! only field of free form.
 //! Digest: `blake2b-256("Nervos Message:" ‖ text)`, personalization `ckb-default-hash`.
 
 /// First field of the consent text.
-pub const CONSENT_PREFIX: &[u8] = b"CSR-STAKE-CONSENT-v1";
+pub const CONSENT_PREFIX: &[u8] = b"CSR-STAKE-CONSENT-v2";
+/// `output_type` of the registry output's witness: signature (65) ‖ `expiry_ms` (u64 LE).
+pub const CONSENT_WITNESS_LEN: usize = 73;
+/// Longest consent lifetime beyond the config clock: `expiry_ms − clock_ms ≤ 30 days`.
+pub const MAX_CONSENT_LIFETIME_MS: u64 = 30 * 86_400_000;
 /// Prefix Neuron puts before a message it signs (no space after the colon).
 pub const MESSAGE_MAGIC: &[u8] = b"Nervos Message:";
 
@@ -39,7 +45,7 @@ fn hex_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a [u8] {
     &out[..2 * bytes.len()]
 }
 
-fn decimal_into(mut v: u32, out: &mut [u8; 10]) -> &[u8] {
+fn decimal_into(mut v: u64, out: &mut [u8; 20]) -> &[u8] {
     let mut i = out.len();
     loop {
         i -= 1;
@@ -51,26 +57,51 @@ fn decimal_into(mut v: u32, out: &mut [u8; 10]) -> &[u8] {
     }
 }
 
-/// Emits the consent text piece by piece to `sink`. `stake` is the molecule `OutPoint`
-/// (`tx_hash (32) ‖ index (u32 LE)`), `peer_id` the raw peer id bytes. `None` for an unknown network.
-pub fn consent_text(network: u8, stake: &[u8; 36], service_pubkey: &[u8; 33], peer_id: &[u8], sink: &mut dyn FnMut(&[u8])) -> Option<()> {
-    let name = network_name(network)?;
+/// What the stake owner agrees to.
+pub struct Consent<'a> {
+    pub network: u8,
+    /// The deposit's molecule `OutPoint` (`tx_hash (32) ‖ index (u32 LE)`).
+    pub stake: &'a [u8; 36],
+    pub service_pubkey: &'a [u8; 33],
+    /// Owner lock hash of the registry output's dual lock.
+    pub owner_lock_hash: &'a [u8; 32],
+    /// Hash of the registry cell's type script.
+    pub registry_type_hash: &'a [u8; 32],
+    /// The consent is valid while this is above the config clock.
+    pub expiry_ms: u64,
+    /// The raw peer id bytes.
+    pub peer_id: &'a [u8],
+}
+
+/// Emits the consent text piece by piece to `sink`. `None` for an unknown network.
+pub fn consent_text(c: &Consent, sink: &mut dyn FnMut(&[u8])) -> Option<()> {
+    let name = network_name(c.network)?;
+    let stake = c.stake;
     let mut tx_hash = [0u8; 64];
-    let mut index = [0u8; 10];
+    let mut index = [0u8; 20];
     let mut pubkey = [0u8; 66];
+    let mut owner = [0u8; 64];
+    let mut registry = [0u8; 64];
+    let mut expiry = [0u8; 20];
     let idx = u32::from_le_bytes([stake[32], stake[33], stake[34], stake[35]]);
-    let parts: [&[u8]; 11] = [
+    let parts: [&[u8]; 17] = [
         CONSENT_PREFIX,
         b"|",
         name,
         b"|0x",
         hex_into(&stake[..32], &mut tx_hash),
         b":",
-        decimal_into(idx, &mut index),
+        decimal_into(idx as u64, &mut index),
         b"|0x",
-        hex_into(service_pubkey, &mut pubkey),
+        hex_into(c.service_pubkey, &mut pubkey),
+        b"|0x",
+        hex_into(c.owner_lock_hash, &mut owner),
+        b"|0x",
+        hex_into(c.registry_type_hash, &mut registry),
         b"|",
-        peer_id,
+        decimal_into(c.expiry_ms, &mut expiry),
+        b"|",
+        c.peer_id,
     ];
     for p in parts {
         sink(p);
@@ -93,11 +124,20 @@ pub fn message_digest(text: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Digest of the consent text of these registry fields (`None` for an unknown network).
-pub fn consent_digest(network: u8, stake: &[u8; 36], service_pubkey: &[u8; 33], peer_id: &[u8]) -> Option<[u8; 32]> {
+/// Splits the content of `output_type` into `(signature, expiry_ms)`; `None` for any other length.
+pub fn parse_witness(b: &[u8]) -> Option<(&[u8], u64)> {
+    if b.len() != CONSENT_WITNESS_LEN {
+        return None;
+    }
+    let (sig, expiry) = b.split_at(65);
+    Some((sig, u64::from_le_bytes(expiry.try_into().ok()?)))
+}
+
+/// Digest of the consent text (`None` for an unknown network).
+pub fn consent_digest(c: &Consent) -> Option<[u8; 32]> {
     let mut h = hasher();
     h.update(MESSAGE_MAGIC);
-    consent_text(network, stake, service_pubkey, peer_id, &mut |p| h.update(p))?;
+    consent_text(c, &mut |p| h.update(p))?;
     let mut out = [0u8; 32];
     h.finalize(&mut out);
     Some(out)

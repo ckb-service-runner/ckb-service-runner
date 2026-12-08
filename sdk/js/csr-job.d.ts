@@ -14,7 +14,7 @@ export interface Job {
   tipShannons: bigint;
   maxFeeShannons: bigint;
   maxCycles: bigint;
-  /** 0x-hex, defaults to '0x' */
+  /** 0x-hex, defaults to '0x'; at most `JOB_PAYLOAD_MAX` bytes */
   payload?: string;
   expiryBlock: bigint;
   refundLockHash: string;
@@ -58,6 +58,7 @@ export function loadDeployment(json: string | Deployment): Deployment;
 export function minJobCapacity(args: { deployment: Deployment; serviceId: string; job: Job }): bigint;
 export function jobCell(args: { deployment: Deployment; serviceId: string; job: Job; extraCapacityShannons?: bigint }): JobCell;
 export function jobCellDeps(deployment: Deployment): CellDep[];
+export const JOB_PAYLOAD_MAX: 65536;
 export function watchPayload(outPoint: OutPoint, innerHex?: string): string;
 export function crowdcellFinalizePayload(args: CrowdcellFinalizeParams): string;
 export function reclaimJob(args: ReclaimParams): ReclaimResult;

@@ -7,7 +7,7 @@ Status: contracts v3 (Registry v3, `CSR-ATTEST-v2`, `csr-config-type`; decisions
 
 A cell whose **type script is `csr-config-type`** (`contracts/csr-config-type`, decision D24 A) with
 `args = config_id (32)`, the cell's Type ID. Its lock is the monitor's own lock, so only the monitor can update
-it. Data:
+it; the lock can never change. Use a multisig or cold key for it, separate from the attestation key. Data:
 
 | offset | size | field |
 |-------:|-----:|-------|
@@ -25,10 +25,15 @@ regularly. On devnet `csr-dev` plays the monitor.
    script, and a new cell's `args` are `blake2b-256(first input of the transaction ‖ output index u64 LE)`
    (error 6). So there is only ever **one** config cell per `config_id`.
 3. Data is at least 41 bytes, on creation and on every update (error 7).
-4. Update: `monitor_pubkey` (bytes 0–33) is unchanged (error 8) and `clock_ms` is **not smaller** than in the
-   input – it may grow or stay (error 9). The reserved bytes may change.
-5. Destroying the cell (an input without output) is refused (error 10); a monitor key change means a new
-   config cell and a new registry deployment.
+4. Update: `monitor_pubkey` (bytes 0–33) is unchanged (error 8), `clock_ms` is **not smaller** than in the
+   input – it may grow or stay (error 9) – and the **lock is unchanged** (error 13). The reserved bytes may change.
+5. Destroying the cell (an input without output) is refused (error 10); a change of the monitor key or of the
+   lock means a new config cell and a new registry deployment.
+6. **Creation and every larger `clock_ms`** need a **header dep** with
+   `clock_ms ≤ header timestamp + 600,000` ms (10 minutes). No header dep is error 11; if none of them reaches
+   the clock, it is error 12. One matching header dep is enough. Header deps are blocks of the chain, so an old
+   one only makes the limit stricter. An update that keeps `clock_ms` needs none. The monitor (on devnet
+   `csr-dev`) adds a recent block as header dep to each clock update.
 
 `ckb_std::type_id` pulls in `ckb-types` (the `bytes` crate, whose atomics are RISC-V A instructions), so the
 contract is referenced with **hash type `data2`** (VM version 2, which has the A extension). `csr-registry`
@@ -46,9 +51,12 @@ script, or `csr-config-type` with another hash type, is no config cell (error 8)
 | 8 | `monitor_pubkey` changed |
 | 9 | `clock_ms` went backwards |
 | 10 | the config cell is destroyed |
+| 11 | creation or a larger `clock_ms` without a header dep |
+| 12 | `clock_ms` is more than 600,000 ms after the timestamp of every header dep |
+| 13 | the lock changed |
 
 > **Time caveat.** On-chain time can only be *lower-bounded* (`since`, header deps). The live config cell is
-> the upper bound for "now". Attestation freshness (`expiry_ms > clock_ms`) is therefore only as good as the
+> the upper bound for "now"; its clock cannot run more than 10 minutes ahead of a block's timestamp (rule 6). Attestation freshness (`expiry_ms > clock_ms`) is therefore only as good as the
 > monitor's clock updates. Since D24 A the clock cannot go backwards, and an attestation may live at most
 > **8 days** beyond the clock (`expiry_ms − clock_ms ≤ 8 days`, §4 rule 4), so a monitor key cannot issue
 > attestations that outlive a stalled clock by more than that.
@@ -180,9 +188,10 @@ On **creation and on every update** (for each registry output):
      `csr-registry` at build time by `csr-registry/build.rs`), `hash_type` `data1` or `data2`, args **64 bytes**
      (`owner ‖ runner`) or **32 bytes** (runner-owned: owner = runner = the args). The runner hash is the last
      32 bytes of the args, the owner hash the first 32.
-   * Accepted forms of the sighash lock: `code_hash 0x9bd7e06f…a3cce8` with `hash_type type` (the genesis
-     deployment on mainnet, testnet and dev chains), or the binary's data hash `0x709f3fda…e08649`
-     (ckb-system-scripts 0.5.4) with `hash_type data`, `data1` or `data2`. All four run the same code.
+   * The runner lock must have the form used on chain: `code_hash 0x9bd7e06f…a3cce8` with `hash_type type` (the
+     genesis deployment on mainnet, testnet and dev chains). It is a signing lock (§4.3), so a runner-owned
+     registration can always be updated and destroyed by its owner. The data-hash forms, accepted before, are
+     refused.
 
 6. **Runner key present** (creation, and owner-path updates that change `service_pubkey` or the output's runner
    lock hash): the transaction has an input whose lock hash equals the **output's** runner hash, i.e. the
@@ -226,19 +235,22 @@ themselves (the out point is in the data).
 4. **The stake owner consents** (A8; replaces A7's "its lock hash equals the registry owner"). The stake owner
    is the lock hash of the cell at `Source::CellDep` index *j*; the registry owner may be any lock. Checked in
    this order:
-   1. If an input has the stake owner's lock hash, the consent is given (the A7 way: a wallet-signed
-      transaction; kept for other tools).
+   1. If an input has the stake owner's lock hash **and its lock is a signing lock** (§4.3), the consent is
+      given (the A7 way: a wallet-signed transaction; kept for other tools).
    2. Otherwise the witness of the registry output (`load_witness_args(0, Source::GroupOutput)`, i.e. the
       witness at the registry output's index) must be a `WitnessArgs` with an `output_type`. No witness, a
       witness that is not `WitnessArgs`, or no `output_type` → **error 21** ("the stake owner did not consent").
       A signature in `lock` or `input_type` does not count.
-   3. The `output_type` is the consent signature (§4.2). Not exactly 65 bytes, a recovery byte outside 0–3 and
-      27–30, or `r`/`s` not a valid scalar → **error 22**.
+   3. The `output_type` is the consent signature followed by its `expiry_ms` (§4.2). Not exactly 73 bytes (a v1
+      consent has 65), a recovery byte outside 0–3 and 27–30, or `r`/`s` not a valid scalar → **error 22**.
    4. The public key recovered from the signature over the consent digest (§4.2) gives
-      `args = blake160(compressed key)`; the lock hash of one of the four accepted `secp256k1_blake160_sighash_all`
-      forms (rule 5) with these args must equal the stake owner. Anything else – another text, key, stake,
-      service key, peer id or network, a digest without the `Nervos Message:` prefix, a signature that recovers
-      no key – → **error 23**.
+      `args = blake160(compressed key)`; the lock hash of one of four `secp256k1_blake160_sighash_all` forms with
+      these args must equal the stake owner: the genesis form (rule 5), or the binary's data hash
+      `0x709f3fda…e08649` (ckb-system-scripts 0.5.4) with `hash_type data`, `data1` or `data2`. Anything else –
+      another text (also a v1 text), key, stake, service key, peer id, network, owner, registry or expiry, a
+      digest without the `Nervos Message:` prefix, a signature that recovers no key – → **error 23**.
+   5. The consent's `expiry_ms` must be above `clock_ms` of the config cell, otherwise **error 25**, and at most **30 days**
+      (30 × 86,400,000 ms) above it, otherwise **error 27**.
 
 A cell dep must be live, so the deposit exists at the moment the registration is written. When the owner is
 the runner (§9), every update the runner signs takes the owner path; a refresh that keeps `stake` and the owner
@@ -254,7 +266,7 @@ position to the `Source::CellDep` index – which is only possible while no dep 
 * **one deposit per registration**: when several registry cells name the same `stake`, only the **oldest**
   registration counts (oldest wins); the monitor does not attest the others.
 
-### 4.2 Stake consent (signed message)
+### 4.2 Stake consent v2 (signed message)
 
 The stake owner signs a **one-line text** in its wallet ("Sign message" in Neuron). The text and the digest are
 built by `contracts/csr-registry/src/consent.rs` (`no_std`), which the contract tests include via `#[path]`.
@@ -262,28 +274,44 @@ built by `contracts/csr-registry/src/consent.rs` (`no_std`), which the contract 
 **Text** (UTF-8, fields separated by `|`, no trailing newline):
 
 ```
-CSR-STAKE-CONSENT-v1|<network>|0x<stake tx hash>:<stake index>|0x<service_pubkey>|<peer_id>
+CSR-STAKE-CONSENT-v2|<network>|0x<stake tx hash>:<stake index>|0x<service_pubkey>|0x<owner lock hash>|0x<registry type hash>|<expiry_ms>|<peer_id>
 ```
 
 * `<network>`: `mainnet`, `testnet` or `devnet` for registry `network` 0, 1, 2.
 * `<stake tx hash>`: 64 lower-case hex digits; `<stake index>`: decimal (no leading zeros); both from `stake`.
 * `<service_pubkey>`: 66 lower-case hex digits (33 bytes, compressed).
-* `<peer_id>`: the raw bytes of `peer_id` (the libp2p peer id string).
+* `<owner lock hash>`: 64 lower-case hex digits, the owner hash of the registry **output's** dual lock (for a
+  runner-owned registration the runner lock hash).
+* `<registry type hash>`: 64 lower-case hex digits, the hash of the registry cell's type script.
+* `<expiry_ms>`: decimal Unix milliseconds (no leading zeros), the same value as in the witness.
+* `<peer_id>`: the raw bytes of `peer_id` (the libp2p peer id string). It is the last field because it is the
+  only one of free form.
 
-All values come from the **registry output's** data, so a consent is bound to one network, one deposit, one
-service key and one node.
+Except for the expiry, all values come from the **registry output** and its type script. A consent is thus bound
+to one network, one deposit, one service key, one node, **one owner and one registry deployment**, and only
+until it expires. A new owner needs a new consent. Until its expiry, a consent can be used **more than once**
+for exactly these values, for example to register again after the registration was removed. After it, an
+existing registration stays as it is: a refresh needs no consent.
+
+CSR uses an expiry 7 to 8 days after the chain clock, at 00:00 UTC, so the text stays the same during a day.
+The contract accepts at most 30 days beyond `clock_ms` (error 27), which limits how long a consent can be used again.
+Use within that time for the same values is accepted (`registry_consent_v2_same_owner_reuse_accepted`).
+
+**v1 consents** (`CSR-STAKE-CONSENT-v1`, without owner, registry and expiry) are refused: error 22 in the old
+65-byte form, error 23 with an expiry added. The registry deployed on testnet before this release
+(`0xc047d403…bd5067`) accepts only v1; the runner refuses to make a consent text or to register there.
 
 Example (network testnet, stake `0x5a…5a` index 3, service key
-`0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27`, peer id
-`QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB`):
+`0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27`, owner lock hash `0x77…77`, registry type
+hash `0x4e…4e`, expiry 1800000000000, peer id `QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB`):
 
 ```
-CSR-STAKE-CONSENT-v1|testnet|0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:3|0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27|QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB
+CSR-STAKE-CONSENT-v2|testnet|0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:3|0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27|0x7777777777777777777777777777777777777777777777777777777777777777|0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e|1800000000000|QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB
 ```
 
 **Digest** (Neuron's "Sign message" format): `blake2b-256("Nervos Message:" ‖ text)` with the CKB
 personalization `ckb-default-hash` and no space after the colon. For the example:
-`0xe3425937793f1e3c6de997e908df0c8ac00efdfd8db48948adca4d4e9a4b51c2` (`registry_consent_text_vector`).
+`0x9e680b0224e929188b119b0c752729827c051b9d45523dcb066bde505d5eadd7` (`registry_consent_text_vector`).
 Cross-check against a real Neuron signature (`registry_consent_neuron_vector`): the message `Message from CSR`
 has digest `0x2bb15d28fd5e98471846af625ba4e735e60491793d2159cd595331cb81a1a8a0`; Neuron's signature
 `0xc0fee686…2877f401` recovers to a key whose `blake160` is `0x89c04afd2ded4725e915020cb757a20d353f1094`.
@@ -291,7 +319,8 @@ has digest `0x2bb15d28fd5e98471846af625ba4e735e60491793d2159cd595331cb81a1a8a0`;
 **Signature:** 65 bytes `r ‖ s ‖ v`. `v` 0–3 is accepted, and 27–30 (minus 27). A high-S signature is
 normalised first (`s → n − s`, the low bit of the recovery id flipped), so both forms are accepted.
 
-**Where it sits:** `WitnessArgs.output_type` of the witness at the registry output's index. CSR always puts the
+**Where it sits:** `WitnessArgs.output_type` of the witness at the registry output's index holds exactly 73 bytes:
+the signature (65) ‖ `expiry_ms` (u64 LE, 8). CSR always puts the
 registry output at index 0 and its runner wallet cell at input 0, so witness 0 carries both the runner's
 signature (`lock`) and the consent (`output_type`); `output_type` is set before signing, so the runner's
 sighash-all signature covers it.
@@ -299,6 +328,26 @@ sighash-all signature covers it.
 **Stake owner vs. registry owner:** the stake owner (the deposit's lock) consents to *this* registration using
 its deposit; the registry owner (dual-lock `owner_lock_hash`) controls the registry cell (owner path). They may
 be the same lock (A7) or different (A8: the runner owns the cell, the operator's wallet owns the deposit).
+
+### 4.3 Signing locks
+
+An input with lock hash X counts as the consent of X only if its lock is a known **signing lock**, a lock that
+needs a signature for every spend, with `hash_type type`:
+
+| lock | code hash |
+|------|-----------|
+| `secp256k1_blake160_sighash_all` | `0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8` |
+| `secp256k1_blake160_multisig_all` | `0x5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8` |
+
+This applies to the registry **owner** (owner path), to the **stake owner's input** (stake rule 4) and to the
+publisher of a service manifest (`service-manifest.md`). Shared code: `contracts/csr-registry/src/signing.rs`.
+
+**Warning:** choose only a signing lock as the registry owner. A registration does not show the owner's lock,
+only its hash, so the contract cannot check this on creation. With any other owner lock (anyone-can-pay, JoyID,
+Omnilock or a data-hash form) **nobody can take the owner path**: the cell cannot be destroyed, and its capacity
+stays locked. Only the runner can still refresh it.
+
+### 4.4 Data and paths
 
 CSR defines **no slashing and no job collateral**. The stake is a sybil cost and a signal for consumers;
 applications that need a bond define it in their own contracts.
@@ -309,13 +358,14 @@ fields) and field sizes (`service_pubkey` 33, `payout_lock_hash` 32, `stake` 36,
 
 **One registry input and one output per group** (1:1; creation: 0 → 1, destruction: 1 → 0).
 
-**Owner path** (an input with the input's owner hash present): any field may change; rules 1–5 still apply
+**Owner path** (an input has the owner hash of the registry input **and a signing lock**, §4.3): any field may change; rules 1–5 still apply
 to the output. If `service_pubkey` or the runner lock hash changes, rule 6 requires the runner wallet cell of the
 **new** runner lock hash (the old service key does not authorise a new one). If `stake`, the owner, `peer_id`,
 `network` or `service_pubkey` changes, the stake rules (§4.1) apply to the output: the stake owner (of the new
 or the kept deposit) must consent again, by input or by signature (**consent rule**, D23 A).
 
-**Runner path** (no owner input): only `expiry_ms`, `attestation_sig`, `endpoint` and `prekeys` may change.
+**Runner path** (the owner does not sign): an input with the runner hash of the registry **input** must exist (else
+error 26). Only `expiry_ms`, `attestation_sig`, `endpoint` and `prekeys` may change.
 `version`, `peer_id`, `service_pubkey`, `payout_lock_hash`, `network`, `stake`, lock and type stay identical
 (error 14); output capacity ≥ input capacity (error 15); the cell must not be destroyed (error 16).
 
@@ -349,15 +399,18 @@ others.
 | 13 | output lock is not `csr-dual-lock` (args 32 or 64 bytes) or its runner hash does not match `service_pubkey` |
 | 14 | runner path changed a forbidden field |
 | 15 | runner path reduced capacity |
-| 16 | destroy without owner path |
+| 16 | destroy without owner path (no input of the owner with a signing lock) |
 | 17 | no input with the output's runner lock hash (creation, or owner path changing the service key) |
 | 18 | stake cell dep missing: no `code` cell dep equal to `stake`, or a non-code (dep group) entry before it, or `stake` itself referenced as dep group |
 | 19 | stake cell is not a Nervos DAO deposit (type script not the DAO with `hash_type type` and empty args, or data not 8 zero bytes) |
 | 20 | stake capacity below `MIN_STAKE` (10,000 CKB) |
-| 21 | the stake owner did not consent: no input with the stake's lock hash and no `output_type` in the registry output's witness (missing, not `WitnessArgs`, or no `output_type`) |
-| 22 | consent signature malformed: `output_type` not 65 bytes, recovery byte not 0–3/27–30, or `r`/`s` invalid |
-| 23 | consent signature not by the stake owner over this registration's text (another key, stake, service key, peer id or network, no `Nervos Message:` prefix, or no key recoverable) |
+| 21 | the stake owner did not consent: no input with the stake's lock hash and a signing lock, and no `output_type` in the registry output's witness (missing, not `WitnessArgs`, or no `output_type`) |
+| 22 | consent malformed: `output_type` not 73 bytes (signature ‖ `expiry_ms`; a v1 consent has 65), recovery byte not 0–3/27–30, or `r`/`s` invalid |
+| 23 | consent signature not by the stake owner over this registration's text (another key, stake, service key, peer id, network, owner, registry or expiry, a v1 text, no `Nervos Message:` prefix, or no key recoverable) |
 | 24 | attestation lifetime over the cap: `expiry_ms − clock_ms` > 8 days (D24 A) |
+| 25 | the consent has expired: its `expiry_ms` ≤ `clock_ms` of the config cell |
+| 26 | update signed neither by the owner (with a signing lock) nor by the runner |
+| 27 | the consent's `expiry_ms` is more than 30 days after `clock_ms` of the config cell |
 
 ## 6. Worked examples
 
@@ -379,8 +432,11 @@ signature (10, `registry_attest_v1_signature_rejected`), `expiry_ms` more than 8
 `registry_create_stake_dep_after_dep_group_rejected`); a withdrawing DAO cell (19,
 `registry_create_stake_withdrawing_rejected`); 9,999.99999999 CKB (20, `registry_create_stake_below_min_rejected`);
 another key's deposit without its consent (21, `registry_create_stake_of_other_owner_without_consent_rejected`);
-a consent signature of another length (22) or for another stake, service key, peer id or network (23,
-`registry_create_consent_for_other_*_rejected`).
+a consent of another length (22) or for another stake, service key, peer id or network (23,
+`registry_create_consent_for_other_*_rejected`), a v1 consent (22 or 23, `registry_consent_v1_rejected`) or an
+expired one (25, `registry_consent_v2_expired_rejected`), or one that is valid for more than 30 days (27,
+`registry_consent_v2_expiry_too_far_rejected`). An owner change with the consent for the old owner is
+rejected too (23, `registry_consent_v2_other_owner_rejected`).
 
 *Runner refresh.* Inputs `[registry cell, runner wallet cell]`, outputs `[registry cell with new `expiry_ms` and
 `attestation_sig` (and optionally a new `endpoint` or `prekeys`; other fields the same, capacity ≥), runner key
@@ -422,7 +478,9 @@ as long as rule 5 holds.
 `csr-job-lock` (args = `registry_type_hash`, the hash of this registry type script) reads a registry cell as a
 **cell dep** (`RegistryV3`; anything else is error 10) and takes its `payout_lock_hash` as the lock of the cell
 that must receive the tip (`job-cell-standard.md`): the net inflow (Σ outputs − Σ inputs) to cells with that
-lock hash must be ≥ the tip, else error 11. It requires (F2) an input with the registry cell's runner hash
+lock hash must be ≥ the tip, else error 11, and it must come as plain cells, else error 21. Since a registration's
+attestation is only valid for its own registry type hash, AD14 (`job-cell-standard.md`) keeps it from serving two
+versions of the job lock. It requires (F2) an input with the registry cell's runner hash
 (dual-lock args of 64 or 32 bytes, the node's runner wallet cell), and (F5, D21 A, D24 A) exactly one config cell
 dep (the `csr-config-type` type hash for the registry's `config_id`) by which the attestation is valid: the
 signature by `monitor_pubkey` over `CSR-ATTEST-v2` with `registry_type_hash` = its own args (error 10),
@@ -444,19 +502,19 @@ contracts v3):
 
 | transaction | cycles |
 |-------------|-------:|
-| registry creation, `csr-registry` type script alone, consent by signature (tx minus a key-cell-only baseline) | 15,835,892 |
-| registry creation, whole tx, consent by input (type script + two system-lock inputs: wallet, runner key) | 11,364,077 |
-| registry creation, whole tx, consent by signature (type script + two system-lock inputs) | 19,316,645 |
-| runner-owned registration, whole tx (type script + one runner wallet input, consent by signature) | 17,607,081 |
-| runner refresh, whole tx (type script + dual lock + system lock) | 9,646,669 |
-| settlement into the runner wallet, whole tx (job lock + job type + system lock) | 9,622,456 |
-| config clock update, whole tx (`csr-config-type` + system lock) | 1,734,476 |
+| registry creation, `csr-registry` type script alone, consent by signature (tx minus a key-cell-only baseline) | 15,861,958 |
+| registry creation, whole tx, consent by input (type script + two system-lock inputs: wallet, runner key) | 11,253,503 |
+| registry creation, whole tx, consent by signature (type script + two system-lock inputs) | 19,125,685 |
+| runner-owned registration, whole tx (type script + one runner wallet input, consent by signature) | 17,523,497 |
+| runner refresh, whole tx (type script + dual lock + system lock) | 9,597,611 |
+| settlement into the runner wallet, whole tx (job lock + job type + system lock) | 9,601,769 |
+| config clock update, whole tx (`csr-config-type` + system lock) | 1,680,900 |
 
 Almost all of it is secp256k1 public-key recovery in `k256` (one for the attestation, one more for a consent
 signature; ~8M each), whose cost varies with the signature. Since v3 the job lock verifies the attestation
 signature too (D21 A), so a settlement costs one recovery more than in A8 (1,744,766). All stay far below the
-70M limit used by the tests. Binaries: `csr-registry` 96,088 bytes, `csr-job-lock` 93,680, `csr-config-type`
-23,488, `csr-job-type` 9,320, `csr-dual-lock` 1,944.
+70M limit used by the tests. Binaries: `csr-registry` 97,400 bytes, `csr-job-lock` 94,240, `csr-config-type`
+24,000, `csr-job-type` 9,920, `csr-dual-lock` 1,944.
 
 ## 9. Runner wallet (A8)
 
@@ -481,7 +539,7 @@ Worked examples (tests in `contracts/csr-contract-tests/tests/{registry,job}.rs`
 *Register (create)* (`registry_create_owned_by_runner_ok`). Inputs `[runner wallet cell(s)…]`, outputs
 `[registry cell (dual lock `runner` (32 bytes) or `runner ‖ runner`, data: `payout_lock_hash = runner_lock_hash`,
 `stake`, attestation, peer id, network, endpoint), wallet change]`, cell deps `[stake deposit, registry code, config cell, secp256k1 dep group]`
-(the stake first), witness 0 = `WitnessArgs { lock: runner signature, output_type: consent signature }`.
+(the stake first), witness 0 = `WitnessArgs { lock: runner signature, output_type: consent signature ‖ expiry_ms }`.
 
 *Register (update, new stake)* (`registry_runner_owned_changes_stake_with_consent_ok`; without the consent → 21).
 Inputs `[runner wallet cell(s)…, registry cell]`, outputs `[registry cell with the new stake and the given
@@ -489,8 +547,9 @@ attestation, wallet change]`, cell deps `[new stake deposit, …]`, consent in w
 updated, e.g. after the monitor disqualified a withdrawn deposit.
 
 *Refresh* (`registry_runner_owned_refresh_ok`). As the update, keeping `stake`: no stake dep, no consent.
-Inputs `[runner wallet cell(s)…, registry cell]`, outputs `[the same registry cell with only the attestation
-replaced, wallet change]`, cell deps `[registry code, config cell, dual lock, secp256k1 dep group]`. CSR builds
+Inputs `[runner wallet cell(s)…, registry cell]`, outputs `[the registry cell with the new attestation, the runner
+lock hash as payout and the endpoint of the runner's config; the other fields as in the verified input cell, wallet
+change]`, cell deps `[registry code, config cell, dual lock, secp256k1 dep group]`. CSR builds
 it with `csr register refresh` (or "Renew now" / `POST /api/registry/refresh`): it asks the monitor for a new
 attestation for the same node, key and stake and refuses one for another peer ID or key, or one that does not
 expire later than the current one.
@@ -499,8 +558,8 @@ expire later than the current one.
 every 30 minutes. When the cell is runner-owned and the attestation expires within 2 days (`RENEW_BEFORE_MS`,
 measured on the chain clock of the config cell, not the machine clock), it renews it as above. A failure is
 logged as a warning, shown on the dashboard (`renewal_error`) and retried after 30 minutes. The refresh spends a
-runner wallet cell, so, like a sweep, it is followed until committed (settings key `refresh_pending`); new job
-batches wait while it is pending, and it is given up after `SWEEP_PENDING_AFTER_BLOCKS` blocks. A registration
+runner wallet cell, so, like a sweep, it is stored in the wallet journal and followed (`docs/architecture.md`);
+new job batches wait until it is committed or definitely rejected, for at most 500 blocks. A registration
 owned by the operator (A7) cannot be renewed by the runner; only the owner's wallet can.
 
 *Remove* (`registry_runner_owned_destroy_ok`). Inputs `[runner wallet cell, registry cell]`, outputs `[wallet

@@ -58,8 +58,8 @@ Calls that write a buffer follow CKB's partial loading: `len_ptr` points to a u6
 | 7003 | `chain_read(kind, key, addr, len_ptr, offset)` | reads from the node; job runs only, 2 in local mode |
 | 7004 | `cells_query(script, script_len, script_type, addr, len_ptr, offset)` | indexer query; job runs only, 2 in local mode |
 | 7010 | `kv_get(key, key_len, addr, len_ptr, offset)` | 0, or 1 missing; 12 for an empty key or one over 256 B |
-| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key |
-| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing |
+| 7011 | `kv_put(key, key_len, val, val_len)` | 0; 10 quota exceeded; 11 key > 256 B or value > 1 MiB; 12 empty key; 13 a `delete_on_consume` rule for this key was applied before the key existed |
+| 7012 | `kv_delete(key, key_len)` | 0 / 1 missing; also drops the key's rules and consumed marker |
 | 7013 | `kv_mark_secret(key, key_len)` | entry is excluded from any export or backup; 0 / 1 missing |
 | 7014 | `delete_on_consume(key, key_len, outpoint)` | `outpoint` is 36 bytes (tx hash ‖ index u32 LE); the entry is deleted when that out point is consumed, even if the service is disabled; the key need not exist yet |
 | 7020 | `sign(msg32, sig_out64)` | see below |
@@ -67,11 +67,11 @@ Calls that write a buffer follow CKB's partial loading: `len_ptr` points to a u6
 | 7031 | `result_put(addr, len)` | result bytes; more than 65,536 bytes stops the run with `result_too_large` |
 | 7050 | `random_bytes(addr, len)` | `len` bytes (1–1024) from the operating system's CSPRNG; 11 above 1024, 12 for 0; never logged or stored by the host |
 
-**`chain_read`.** `kind` 0: live cell output (molecule `CellOutput`); 1: live cell data; both with `key` = 36-byte out point. `kind` 2: header (molecule `Header`); 3: transaction (molecule `Transaction`); both with `key` = 32-byte hash. Returns 0, 1 (dead or unknown) or 12 (unknown kind).
+**`chain_read`.** `kind` 0: live cell output (molecule `CellOutput`); 1: live cell data; both with `key` = 36-byte out point. `kind` 2: header (molecule `Header`); 3: transaction (molecule `Transaction`); both with `key` = 32-byte hash. Returns 0, 1 (dead or unknown), 11 (larger than 1 MiB) or 12 (unknown kind).
 
-**`cells_query`.** `script` is a molecule `Script` of at most 4096 bytes; `script_type` 0 = lock, 1 = type; the args are matched as a prefix. Writes a molecule `OutPointVec` (u32 LE count, then 36-byte out points) of at most 64 live cells, in indexer order. Returns 0, or 12 for a malformed script or script type.
+**`cells_query`.** `script` is a molecule `Script` of at most 4096 bytes; `script_type` 0 = lock, 1 = type; the args are matched as a prefix. Writes a molecule `OutPointVec` (u32 LE count, then 36-byte out points) of at most 64 live cells, in indexer order. Returns 0, or 12 for a malformed script, an invalid `hash_type` or an unknown script type. An indexer that is behind the tip is a failing node request.
 
-A failing node request stops the run (`script_error`). Time spent waiting for the node counts towards the wall-time limit.
+A failing node request stops the run (`script_error`). Time spent waiting for the node counts towards the wall-time limit, which also ends a waiting call.
 
 **`sign`.** The host signs with the service key: ECDSA secp256k1 over the SHA-256 digest of `"CSR-SERVICE-SIGN-v1\n" ‖ code_hash (32 B) ‖ msg32` and writes a 64-byte compact (r ‖ s) low-S signature. The prefix and code hash mean a service can never obtain a signature valid for a transaction, another service's message, or any other protocol.
 
@@ -85,11 +85,11 @@ A failing node request stops the run (`script_error`). Time spent waiting for th
 
 ### Cycle cost
 
-Every syscall costs 500 cycles, plus 1 cycle per 4 bytes moved between the VM and the host (rounded up), plus 100,000 cycles per node call (`chain_read`, `cells_query`). The extra charge counts against the cycle limit like VM instructions.
+Every syscall costs 500 cycles, plus 1 cycle per 4 bytes moved between the VM and the host (rounded up), plus 100,000 cycles per node call (`chain_read`, `cells_query`) and per storage write (`kv_put`, `kv_delete`, `kv_mark_secret`, `delete_on_consume`). `kv_get`, `kv_put` (old value), `kv_mark_secret`, the rules file, the first load of a cell's data hash and `chain_read` are charged for the full size of the object, not only for the part that is copied. The extra charge counts against the cycle limit like VM instructions.
 
 ### Limits
 
-Keys: 1–256 bytes. Values: at most 1 MiB. `result_put`: at most 65,536 bytes. `cells_query` script: at most 4096 bytes; answer: at most 64 cells. `debug`: at most 64 lines of 1 KB each, scanning at most 1024 bytes for the terminator. Memory is the fixed 4 MiB of the pinned ckb-vm. Cycles and wall time are set by runner configuration. Storage is subject to per-service and total quotas (code 10).
+Keys: 1–256 bytes. Values: at most 1 MiB. `result_put`: at most 65,536 bytes. `cells_query` script: at most 4096 bytes; answer: at most 64 cells. `debug`: at most 64 lines of 1 KB each, scanning at most 1024 bytes for the terminator. Memory is the fixed 4 MiB of the pinned ckb-vm. Cycles and wall time are set by runner configuration. Storage is subject to per-service and total quotas and to 256 write calls per run (code 10). `chain_read`: objects of at most 1 MiB (code 11). Skeleton: at most 65536 bytes, 64 inputs, 64 outputs, 32 cell deps and 32 header deps.
 
 ### What a runner must refuse
 
@@ -97,6 +97,7 @@ Keys: 1–256 bytes. Values: at most 1 MiB. `result_put`: at most 65,536 bytes. 
 * Network, file system, process and wall-clock access are not offered to services in any form.
 * A skeleton input that is a runner-owned cell (the runner wallet lock, a dual lock naming the runner lock hash, a job cell, or a registry cell) is rejected before signing and the run fails.
 * A skeleton containing a job cell is rejected.
+* A skeleton above the limits, with an out point used twice, an invalid `dep_type` or `hash_type`, or output capacities whose sum overflows is rejected before any node request.
 * A `sign` request is never signed over a bare digest; the domain prefix is mandatory.
 * Results over 65,536 bytes stop the run.
 

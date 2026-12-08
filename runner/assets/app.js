@@ -2,9 +2,12 @@
   'use strict';
   var NS = 'http://www.w3.org/2000/svg';
   var view = document.getElementById('view');
-  var state = { status: null, csrf: '', auth: true, pwReq: false };
+  // The CSRF token comes only in the login answer and lives in this tab's sessionStorage: a new tab logs in again.
+  function loadToken() { try { return sessionStorage.getItem('csr-token') || ''; } catch (x) { return ''; } }
+  function saveToken(t) { try { if (t) sessionStorage.setItem('csr-token', t); else sessionStorage.removeItem('csr-token'); } catch (x) { /* ignore */ } }
+  var state = { status: null, csrf: loadToken(), auth: true, pwReq: false };
   var timers = [];
-  var es = null;
+  var stream = null;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -45,18 +48,22 @@
   }
   function api(path, opts) {
     opts = opts || {};
-    var h = { Accept: 'application/json' };
+    var h = { Accept: 'application/json', 'X-CSR-Request': '1', 'X-CSRF-Token': state.csrf };
     var o = { method: opts.method || 'GET', headers: h, credentials: 'same-origin' };
     if (opts.body !== undefined) {
       h['Content-Type'] = 'application/json';
-      h['X-CSRF-Token'] = state.csrf;
       o.body = JSON.stringify(opts.body);
     }
     return fetch(path, o).then(function (r) {
-      if (r.status === 401) {
-        state.auth = false;
-        route();
-        throw new Error('authentication required');
+      if (r.status === 401 && path !== '/api/login') {
+        // A wrong password in a funds, sweep-address or update request is not the end of the session.
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (j.error === 'wrong password' || j.error === 'no password is set') throw new Error(j.error);
+          state.auth = false; state.csrf = ''; saveToken('');
+          stopStream();
+          route();
+          throw new Error('authentication required');
+        });
       }
       return r.json().then(function (j) {
         if (!r.ok && j.error === 'password_required') {
@@ -64,6 +71,11 @@
           throw new Error(j.detail || 'a dashboard password is required');
         }
         if (!r.ok && j.error === 'mainnet_locked') throw new Error(j.detail || 'Not available on mainnet yet.');
+        if (!r.ok && (j.error === 'changed' || j.error === 'deprecated' || j.error === 'needs_newer_csr')) {
+          var e = new Error(j.detail || j.error);
+          e.body = j;
+          throw e;
+        }
         if (!r.ok) throw new Error(j.error === 'busy' && j.detail ? 'The runner wallet is busy: ' + j.detail + '. Try again after the next block.' : j.error || 'HTTP ' + r.status);
         return j;
       });
@@ -79,6 +91,16 @@
     a.href = '#/settings';
     a.addEventListener('click', function () { setTimeout(function () { var t = document.getElementById('password-help'); if (t) t.scrollIntoView(); }, 0); });
     n.appendChild(a);
+    view.insertBefore(n, view.firstChild);
+  }
+  // Lists the approved services, so that an approval made while no password was set can be checked.
+  function approvedNotice() {
+    var list = (state.status && state.status.approved_services) || [];
+    var old = document.getElementById('approved-notice');
+    if (old) old.remove();
+    if (!list.length) return;
+    var n = el('div', 'msg', 'Approved services (' + list.length + '): ' + list.join(', ') + '. Check that you approved each of them; revoke the others on the Services page.');
+    n.id = 'approved-notice';
     view.insertBefore(n, view.firstChild);
   }
   function fmtUp(s) {
@@ -143,7 +165,7 @@
     f.addEventListener('submit', function (e) {
       e.preventDefault();
       api('/api/login', { method: 'POST', body: { password: i.value } }).then(function (j) {
-        state.csrf = j.csrf_token; state.auth = true; i.value = '';
+        state.csrf = j.csrf_token; saveToken(state.csrf); state.auth = true; i.value = '';
         connect();
         route();
       }).catch(function (x) { m.textContent = x.message; });
@@ -458,8 +480,8 @@
     function loadWallet() {
       var werr = null;
       Promise.all([api('/api/wallet').catch(function (x) { werr = x.message; return {}; }), api('/api/registry').catch(function () { return null; }),
-        api('/api/earnings').catch(function () { return null; }), api('/api/jobs').catch(function () { return null; })]).then(function (r) {
-        var w = r[0], reg = r[1], e = r[2], jobs = (r[3] && r[3].jobs) || [];
+        api('/api/earnings').catch(function () { return null; }), api('/api/jobs?limit=1').catch(function () { return null; })]).then(function (r) {
+        var w = r[0], reg = r[1], e = r[2], counts = (r[3] && r[3].counts) || {};
         cw.textContent = '';
         if (reg && reg.locked) {
           head(cw, 'Wallet & registration', 'MAINNET 1.x', 'warn');
@@ -481,6 +503,7 @@
         cw.appendChild(bal);
         if (werr) cw.appendChild(el('p', 'msg err', 'Wallet unavailable: ' + werr));
         if (w.sweep_warning) cw.appendChild(el('p', 'msg err', w.sweep_warning));
+        (w.lost_warnings || []).forEach(function (t) { cw.appendChild(el('p', 'msg err', t)); });
         var rows = [];
         if (reg && reg.registered) {
           var st = reg.stake;
@@ -514,13 +537,13 @@
         cr.textContent = '';
         var rt = (s.runtime && s.runtime.state) || 'off';
         head(cr, 'Service runtime', rt.toUpperCase(), rt);
-        function count(states) { return jobs.filter(function (j) { return states.indexOf(j.state) >= 0; }).length; }
+        function count(states) { return states.reduce(function (n, s) { return n + (counts[s] || 0); }, 0); }
         var tl = el('div', 'tiles sep three');
-        tl.appendChild(tile('Running', String(count(['Running', 'Submitting', 'Completed'])), '', 'sm'));
+        tl.appendChild(tile('Running', String(count(['Running', 'Submitting', 'Completed', 'Committed'])), '', 'sm'));
         tl.appendChild(tile('Waiting', String(count(['Discovered', 'Queued', 'Scheduled', 'Paused'])), '', 'sm'));
         tl.appendChild(tile('Settled', String(count(['Settled'])), '', 'sm'));
         cr.appendChild(tl);
-        kv(cr, [['Tips earned', e ? ckbShort(e.tips_shannons) + ' CKB' : '–', 'mono'], ['Settlements', e ? String(e.settlements.length) : '–'],
+        kv(cr, [['Tips earned', e ? ckbShort(e.tips_shannons) + ' CKB' : '–', 'mono'], ['Not confirmed yet', e ? ckbShort(e.unconfirmed_shannons) + ' CKB' : '–', 'mono'], ['Settlements', e ? String(e.settlements.length) : '–'],
           ['Reason', (s.runtime && s.runtime.reason) || 'running']]);
         var locked = s.network === 'mainnet' && !s.mainnet_runtime_unlocked;
         var tg = el('label', 'runtime-toggle' + (locked ? ' disabled' : ''));
@@ -587,7 +610,8 @@
     var go = el('button', 'btn primary', 'Update'); go.hidden = true;
     var sure = el('button', 'btn primary', 'Yes, download and install'); sure.hidden = true;
     var cancel = el('button', 'btn', 'Cancel'); cancel.hidden = true;
-    [check, go, sure, cancel].forEach(function (b) { b.type = 'button'; row.appendChild(b); });
+    var upwBox = el('input'); upwBox.type = 'password'; upwBox.autocomplete = 'current-password'; upwBox.placeholder = 'dashboard password'; upwBox.hidden = true;
+    [check, go, upwBox, sure, cancel].forEach(function (b) { b.type = b === upwBox ? 'password' : 'button'; row.appendChild(b); });
     [note, info, row, msg].forEach(function (x) { c.appendChild(x); });
     function say(cls, text) { msg.className = 'msg' + (cls ? ' ' + cls : ''); msg.textContent = text; }
     function link(u) { var a = el('a', '', 'Release notes'); a.href = u; a.target = '_blank'; a.rel = 'noopener noreferrer'; return a; }
@@ -608,19 +632,20 @@
         .then(function () { check.disabled = false; });
     });
     go.addEventListener('click', function () {
-      go.hidden = true; sure.hidden = false; cancel.hidden = false;
+      go.hidden = true; sure.hidden = false; cancel.hidden = false; upwBox.hidden = !state.pwReq;
       msg.className = 'msg'; msg.textContent = 'Download the release, verify its signature and install it? The runner restarts afterwards.';
     });
-    cancel.addEventListener('click', function () { go.hidden = false; sure.hidden = true; cancel.hidden = true; msg.textContent = ''; });
+    cancel.addEventListener('click', function () { go.hidden = false; sure.hidden = true; cancel.hidden = true; upwBox.hidden = true; msg.textContent = ''; });
     sure.addEventListener('click', function () {
       sure.disabled = cancel.disabled = check.disabled = true;
       msg.className = 'msg'; msg.textContent = 'Downloading and verifying the release (binary, SHA256SUMS, SHA256SUMS.sig)…';
-      api('/api/update/install', { method: 'POST', body: {} }).then(function (r) {
-        sure.hidden = cancel.hidden = true;
+      var upw = upwBox.value; upwBox.value = '';
+      api('/api/update/install', { method: 'POST', body: { password: upw } }).then(function (r) {
+        sure.hidden = cancel.hidden = true; upwBox.hidden = true;
         msg.className = 'msg ok'; msg.textContent = r.message || 'Update staged; the runner will restart.';
       }).catch(function (x) {
         msg.className = 'msg err'; msg.textContent = 'Update failed: ' + x.message;
-        sure.hidden = cancel.hidden = true; go.hidden = false;
+        sure.hidden = cancel.hidden = true; upwBox.hidden = true; go.hidden = false;
       }).then(function () { sure.disabled = cancel.disabled = check.disabled = false; });
     });
     return {
@@ -798,6 +823,9 @@
     ['registry.auto_renew', 'Auto renew the attestation', 'bool'],
     ['runtime.enabled', 'Runtime enabled', 'bool'],
     ['runtime.min_ckb_per_mcycle', 'Min CKB per Mcycle', 'number'],
+    ['runtime.expiry_margin', 'Skip jobs that expire within (blocks)', 'int'],
+    ['runtime.min_job_cycles', 'Cycles counted at least in the tip rate', 'int'],
+    ['runtime.confirmations', 'Blocks until a transaction is final', 'int'],
     ['limits.max_concurrent_jobs', 'Max concurrent jobs', 'int'],
     ['limits.max_cycles_per_job', 'Max cycles per job', 'int'],
     ['limits.max_job_wall_seconds', 'Max job wall seconds', 'int'],
@@ -853,6 +881,9 @@
       allowed.value = (getp(cfg, 'runtime.allowed_services') || []).join(',');
       var al = el('label', '', 'Allowed services (comma separated)'); al.htmlFor = 'f-allowed';
       f.appendChild(al); f.appendChild(allowed);
+      var spwl = el('label', '', 'Dashboard password (needed to change the sweep address)');
+      var spw = el('input'); spw.type = 'password'; spw.autocomplete = 'current-password'; spw.id = spwl.htmlFor = 'f-password';
+      f.appendChild(spwl); f.appendChild(spw);
       var b = el('button', 'btn primary', 'Save'); b.type = 'submit';
       var m = el('div', 'msg');
       f.appendChild(el('p')); f.appendChild(b); f.appendChild(m);
@@ -867,12 +898,25 @@
           setp(patch, fd[0], v);
         });
         setp(patch, 'runtime.allowed_services', allowed.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean));
+        if (spw.value) { patch.password = spw.value; spw.value = ''; }
         api('/api/settings', { method: 'PUT', body: patch }).then(function (r) {
           m.className = 'msg ok';
           m.textContent = 'Saved.' + (r.restart_required ? ' Restart required for some changes to take effect.' : '');
         }).catch(function (x) { m.className = 'msg err'; m.textContent = x.message; });
       });
       c.appendChild(f);
+      // Log out: this tab's session, or every session.
+      var lo = el('div', 'row');
+      [['Log out', false], ['Log out everywhere', true]].forEach(function (d) {
+        var lb = el('button', 'btn', d[0]); lb.type = 'button';
+        lb.addEventListener('click', function () {
+          api('/api/logout', { method: 'POST', body: { all: d[1] } }).catch(function () {}).then(function () {
+            stopStream(); state.csrf = ''; saveToken(''); state.auth = false; route();
+          });
+        });
+        lo.appendChild(lb);
+      });
+      c.appendChild(lo);
     }).catch(function (x) { c.appendChild(el('p', 'msg err', x.message)); });
   };
 
@@ -994,10 +1038,11 @@
           if (i.url) box.appendChild(linkNode('Link', i.url));
           if (i.source) box.appendChild(linkNode('Source', i.source));
           var pub = el('div', 'catalog-link');
-          pub.appendChild(el('span', 'k', 'Publisher '));
+          pub.appendChild(el('span', 'k', 'Manifest publisher (not verified) '));
           pub.appendChild(el('span', 'mono', short(i.publisher_address)));
           if (i.publisher_address) pub.appendChild(copyBtn(i.publisher_address));
           box.appendChild(pub);
+          if (i.publishers > 1) box.appendChild(el('p', 'msg err', CSRSvc.publishersNote(i)));
           box.appendChild(el('p', 'note', 'First seen ' + fmtDate(i.first_seen_ms) + ' · open jobs ' + (i.open_jobs || 0) + ' · tips waiting ' + ckbShort(i.tips_waiting_shannons || 0) + ' CKB'));
           var row = el('div', 'row');
           var dtl = el('div', 'svc-detail'); dtl.hidden = true;
@@ -1011,17 +1056,23 @@
             var b = el('button', 'btn', label); b.type = 'button'; b.disabled = off;
             b.addEventListener('click', function () {
               b.disabled = true;
-              api('/api/catalog/' + i.type_id + '/add', { method: 'POST', body: approve ? { approve: true } : {} })
+              api('/api/catalog/' + i.type_id + '/add', { method: 'POST', body: { approve: approve, service_id: i.service_id, outpoint: i.outpoint } })
                 .then(function () { msg.className = 'msg'; msg.textContent = ''; load(); })
-                .catch(function (x) { fail(x); b.disabled = off; });
+                .catch(function (x) {
+                  b.disabled = off;
+                  if (!x.body || x.body.error !== 'changed') { fail(x); return; }
+                  fail({ message: 'Nothing was added: this manifest has changed. Service ID now ' + x.body.service_id +
+                    ', manifest cell ' + x.body.outpoint + '. The list is being updated; check it again.' });
+                  api('/api/catalog/refresh', { method: 'POST', body: {} }).then(function () { setTimeout(loadCatalog, 2000); }).catch(function () {});
+                });
             });
             row.appendChild(b);
           }
           add('Add', false, !i.runnable);
-          add('Add & approve', true, !i.runnable || locked);
+          add('Add & approve', true, !i.runnable || i.deprecated || locked);
           box.appendChild(row);
           box.appendChild(dtl);
-          box.appendChild(el('p', 'note', 'Published by the address shown. Not reviewed by CSR. Approve only code you trust.'));
+          box.appendChild(el('p', 'note', 'The address is that of the manifest cell. It does not prove who published the manifest or wrote the code. Not reviewed by CSR. Approve only code you trust.'));
           cat.appendChild(box);
         });
         var un = j.unknown || [];
@@ -1043,8 +1094,11 @@
     function load() {
       loadCatalog();
       Promise.all([api('/api/services'), api('/api/catalog').catch(function () { return { items: [] }; })]).then(function (res) {
-        var list = res[0], byId = {};
-        (res[1].items || []).forEach(function (i) { if (i.added) byId[(i.service_id || '').toLowerCase()] = i; });
+        var list = res[0], byType = {};
+        // A service shows the manifest it was added with: the manifest cell (type ID) the operator approved, and
+        // only while that manifest still names the same service ID. Another publisher's manifest for the same
+        // code is never taken in its place.
+        (res[1].items || []).forEach(function (i) { if (i.added && i.type_id) byType[String(i.type_id).toLowerCase()] = i; });
         clear(c);
         if (!list.length) {
           var p = el('p', 'note', 'Services published on chain appear below. Nothing runs until you approve it. Developers can test locally with ');
@@ -1059,7 +1113,8 @@
         t.appendChild(h);
         list.forEach(function (s) {
           var r = el('tr');
-          var item = byId[(s.service_id || s.code_hash || '').toLowerCase()] || null;
+          var item = s.manifest_type_id ? (byType[String(s.manifest_type_id).toLowerCase()] || null) : null;
+          if (item && String(item.service_id || '').toLowerCase() !== String(s.service_id || s.code_hash || '').toLowerCase()) item = null;
           var mf = item || {};
           var dn = CSRSvc.displayName(s, item);
           var nm = el('td', '', dn.title);
@@ -1074,7 +1129,12 @@
           var cu = CSRSvc.explorerTxUrl(links().explorer, s.outpoint || (item && item.code_cell));
           if (cu) { var cd = el('div', 'note'); cd.appendChild(extLink('Code cell in explorer', cu)); ch.appendChild(cd); }
           r.appendChild(ch);
-          var st = el('td'); st.appendChild(pill(s.status)); r.appendChild(st);
+          var st = el('td'); st.appendChild(pill(s.status));
+          if (s.storage_error) {
+            st.appendChild(chip('Storage error', 'warn'));
+            st.appendChild(el('div', 'note', 'The deletion rules cannot be read (' + s.storage_error + '). They are not applied, and no jobs of this service are run. Stop CSR, then restore rules.bin of this service from a backup, or move it away and accept that its rules are lost.'));
+          }
+          r.appendChild(st);
           [s.storage_bytes + ' B', s.jobs, s.earned_shannons].forEach(function (x) { r.appendChild(el('td', '', String(x))); });
           var a = el('td');
           var dr = el('tr', 'svc-detail'); dr.hidden = true;
@@ -1091,6 +1151,7 @@
           verbs.forEach(function (v) {
             var b = el('button', 'btn', v);
             b.type = 'button';
+            if (v === 'disable' || v === 'revoke') b.title = 'Stops the service, also a run that is active now. A transaction that was already sent cannot be recalled. Stored data is kept.';
             b.addEventListener('click', function () {
               if (v !== 'approve') return act(s.service_id || s.code_hash, v);
               openDetail();
@@ -1139,18 +1200,21 @@
     var arow = addr;
     var to = el('input'); to.placeholder = 'to: ckb1…/ckt1… address'; to.size = 50;
     var amt = el('input'); amt.placeholder = 'CKB'; amt.size = 10;
+    var spw = el('input'); spw.type = 'password'; spw.autocomplete = 'current-password'; spw.placeholder = 'dashboard password'; spw.size = 20;
     var send = el('button', 'btn', 'Send'); send.type = 'button';
     send.addEventListener('click', function () {
       if (!to.value.trim() || !amt.value.trim()) return say('Enter the address and the amount.', true);
-      api('/api/wallet/send', { method: 'POST', body: { to: to.value.trim(), ckb: amt.value.trim() } })
+      if (state.pwReq && !spw.value) return say('Enter the dashboard password to send.', true);
+      var pw = spw.value; spw.value = '';
+      api('/api/wallet/send', { method: 'POST', body: { to: to.value.trim(), ckb: amt.value.trim(), password: pw } })
         .then(function (j) { say('Sent: ' + j.tx_hash); load(); })
         .catch(function (x) { say(x.message, true); });
     });
-    var srow = el('div', 'row'); [to, amt, send].forEach(function (n) { srow.appendChild(n); });
+    var srow = el('div', 'row'); [to, amt, spw, send].forEach(function (n) { srow.appendChild(n); });
     [el('h3', '', 'Runner address'), arow, info, el('h3', '', 'Send'), srow].forEach(function (n) { c.appendChild(n); });
 
     var cr = card('Stake and registration');
-    cr.appendChild(el('p', '', 'The stake is a Nervos DAO deposit of at least 10,000 CKB in your own wallet; it stays there. Its owner consents by signing a one-line text.'));
+    cr.appendChild(el('p', '', 'The stake is a Nervos DAO deposit of at least 10,000 CKB in your own wallet; it stays there. Its owner consents by signing a one-line text, which names this deposit, this runner as owner of the registration, the registry and an expiry.'));
     // Auto renew (registry.auto_renew, on by default): its own setting, independent of the service runtime.
     var autoBox = el('div', 'setting');
     var autoTxt = el('div');
@@ -1176,10 +1240,10 @@
     var getText = el('button', 'btn', 'Show text to sign'); getText.type = 'button';
     var textBox = el('div'); textBox.hidden = true;
     var text = el('textarea'); text.readOnly = true; text.rows = 4; text.cols = 70; text.setAttribute('aria-label', 'Text to sign');
-    var owner = el('p');
+    var owner = el('p'), until = el('p'), consentFor = null; // stake and expiry of the text shown
     var trow = el('div', 'row'); trow.appendChild(text); trow.appendChild(copyBtn(function () { return text.value; }, text));
-    [el('label', '', 'Text to sign'), trow, owner,
-      el('p', '', 'Sign this text in your wallet with the address of the DAO deposit (Neuron: Tools → Sign/Verify Message) and paste the signature below.')]
+    [el('label', '', 'Text to sign'), trow, owner, until,
+      el('p', '', 'Sign this text in your wallet with the address of the DAO deposit (Neuron: Tools → Sign/Verify Message), paste the signature below and register before the consent expires.')]
       .forEach(function (n) { textBox.appendChild(n); });
     var sig = el('input'); sig.placeholder = 'Signature 0x…'; sig.size = 50; sig.setAttribute('aria-label', 'Signature');
     var reg = el('button', 'btn', 'Register'); reg.type = 'button';
@@ -1194,13 +1258,16 @@
       api('/api/registry/consent-message', { method: 'POST', body: { stake: stake.value.trim() } }).then(function (j) {
         text.value = j.message;
         owner.textContent = 'Stake owner: ' + j.stake_owner_address;
+        until.textContent = 'The consent expires on ' + new Date(j.expiry_ms).toLocaleString() + '.';
+        consentFor = { stake: stake.value.trim(), expiry: j.expiry_ms };
         textBox.hidden = false;
         say('');
       }).catch(function (x) { say(x.message, true); });
     });
     reg.addEventListener('click', function () {
       if (!stake.value.trim() || !sig.value.trim()) return say('Enter the stake and the signature.', true);
-      api('/api/registry/create', { method: 'POST', body: { stake: stake.value.trim(), consent: sig.value.trim() } })
+      if (!consentFor || consentFor.stake !== stake.value.trim()) return say('Show the text to sign for this stake first: its expiry is needed.', true);
+      api('/api/registry/create', { method: 'POST', body: { stake: stake.value.trim(), consent: sig.value.trim(), consent_expiry_ms: consentFor.expiry } })
         .then(function (j) { say((j.updated ? 'Registration updated: ' : 'Registered: ') + j.tx_hash); load(); })
         .catch(function (x) { say(x.message, true); });
     });
@@ -1244,10 +1311,13 @@
         if (werr) { info.appendChild(el('p', 'msg err', 'Wallet unavailable: ' + werr)); }
         else dl(info, [
           ['Balance', ckb(w.capacity_shannons)],
+          ['Free to use now', ckb(w.spendable_shannons)],
+          ['Pending transactions', String((w.pending || []).filter(function (x) { return x.state === 'sent'; }).length)],
           ['Sweep to', w.sweep_address || 'not set (payout.sweep_address)'],
           ['Sweep', w.sweep_amount_ckb + ' CKB when the wallet reaches ' + w.sweep_threshold_ckb + ' CKB'],
           ['Last sweep', ls ? ckb(ls.amount_shannons) + ' – ' + new Date(ls.at_ms).toLocaleString() : 'never'],
         ]);
+        (w.lost_warnings || []).forEach(function (t) { info.appendChild(el('p', 'msg err', t)); });
         if (r[1].locked) return;
         reg.textContent = r[1].registered ? 'Update stake' : 'Register';
         rinfo.textContent = '';
@@ -1293,15 +1363,28 @@
 
   var JOB_TABS = [
     ['Pending', ['Discovered', 'Queued', 'Scheduled']],
-    ['Active', ['Running', 'Paused', 'Completed', 'Submitting']],
+    ['Active', ['Running', 'Paused', 'Completed', 'Submitting', 'Committed']],
     ['Closed', ['Settled']],
     ['Failed', ['Failed', 'Rejected', 'Expired', 'Lost']],
   ];
   function ckb(sh) { return typeof sh === 'number' ? (sh / 1e8).toFixed(8).replace(/\.?0+$/, '') + ' CKB' : '–'; }
   function short(h) { return h && h.length > 20 ? h.slice(0, 10) + '…' + h.slice(-6) : (h || '–'); }
 
+  var NOT_RUN = {
+    expired: 'Expired', expires_too_soon: 'Expires too soon', bad_trigger: 'Invalid trigger',
+    payload_too_large: 'Payload too large', underfunded: 'Underfunded', trigger_not_due: 'Trigger not due yet',
+    above_max_cycles: 'Above the cycle limit', below_min_rate: 'Below the minimum tip rate',
+    service_failing: 'Skipped: too many failed runs of this service', waiting_for_cell: 'Waits for a cell to be spent',
+    storage_unreadable: 'The deletion rules of this service cannot be read (see Services)',
+    not_verified: 'The job cell could not be verified', refund_lock_unknown: 'Refund lock not found',
+    fee_above_limit: 'Its fee limit is too low', check_failed: 'The node gave no answer, checked again later',
+    runner_not_ready: 'This runner cannot settle jobs now (registration, attestation or wallet)'
+  };
+
   pages.jobs = function (root) {
     var c = card('Jobs');
+    var nc = card('Jobs not run now');
+    var notRun = el('div');
     var tabs = el('div', 'row');
     var table = el('div');
     var detail = el('div');
@@ -1309,13 +1392,38 @@
     var open = null;
     JOB_TABS.forEach(function (t, i) {
       var b = el('button', 'btn', t[0]); b.type = 'button';
-      b.addEventListener('click', function () { cur = i; load(); });
+      b.addEventListener('click', function () { cur = i; before = null; newer = []; load(); });
       tabs.appendChild(b);
     });
-    c.appendChild(tabs); c.appendChild(table);
+    // Page by page: `before` of the shown page, and of the newer ones.
+    var before = null, newer = [];
+    var pager = el('div', 'row');
+    var prev = el('button', 'btn', 'Newer'), next = el('button', 'btn', 'Older');
+    prev.type = next.type = 'button'; prev.hidden = next.hidden = true;
+    var older = null;
+    prev.addEventListener('click', function () { before = newer.pop() || null; load(); });
+    next.addEventListener('click', function () { newer.push(before); before = older; load(); });
+    pager.appendChild(prev); pager.appendChild(next);
+    c.appendChild(tabs); c.appendChild(table); c.appendChild(pager);
     root.appendChild(c);
     lockedTop(root);
     root.appendChild(detail);
+    nc.appendChild(notRun);
+    root.appendChild(nc);
+    function showNotRun(cells) {
+      notRun.textContent = '';
+      if (!cells.length) { notRun.appendChild(el('p', 'msg', 'None.')); return; }
+      var t = el('table'), h = el('tr');
+      ['Job cell', 'Service', 'Trigger', 'Tip', 'Reason'].forEach(function (x) { h.appendChild(el('th', '', x)); });
+      t.appendChild(h);
+      cells.forEach(function (x) {
+        var r = el('tr');
+        [short(x.outpoint), short(x.code_hash), x.trigger, ckb(x.tip_shannons), NOT_RUN[x.reason] || x.reason]
+          .forEach(function (v) { r.appendChild(el('td', '', v)); });
+        t.appendChild(r);
+      });
+      notRun.appendChild(t);
+    }
     function showDetail(id) {
       open = id;
       api('/api/jobs/' + id).then(function (j) {
@@ -1324,7 +1432,9 @@
         dl(d, [
           ['Outpoint', j.outpoint], ['Service', j.code_hash], ['Kind', j.kind], ['Trigger', j.trigger],
           ['Tip', ckb(j.tip_shannons)], ['Tip rate (CKB/M cycles)', j.tip_rate], ['Cycles used', j.cycles == null ? '–' : j.cycles],
-          ['State', j.state], ['Result tx', j.result_tx || '–'], ['Result', j.result_hex || '–'], ['Error', j.error || '–'],
+          ['State', j.state], ['Waits for', j.waits_for || '–'], ['Result tx', j.result_tx || '–'],
+          ['Result', j.data_removed ? 'no longer stored' : (j.result_hex || '–')],
+          ['Result size', j.result_bytes == null ? '–' : j.result_bytes + ' bytes (the first 16384 are stored)'], ['Error', j.error || '–'],
           ['Limits', 'cycles ' + j.limits.max_cycles + ', memory ' + j.limits.max_memory_mb + ' MiB, wall ' + j.limits.max_wall_seconds + ' s'],
         ]);
         d.appendChild(el('h2', '', 'Timeline'));
@@ -1342,10 +1452,14 @@
     }
     function load() {
       Array.prototype.forEach.call(tabs.children, function (b, i) { b.className = 'btn' + (i === cur ? ' primary' : ''); });
-      api('/api/jobs').then(function (j) {
+      var tab = cur, from = before;
+      api('/api/jobs?states=' + JOB_TABS[cur][1].join(',') + (before == null ? '' : '&before=' + before)).then(function (j) {
+        if (tab !== cur || from !== before) return;
+        older = j.next;
+        prev.hidden = !newer.length; next.hidden = older == null;
+        showNotRun(j.not_run || []);
         table.textContent = '';
-        var states = JOB_TABS[cur][1];
-        var list = j.jobs.filter(function (x) { return states.indexOf(x.state) >= 0; });
+        var list = j.jobs;
         if (!list.length) { table.appendChild(el('p', 'msg', 'No jobs.')); return; }
         var t = el('table'), h = el('tr');
         ['ID', 'Service', 'Kind', 'Trigger', 'Tip', 'Tip rate', 'Cycles', 'Result tx', 'Status'].forEach(function (x) { h.appendChild(el('th', '', x)); });
@@ -1383,7 +1497,7 @@
       }).catch(function () {});
       api('/api/earnings').then(function (e) {
         info.textContent = '';
-        dl(info, [['Runner wallet', ckb((e.wallet || {}).capacity_shannons)], ['Tips earned (verified on chain)', ckb(e.tips_shannons)], ['Fees paid', ckb(e.fees_shannons)]]);
+        dl(info, [['Runner wallet', ckb((e.wallet || {}).capacity_shannons)], ['Tips earned (confirmed)', ckb(e.tips_shannons)], ['Tips not confirmed yet', ckb(e.unconfirmed_shannons)], ['Fees paid', ckb(e.fees_shannons)]]);
         var days = {};
         e.settlements.forEach(function (x) {
           var d = new Date((x.t || 0) * 1000).toISOString().slice(0, 10);
@@ -1486,18 +1600,22 @@
     state.status = s;
     updateBadge();
     if (onStatus) onStatus();
+    var nm = location.hash.replace(/^#\//, '') || 'overview';
+    if (state.auth && (nm === 'overview' || nm === 'services') && !document.getElementById('approved-notice')) approvedNotice();
   }
 
   function route() {
     timers.forEach(clearInterval); timers = []; onStatus = null;
     var name = (location.hash.replace(/^#\//, '') || 'overview');
-    if (!pages[name]) name = 'overview';
+    // Only own entries: the name comes from the URL, and names like "__proto__" or "constructor" are inherited.
+    if (!Object.prototype.hasOwnProperty.call(pages, name)) name = 'overview';
     document.querySelectorAll('#nav a').forEach(function (a) {
       a.className = a.getAttribute('href') === '#/' + name ? 'active' : '';
     });
     if (!state.auth) return renderLogin();
     view.textContent = '';
     pages[name](view);
+    if (name === 'overview' || name === 'services') approvedNotice();
     if (!state.pwReq && (name === 'wallet' || name === 'settings')) {
       pwNotice('No dashboard password is set: sending CKB, registration, service actions and settings changes are refused until you set one with "csr set-password".');
     }
@@ -1506,12 +1624,42 @@
   function poll() {
     api('/api/status').then(setStatus).catch(function () {});
   }
+  // The status stream is a plain fetch that sends the token (an EventSource cannot send headers). It ends when the
+  // session ends; the poll below takes over.
+  function stopStream() {
+    if (stream) { stream.abort(); stream = null; }
+  }
   function connect() {
-    if (es) es.close();
-    if (!window.EventSource) return;
-    es = new EventSource('/api/events');
-    es.addEventListener('status', function (e) {
-      try { setStatus(JSON.parse(e.data)); } catch (x) { /* ignore */ }
+    stopStream();
+    if (!window.AbortController || !window.TextDecoder) return;
+    var ctl = new AbortController();
+    stream = ctl;
+    fetch('/api/events', {
+      credentials: 'same-origin', signal: ctl.signal,
+      headers: { Accept: 'text/event-stream', 'X-CSR-Request': '1', 'X-CSRF-Token': state.csrf }
+    }).then(function (r) {
+      if (!r.ok || !r.body) throw new Error('no stream');
+      var rd = r.body.getReader(), dec = new TextDecoder(), buf = '';
+      function pump() {
+        return rd.read().then(function (x) {
+          if (x.done) return;
+          buf += dec.decode(x.value, { stream: true });
+          var parts = buf.split('\n\n');
+          buf = parts.pop();
+          parts.forEach(function (block) {
+            var ev = '', data = [];
+            block.split('\n').forEach(function (ln) {
+              if (ln.indexOf('event:') === 0) ev = ln.slice(6).trim();
+              else if (ln.indexOf('data:') === 0) data.push(ln.slice(5).replace(/^ /, ''));
+            });
+            if (ev === 'status') { try { setStatus(JSON.parse(data.join('\n'))); } catch (e) { /* ignore */ } }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () { /* the poll continues */ }).then(function () {
+      if (stream === ctl) stream = null;
     });
   }
 
@@ -1529,10 +1677,12 @@
   });
 
   window.addEventListener('hashchange', route);
-  fetch('/api/session', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (s) {
-    state.csrf = s.csrf_token; state.auth = s.authenticated; state.pwReq = s.password_required;
+  fetch('/api/session', { credentials: 'same-origin', headers: { 'X-CSR-Request': '1' } }).then(function (r) { return r.json(); }).then(function (s) {
+    state.pwReq = s.password_required;
+    // The answer has no token: a tab without one (a new tab) has to log in.
+    state.auth = s.authenticated && (!s.password_required || !!state.csrf);
     route();
     if (state.auth) { poll(); connect(); }
   }).catch(function () { view.textContent = 'Cannot reach CSR.'; });
-  setInterval(function () { if (state.auth && (!es || es.readyState !== 1)) poll(); }, 10000);
+  setInterval(function () { if (state.auth && !stream) poll(); }, 10000);
 })();

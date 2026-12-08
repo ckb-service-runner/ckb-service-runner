@@ -3,38 +3,46 @@
 
 use crate::chain::{ckb_to_shannons, Chain, CKB};
 use crate::config::Config;
+use crate::db::Db;
+use crate::journal;
 use ckb_types::{bytes::Bytes, core::ScriptHashType, packed, prelude::*};
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Settings key of the refresh transaction that is not committed yet: `<tx hash>:<block at sending>`.
-pub const REFRESH_PENDING: &str = "refresh_pending";
-/// A pending runner transaction is given up after this many blocks (the keeper's rule).
-pub const SWEEP_PENDING_AFTER_BLOCKS: u64 = crate::keeper::SWEEP_PENDING_AFTER_BLOCKS;
-
 /// Whether a registry refresh is not committed yet.
-pub fn refresh_pending(db: &crate::db::Db) -> bool {
-    db.get_setting(REFRESH_PENDING)
-        .map(|v| v.is_some_and(|s| !s.is_empty()))
-        .unwrap_or(true)
+pub fn refresh_pending(db: &Db) -> bool {
+    !matches!(db.journal_pending(journal::REFRESH), Ok(None))
+}
+
+/// Whether a sweep is not committed yet.
+pub fn sweep_pending(db: &Db) -> bool {
+    !matches!(db.journal_pending(journal::SWEEP), Ok(None))
 }
 
 /// Why the runner wallet is in use right now (keeper submission, sweep or registry refresh), read from the
-/// database; `None` when it is free.
-pub fn busy_reason(db: &crate::db::Db) -> Option<String> {
+/// wallet journal; `None` when it is free. The journal itself keeps two transactions from using one cell.
+pub fn busy_reason(db: &Db) -> Option<String> {
     if refresh_pending(db) {
         return Some("an attestation refresh is pending".into());
     }
-    let submitting = db
-        .runs_in(&[crate::keeper::SUBMITTING])
-        .map(|r| r.len())
-        .unwrap_or(1);
-    let sweep = db
-        .get_setting("sweep_pending")
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.is_empty());
-    wallet_busy(submitting, sweep)
+    wallet_busy(db.settlements_pending().unwrap_or(1), sweep_pending(db))
+}
+
+/// Follows the wallet's transactions in the CLI, which may run without the daemon. `resend` = the ones that the
+/// node does not know are sent again. Without the node's answers everything stays reserved.
+pub async fn follow(chain: &Chain, cfg: &Config, db: &Db, resend: bool) -> Result<(), String> {
+    if !db.journal_active()? {
+        return Ok(());
+    }
+    let client = crate::node::rpc::RpcClient::new(&cfg.node.rpc_url);
+    let polled = crate::node::poll(&client, &cfg.network).await;
+    let follow = journal::Follow {
+        tip: chain.tip_number().await?,
+        confirmations: cfg.runtime.confirmations,
+        synced: polled.report.state == crate::node::r2::R2State::Synced,
+        resend,
+    };
+    journal::follow(db, chain, follow).await.map(|_| ())
 }
 
 /// File in the network's data directory that remembers the last sweep.
@@ -55,26 +63,20 @@ fn lock_of(network: &str, address: &str) -> Result<packed::Script, String> {
         .build())
 }
 
-/// `{"tx_hash", "amount_shannons", "at_ms"}` of the last sweep, or `null`.
-pub fn last_sweep(net_dir: &Path) -> Value {
+/// `{"tx_hash", "amount_shannons", "at_ms"}` of the last sweep, or `null`. It is in the journal; earlier
+/// versions wrote a file.
+pub fn last_sweep(db: &Db, net_dir: &Path) -> Value {
+    if let Ok(Some(e)) = db.journal_last(journal::SWEEP) {
+        if let Some(amount) = e.amount {
+            let at_ms = e.t.saturating_mul(1000);
+            return json!({"tx_hash": e.tx_hash, "amount_shannons": amount, "at_ms": at_ms});
+        }
+    }
     std::fs::read_to_string(net_dir.join(LAST_SWEEP))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_object)
         .unwrap_or(Value::Null)
-}
-
-fn record_sweep(net_dir: &Path, tx_hash: &str, amount: u64) -> Result<(), String> {
-    let at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let v = json!({"tx_hash": tx_hash, "amount_shannons": amount, "at_ms": at_ms});
-    let f = net_dir.join(LAST_SWEEP);
-    let tmp = net_dir.join(format!("{LAST_SWEEP}.tmp"));
-    std::fs::write(&tmp, v.to_string() + "\n")
-        .and_then(|_| std::fs::rename(&tmp, &f))
-        .map_err(|e| format!("cannot write {}: {e}", f.display()))
 }
 
 /// Warning when earnings pile up on the hot key and no sweep address is set.
@@ -102,22 +104,30 @@ pub fn wallet_busy(submitting_runs: usize, sweep_pending: bool) -> Option<String
     }
 }
 
-/// `csr wallet status` / `GET /api/wallet`.
-pub async fn status(chain: &Chain, cfg: &Config, net_dir: &Path) -> Result<Value, String> {
+/// `csr wallet status` / `GET /api/wallet`. `pending` are the transactions that are not final, `lost` the
+/// ones that were replaced or rejected after they may have been reported as sent.
+pub async fn status(chain: &Chain, cfg: &Config, db: &Db, net_dir: &Path) -> Result<Value, String> {
     let capacity = chain.wallet_capacity().await?;
     let sweep_warning = sweep_warning(
         cfg.payout.sweep_address(),
         capacity,
         cfg.payout.sweep_threshold_ckb,
     );
+    let lost = db.journal_lost(crate::run::now())?;
+    let pending = db.journal_open()?;
+    let pending = pending.iter().filter(|e| e.kind != journal::SETTLEMENT);
     Ok(json!({
         "address": chain.runner_address(),
         "capacity_shannons": capacity,
+        "spendable_shannons": chain.spendable_capacity().await?,
         "sweep_warning": sweep_warning,
         "sweep_address": cfg.payout.sweep_address(),
         "sweep_threshold_ckb": cfg.payout.sweep_threshold_ckb,
         "sweep_amount_ckb": cfg.payout.sweep_amount_ckb,
-        "last_sweep": last_sweep(net_dir),
+        "last_sweep": last_sweep(db, net_dir),
+        "pending": pending.map(|e| e.to_json()).collect::<Vec<_>>(),
+        "lost": lost.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+        "lost_warnings": lost.iter().map(journal::lost_warning).collect::<Vec<_>>(),
     }))
 }
 
@@ -128,7 +138,7 @@ pub async fn send(chain: &Chain, to: &str, ckb: &str) -> Result<Value, String> {
     if amount < 61 * CKB {
         return Err("the amount must be at least 61 CKB (a cell needs 61 CKB)".into());
     }
-    let tx_hash = chain.wallet_send(lock, amount).await?;
+    let tx_hash = chain.wallet_send(journal::SEND, lock, amount).await?;
     tracing::info!(
         "runner wallet: sent {} CKB to {to} in {tx_hash}",
         amount as f64 / CKB as f64
@@ -137,14 +147,14 @@ pub async fn send(chain: &Chain, to: &str, ckb: &str) -> Result<Value, String> {
 }
 
 /// One sweep: with a sweep address and at least `sweep_threshold_ckb` in the wallet, sends exactly
-/// `sweep_amount_ckb` there and records it.
-pub async fn sweep(chain: &Chain, cfg: &Config, net_dir: &Path) -> Result<Value, String> {
+/// `sweep_amount_ckb` there. Cells that other transactions use do not count.
+pub async fn sweep(chain: &Chain, cfg: &Config) -> Result<Value, String> {
     let none = json!({"swept": false, "tx_hash": null, "amount_shannons": null});
     let Some(addr) = cfg.payout.sweep_address() else {
         return Ok(none);
     };
     let lock = lock_of(chain.network(), addr)?;
-    let have = chain.wallet_capacity().await?;
+    let have = chain.spendable_capacity().await?;
     let threshold = cfg
         .payout
         .sweep_threshold_ckb
@@ -158,8 +168,7 @@ pub async fn sweep(chain: &Chain, cfg: &Config, net_dir: &Path) -> Result<Value,
         .sweep_amount_ckb
         .checked_mul(CKB)
         .ok_or("payout.sweep_amount_ckb is too large")?;
-    let tx_hash = chain.wallet_send(lock, amount).await?;
-    record_sweep(net_dir, &tx_hash, amount)?;
+    let tx_hash = chain.wallet_send(journal::SWEEP, lock, amount).await?;
     tracing::info!(
         "runner wallet: swept {} CKB to {addr} in {tx_hash} (wallet held {} CKB)",
         cfg.payout.sweep_amount_ckb,
@@ -173,14 +182,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn last_sweep_round_trip() {
+    fn last_sweep_comes_from_the_journal() {
         let tmp = crate::test_tmp();
-        assert_eq!(last_sweep(tmp.path()), Value::Null);
-        record_sweep(tmp.path(), "0xab", 5).unwrap();
-        let v = last_sweep(tmp.path());
-        assert_eq!(v["tx_hash"], "0xab");
-        assert_eq!(v["amount_shannons"], 5);
+        let db = Db::open_memory();
+        assert_eq!(last_sweep(&db, tmp.path()), Value::Null);
+        // Of an earlier version.
+        let old = json!({"tx_hash": "0xab", "amount_shannons": 5, "at_ms": 7});
+        std::fs::write(tmp.path().join(LAST_SWEEP), old.to_string()).unwrap();
+        assert_eq!(last_sweep(&db, tmp.path()), old);
+        let new = journal::New {
+            tx_hash: "0xcd".into(),
+            kind: journal::SWEEP,
+            job: None,
+            amount: Some(6),
+            inputs: vec![],
+            raw: vec![],
+            sent_block: 1,
+        };
+        db.wallet_transaction(journal::SWEEP, |_| Ok(Some(((), new)))).unwrap();
+        let v = last_sweep(&db, tmp.path());
+        assert_eq!((&v["tx_hash"], &v["amount_shannons"]), (&json!("0xcd"), &json!(6)));
         assert!(v["at_ms"].as_u64().unwrap() > 0);
+        assert!(sweep_pending(&db) && busy_reason(&db).unwrap().contains("sweep"));
+        // The next one waits.
+        let e = db.wallet_transaction(journal::SWEEP, |_| Ok(None::<((), _)>)).unwrap_err();
+        assert!(e.contains("still pending"), "{e}");
     }
 
     #[test]

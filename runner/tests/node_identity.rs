@@ -49,7 +49,8 @@ fn node(node_id: &'static str, net: bool, calls: Calls) -> u16 {
         let result = match method.as_str() {
             "get_blockchain_info" => json!({"chain": "ckb_testnet", "is_initial_block_download": false}),
             "sync_state" => json!({"ibd": false, "best_known_block_number": "0x3e8"}),
-            "get_tip_header" => json!({"number": "0x3e8", "hash": "0xab", "epoch": "0x1"}),
+            "get_tip_header" => json!({"number": "0x3e8", "hash": "0xab", "epoch": "0x1", "timestamp": format!("0x{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis())}),
+            "get_block_hash" => json!("0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606"),
             "local_node_info" => json!({"version": "0.210.0", "node_id": node_id}),
             "get_peers" => json!([{"is_outbound": true, "node_id": "QmSomebodyElse"}]),
             "get_indexer_tip" => json!({"block_number": "0x3e8"}),
@@ -74,7 +75,7 @@ fn monitor(proofs: Calls) -> u16 {
             proofs.lock().unwrap().push((path.to_string(), serde_json::from_str(body).unwrap()));
             (200, r#"{"ok":true}"#.into())
         }
-        "/v1/monitor" => (200, format!(r#"{{"p2p_address":"/ip4/203.0.113.7/tcp/8115/p2p/{MONITOR_PEER}"}}"#)),
+        "/v1/monitor" => (200, format!(r#"{{"p2p_address":"/ip4/34.120.1.7/tcp/8115/p2p/{MONITOR_PEER}"}}"#)),
         "/v1/network" => (200, r#"{"nodes_total":1,"nodes_reachable":1,"updated_at":1}"#.into()),
         _ => (404, r#"{"error":"not_found"}"#.into()),
     })
@@ -102,7 +103,7 @@ fn setup(node_port: u16, monitor_port: u16, key_mode: u32) -> (tempfile::TempDir
     std::fs::write(
         &cfg,
         format!(
-            "[node]\nrpc_url = \"http://127.0.0.1:{node_port}\"\np2p_key_file = \"{}\"\n[dashboard]\nbind = \"127.0.0.1:{dash}\"\n[ranking]\njoin = true\nping_mode = \"outbound\"\n[monitor]\nurl = \"http://127.0.0.1:{monitor_port}\"\npubkey = \"{}\"\n",
+            "[node]\nrpc_url = \"http://127.0.0.1:{node_port}\"\np2p_key_file = '{}'\n[dashboard]\nbind = \"127.0.0.1:{dash}\"\n[ranking]\njoin = true\nping_mode = \"outbound\"\n[monitor]\nurl = \"http://127.0.0.1:{monitor_port}\"\npubkey = \"{}\"\n",
             key.display(),
             monitor_pubkey()
         ),
@@ -158,7 +159,7 @@ fn proven_key_posts_the_proof_and_adds_the_monitor_node() {
 
     assert!(wait_for(15, || !net.lock().unwrap().is_empty()), "add_node not called");
     let calls = net.lock().unwrap().clone();
-    assert_eq!(calls[0], ("add_node".to_string(), json!([MONITOR_PEER, "/ip4/203.0.113.7/tcp/8115"])));
+    assert_eq!(calls[0], ("add_node".to_string(), json!([MONITOR_PEER, "/ip4/34.120.1.7/tcp/8115"])));
     assert!(calls.iter().all(|(m, _)| m == "add_node"));
 
     let n = get(&c, "/api/node");
@@ -209,6 +210,7 @@ fn check_prints_the_identity_state() {
     let run = |json: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_csr"));
         cmd.arg("--data-root").arg(dir.path()).arg("--config").arg(&cfg).arg("check");
+        cmd.arg("--check-key");
         if json {
             cmd.arg("--json");
         }
@@ -219,4 +221,11 @@ fn check_prints_the_identity_state() {
     let j: Value = serde_json::from_str(run(true).trim()).unwrap();
     assert_eq!(j["node_identity"]["state"], "proven");
     assert_no_key(&human);
+    // Without --check-key the key file is not read.
+    let plain = String::from_utf8(
+        Command::new(env!("CARGO_BIN_EXE_csr"))
+            .arg("--data-root").arg(dir.path()).arg("--config").arg(&cfg).arg("check")
+            .output().unwrap().stdout,
+    ).unwrap();
+    assert!(plain.contains("node identity: not_read"), "{plain}");
 }

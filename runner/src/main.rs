@@ -5,9 +5,12 @@ mod catalog;
 mod chain;
 mod config;
 mod consent;
+mod consumed;
 mod db;
+mod failure;
 mod identity;
 mod jobs;
+mod journal;
 mod keeper;
 mod logs;
 mod monitor;
@@ -15,14 +18,19 @@ mod network;
 mod node;
 mod password;
 mod ping;
+mod presign;
 mod publish;
 mod registry;
 mod renew;
 mod resources;
 mod run;
+mod safe_fs;
+mod server;
 mod runtime;
 mod service;
 mod storage;
+#[cfg(test)]
+mod testnode;
 mod update;
 mod verify;
 mod wallet;
@@ -35,6 +43,15 @@ fn test_tmp() -> tempfile::TempDir {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/unit-tmp");
     std::fs::create_dir_all(&base).unwrap();
     tempfile::Builder::new().tempdir_in(base).unwrap()
+}
+
+/// `s` as a TOML literal string, for paths written into test manifests: no escapes, so the backslashes of a
+/// Windows path stay as they are.
+#[cfg(test)]
+fn toml_str(s: impl std::fmt::Display) -> String {
+    let s = s.to_string();
+    assert!(!s.contains(['\'', '\n', '\r']), "{s:?} cannot be a TOML literal string");
+    format!("'{s}'")
 }
 
 use clap::{Parser, Subcommand};
@@ -67,6 +84,12 @@ const NETWORKS: [&str; 3] = ["testnet", "mainnet", "devnet"];
 const NETWORKS: [&str; 2] = ["testnet", "mainnet"];
 
 #[derive(Subcommand)]
+enum DashboardAction {
+    /// Reset the dashboard login limits of a running service (it notices within a few seconds)
+    Unlock,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Print the version
     Version,
@@ -81,6 +104,9 @@ enum Command {
     Check {
         #[arg(long)]
         json: bool,
+        /// Also read the node's P2P key file to derive its peer ID (the key is read only for this)
+        #[arg(long)]
+        check_key: bool,
     },
     /// Inspect the configured node
     Detect {
@@ -89,10 +115,20 @@ enum Command {
         #[arg(long)]
         probe: bool,
     },
+    /// Show the network, the dashboard password state and the approved services
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Store a dashboard password hash in the config
     SetPassword {
         #[arg(long)]
         password_stdin: bool,
+    },
+    /// Dashboard tools
+    Dashboard {
+        #[command(subcommand)]
+        action: DashboardAction,
     },
     /// Service tools
     Service {
@@ -221,7 +257,8 @@ enum RegisterAction {
         #[arg(long)]
         json: bool,
     },
-    /// Who signed a message (lock args and address of the signer); needs no node
+    /// Who signed a message (lock args and address of the signer) and, for a consent text, what it says; a
+    /// consent text of an older version is refused; needs no node
     VerifyConsent {
         #[arg(long)]
         message: String,
@@ -238,6 +275,9 @@ enum RegisterAction {
         /// The stake owner's signature of the consent message (0x + 65 bytes)
         #[arg(long)]
         consent: String,
+        /// The expiry in the consent message (`expiry_ms` of `csr register consent-message`)
+        #[arg(long)]
+        consent_expiry: u64,
         /// The monitor's attestation (file); without it the monitor is asked
         #[arg(long)]
         attestation: Option<PathBuf>,
@@ -251,6 +291,11 @@ enum RegisterAction {
     },
     /// Remove the registry cell; its capacity returns to the runner wallet
     Remove {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List this runner's cells under the registries of earlier deployments (read only)
+    ListOld {
         #[arg(long)]
         json: bool,
     },
@@ -290,6 +335,12 @@ enum ServiceAction {
         /// Job payload as 0x-prefixed hex
         #[arg(long)]
         payload: String,
+        /// Use the real keys and storage instead of a temporary data root (trusted manifests only)
+        #[arg(long)]
+        use_real_data: bool,
+        /// A folder besides the manifest folder that the manifest's files may come from (repeatable)
+        #[arg(long = "allow-dir")]
+        allow_dir: Vec<PathBuf>,
         #[arg(long)]
         max_cycles: Option<u64>,
         #[arg(long)]
@@ -506,11 +557,23 @@ where
             } else {
                 chain::Chain::connect(&cfg, &id.service_pubkey).await?
             }
-            .with_service_key(id.service_key);
+            .with_service_key(id.service_key)
+            .with_db(db::Db::open(&net_dir.join("csr.db"))?);
             f(c, cfg, (id, net_dir)).await
         })
     })();
     print_result(r, json)
+}
+
+/// Before a command that sends from the wallet: frees the cells of transactions that have ended, also when no
+/// daemon runs.
+async fn follow_wallet(
+    c: &chain::Chain,
+    cfg: &config::Config,
+    net_dir: &std::path::Path,
+) -> Result<(), String> {
+    let db = db::Db::open(&net_dir.join("csr.db"))?;
+    wallet::follow(c, cfg, &db, true).await
 }
 
 /// Prints a command result (one JSON line, or `key: value` lines); errors go to stderr.
@@ -639,7 +702,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Command::Check { json } => {
+        Command::Check { json, check_key } => {
             let cfg = match load_config(&cli) {
                 Ok(c) => c,
                 Err(e) => {
@@ -647,7 +710,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let res = runtime().block_on(node::check(&cfg));
+            let res = runtime().block_on(node::check(&cfg, *check_key));
             if *json {
                 println!("{}", res.json);
             } else {
@@ -732,6 +795,37 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Status { json } => match load_config(&cli) {
+            Ok(cfg) => {
+                let password_set = !cfg.dashboard.password_hash.is_empty();
+                let approved = &cfg.runtime.allowed_services;
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "network": cfg.network,
+                            "dashboard_password_set": password_set,
+                            "approved_services": approved,
+                        })
+                    );
+                } else {
+                    println!("network: {}", cfg.network);
+                    println!("dashboard password: {}", if password_set { "set" } else { "not set" });
+                    println!("approved services: {}", approved.len());
+                    for a in approved {
+                        println!("  {a}");
+                    }
+                    if !approved.is_empty() {
+                        println!("Check that you approved each of them (approvals made while no password was set can come from other local users); revoke the others with `csr service revoke`.");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
         Command::Identity { json } => {
             let r = (|| -> Result<serde_json::Value, String> {
                 let cfg = load_config(&cli)?;
@@ -793,13 +887,19 @@ fn main() -> ExitCode {
         } => chain_cmd(&cli, *json, |c| async move { c.runner_cell_status().await }),
         Command::Wallet { action } => match action {
             WalletAction::Status { json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
-                wallet::status(&c, &cfg, &dir).await
+                let db = db::Db::open(&dir.join("csr.db"))?;
+                if let Err(e) = wallet::follow(&c, &cfg, &db, false).await {
+                    eprintln!("cannot update the pending transactions: {e}");
+                }
+                wallet::status(&c, &cfg, &db, &dir).await
             }),
-            WalletAction::Send { to, ckb, json } => wallet_cmd(&cli, *json, |c, _, _| async move {
+            WalletAction::Send { to, ckb, json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
+                follow_wallet(&c, &cfg, &dir).await?;
                 wallet::send(&c, to, ckb).await
             }),
             WalletAction::Sweep { json } => wallet_cmd(&cli, *json, |c, cfg, (_, dir)| async move {
-                wallet::sweep(&c, &cfg, &dir).await
+                follow_wallet(&c, &cfg, &dir).await?;
+                wallet::sweep(&c, &cfg).await
             }),
         },
         Command::Register { action }
@@ -825,10 +925,14 @@ fn main() -> ExitCode {
                     let cfg = load_config(&cli)?;
                     let sig = consent::parse_signature_hex(signature)?;
                     let args = consent::recover_signer(message, &sig)?;
-                    Ok(serde_json::json!({
+                    let mut v = serde_json::json!({
                         "lock_args": format!("0x{}", hex::encode(args)),
                         "address": address::sighash_address(&cfg.network, &args),
-                    }))
+                    });
+                    if let Some(terms) = consent::terms_of(message) {
+                        v["consent"] = terms?;
+                    }
+                    Ok(v)
                 })();
                 print_result(r, *json)
             }
@@ -846,6 +950,7 @@ fn main() -> ExitCode {
             RegisterAction::Create {
                 stake,
                 consent,
+                consent_expiry,
                 attestation,
                 json,
             } => {
@@ -854,6 +959,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
                 node_cmd(&cli, *json, |c, cfg, (id, net_dir)| async move {
+                    follow_wallet(&c, &cfg, &net_dir).await?;
                     let att = match attestation {
                         Some(f) => chain::read_json(f)?,
                         None => {
@@ -862,7 +968,7 @@ fn main() -> ExitCode {
                                 .await?
                         }
                     };
-                    let r = c.register_create(&att, stake, consent).await?;
+                    let r = c.register_create(&att, stake, consent, *consent_expiry).await?;
                     // A new attestation is in the cell: an error of an earlier renewal no longer applies.
                     if let Ok(db) = db::Db::open(&net_dir.join("csr.db")) {
                         let _ = db.put_setting(crate::renew::RENEWAL_ERROR, "");
@@ -871,11 +977,17 @@ fn main() -> ExitCode {
                 })
             }
             RegisterAction::Refresh { json } => node_cmd(&cli, *json, |c, cfg, (id, net_dir)| async move {
-                let db = db::Db::open(&net_dir.join("csr.db"))?;
-                renew::renew(&c, &cfg, &id.service_key, &id.service_pubkey, &db).await
+                follow_wallet(&c, &cfg, &net_dir).await?;
+                renew::renew(&c, &cfg, &id.service_key, &id.service_pubkey).await
             }),
             RegisterAction::Remove { json } => {
-                chain_cmd(&cli, *json, |c| async move { c.register_remove().await })
+                node_cmd(&cli, *json, |c, cfg, (_, net_dir)| async move {
+                    follow_wallet(&c, &cfg, &net_dir).await?;
+                    c.register_remove().await
+                })
+            }
+            RegisterAction::ListOld { json } => {
+                chain_cmd(&cli, *json, |c| async move { c.old_registrations().await })
             }
             RegisterAction::Attest { stake, out, json } => {
                 let r = (|| {
@@ -900,6 +1012,8 @@ fn main() -> ExitCode {
                 ServiceAction::RunLocal {
                     manifest,
                     payload,
+                    use_real_data,
+                    allow_dir,
                     max_cycles,
                     max_memory_mb,
                     max_wall_seconds,
@@ -914,6 +1028,8 @@ fn main() -> ExitCode {
                 }
             };
             let args = service::RunLocalArgs {
+                use_real_data: *use_real_data,
+                allow_dirs: allow_dir,
                 manifest,
                 payload,
                 max_cycles: *max_cycles,
@@ -977,7 +1093,13 @@ fn main() -> ExitCode {
                     key: key.clone(),
                     dry_run: *dry_run,
                 };
-                runtime().block_on(publish::run(&cfg, &a))
+                let net_dir = data_root(&cli).join(&cfg.network);
+                // root does not open the database in a data root of another account
+                safe_fs::refuse_foreign_as_root(&net_dir, safe_fs::running_as_root())?;
+                std::fs::create_dir_all(&net_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", net_dir.display()))?;
+                let db = db::Db::open(&net_dir.join("csr.db"))?;
+                runtime().block_on(publish::run(&cfg, &db, &a))
             })();
             match r {
                 Ok(v) => {
@@ -1004,7 +1126,12 @@ fn main() -> ExitCode {
                     let c = chain::Chain::connect(&cfg, &id.service_pubkey).await?;
                     jobs::plan_now(&c, &db, &cfg).await
                 })?;
-                jobs::store(&db, &plan)?;
+                // As in the keeper: what a node that is not synced lists is shown, but not stored.
+                let client = node::rpc::RpcClient::new(&cfg.node.rpc_url);
+                let polled = runtime().block_on(node::poll(&client, &cfg.network));
+                if polled.report.state == node::r2::R2State::Synced {
+                    jobs::store(&db, &plan)?;
+                }
                 let j = plan.to_json();
                 if *json {
                     println!("{j}");
@@ -1025,6 +1152,8 @@ fn main() -> ExitCode {
             let r = (|| -> Result<(), String> {
                 let mut cfg = load_config(&cli)?;
                 let net_dir = data_root(&cli).join(&cfg.network);
+                // root does not open the database in a data root of another account
+                safe_fs::refuse_foreign_as_root(&net_dir, safe_fs::running_as_root())?;
                 std::fs::create_dir_all(&net_dir)
                     .map_err(|e| format!("cannot create {}: {e}", net_dir.display()))?;
                 let db = db::Db::open(&net_dir.join("csr.db"))?;
@@ -1061,7 +1190,10 @@ fn main() -> ExitCode {
                             &script,
                             &cfg.network,
                             target,
-                        ))?;
+                            None,
+                            *approve,
+                        ))
+                        .map_err(|e| e.message())?;
                         if !*approve {
                             println!("{v}");
                             return Ok(());
@@ -1104,24 +1236,8 @@ fn main() -> ExitCode {
                         if *json {
                             println!("{v}");
                         } else {
-                            for i in v["items"].as_array().into_iter().flatten() {
-                                println!(
-                                    "{} {} {} {} added={} jobs={} {}",
-                                    i["type_id"].as_str().unwrap_or(""),
-                                    i["name"].as_str().unwrap_or(""),
-                                    i["version"].as_str().unwrap_or(""),
-                                    i["service_id"].as_str().unwrap_or(""),
-                                    i["added"],
-                                    i["open_jobs"],
-                                    i["description"].as_str().unwrap_or("")
-                                );
-                            }
-                            for u in v["unknown"].as_array().into_iter().flatten() {
-                                println!(
-                                    "{} (seen on chain, no manifest) jobs={}",
-                                    u["service_id"].as_str().unwrap_or(""),
-                                    u["open_jobs"]
-                                );
+                            for line in catalog::cli_lines(&v) {
+                                println!("{line}");
                             }
                         }
                         return Ok(());
@@ -1131,15 +1247,8 @@ fn main() -> ExitCode {
                         if *json {
                             println!("{}", serde_json::Value::Array(list));
                         } else {
-                            for s in &list {
-                                println!(
-                                    "{} {} {} {} storage={}B",
-                                    s["code_hash"].as_str().unwrap_or(""),
-                                    s["name"].as_str().unwrap_or(""),
-                                    s["language"].as_str().unwrap_or(""),
-                                    s["status"].as_str().unwrap_or(""),
-                                    s["storage_bytes"]
-                                );
+                            for line in registry::list_lines(&list) {
+                                println!("{line}");
                             }
                         }
                         return Ok(());
@@ -1182,6 +1291,24 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::Dashboard { action: DashboardAction::Unlock } => {
+            let path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| data_root(&cli).join("csr.toml"));
+            let file = web::unlock_path(&path);
+            let stamp = format!("{}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+            match std::fs::write(&file, stamp) {
+                Ok(()) => {
+                    eprintln!("login limits reset: a running service notices within a few seconds");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("cannot write {}: {e}", file.display());
                     ExitCode::from(1)
                 }
             }

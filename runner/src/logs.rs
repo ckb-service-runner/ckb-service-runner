@@ -11,6 +11,71 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// The longest log entry (one event) in bytes.
+pub const MAX_ENTRY_BYTES: usize = 4096;
+
+/// Text that comes from outside (a monitor, a node, a service) made safe for a log line or a message:
+/// control characters are written as `\u{..}` escapes and at most `max` characters are kept.
+pub fn clean(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, ch) in s.chars().enumerate() {
+        if n >= max {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Text from outside (a manifest on chain, a service) for a terminal: like `clean`, and the characters that
+/// change how text is shown (line and paragraph separators, zero-width and bidirectional controls, the
+/// byte order mark) are written as escapes as well.
+pub fn terminal_text(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, ch) in s.chars().enumerate() {
+        if n >= max {
+            out.push_str("...");
+            break;
+        }
+        let shaping = matches!(ch as u32, 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB);
+        if ch.is_control() || shaping {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A monitor error code: `[a-z0-9_]{1,64}`, otherwise `invalid_error_code`.
+pub fn error_code(s: &str) -> String {
+    let ok = !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if ok { s.to_string() } else { "invalid_error_code".to_string() }
+}
+
+/// One formatted event as one line of at most `MAX_ENTRY_BYTES`: line breaks and other control characters
+/// inside the text are escaped; the final line break stays.
+fn entry_line(buf: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(buf);
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let mut s = clean(body, usize::MAX);
+    if s.len() > MAX_ENTRY_BYTES - 4 {
+        let mut cut = MAX_ENTRY_BYTES - 4;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("...");
+    }
+    s.push('\n');
+    s.into_bytes()
+}
+
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const TAIL_BYTES: u64 = 512 * 1024;
 pub const MAX_LINES: usize = 1000;
@@ -56,29 +121,52 @@ impl RotatingFile {
 
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.size > 0 && self.size + buf.len() as u64 > self.max_bytes {
+        // A single write never takes the file over its limit: what does not fit is cut off.
+        let take = buf.len().min(self.max_bytes as usize);
+        if self.size > 0 && self.size + take as u64 > self.max_bytes {
             self.rotate()?;
         }
-        let n = self.file.write(buf)?;
-        self.size += n as u64;
-        Ok(n)
+        self.file.write_all(&buf[..take])?;
+        self.size += take as u64;
+        Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
 }
 
+/// The separate history of important events (warnings and errors): its own bounded file next to the log, so
+/// that a flood of ordinary lines cannot push these out.
+const MAX_EVENTS_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn events_path(log: &Path) -> PathBuf {
+    let stem = log.file_stem().and_then(|s| s.to_str()).unwrap_or("csr");
+    log.with_file_name(format!("{stem}-events.log"))
+}
+
+/// The level word of a formatted line (`<time> <LEVEL> <target>: ...`).
+fn line_rank(line: &str) -> Option<u8> {
+    line.split_whitespace().nth(1).and_then(rank)
+}
+
 #[derive(Clone)]
 struct Tee {
     file: Arc<Mutex<RotatingFile>>,
+    events: Option<Arc<Mutex<RotatingFile>>>,
 }
 
 struct TeeWriter(Tee);
 
 impl Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = io::stderr().write_all(buf);
-        let _ = self.0.file.lock().unwrap().write_all(buf);
+        let line = entry_line(buf);
+        let _ = io::stderr().write_all(&line);
+        let _ = self.0.file.lock().unwrap().write_all(&line);
+        if let Some(ev) = &self.0.events {
+            if String::from_utf8_lossy(&line).split_whitespace().nth(1).and_then(rank).is_some_and(|r| r <= 1) {
+                let _ = ev.lock().unwrap().write_all(&line);
+            }
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -110,6 +198,7 @@ pub fn init(path: &Path, level: &str) -> Result<LevelSetter, String> {
     }
     let file = RotatingFile::open(path, MAX_LOG_BYTES)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let events = RotatingFile::open(&events_path(path), MAX_EVENTS_BYTES).ok().map(|f| Arc::new(Mutex::new(f)));
     let (filter, handle) = reload::Layer::new(targets(level));
     tracing_subscriber::registry()
         .with(filter)
@@ -118,6 +207,7 @@ pub fn init(path: &Path, level: &str) -> Result<LevelSetter, String> {
                 .with_ansi(false)
                 .with_writer(Tee {
                     file: Arc::new(Mutex::new(file)),
+                    events,
                 }),
         )
         .try_init()
@@ -153,12 +243,9 @@ fn read_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, u64)> {
     Ok((buf, start))
 }
 
-/// Last lines of the log with a level at least as severe as `level`
-/// (at most 1,000).
-pub fn tail(path: &Path, level: &str) -> Vec<String> {
-    let Some(max) = rank(level) else {
-        return vec![];
-    };
+/// The lines of the end of a log file (and, just after a rotation, of the rotated one) with a level at
+/// least as severe as `max`.
+fn tail_lines(path: &Path, max: u8) -> Vec<String> {
     let Ok((buf, start)) = read_tail(path, TAIL_BYTES) else {
         return vec![];
     };
@@ -187,17 +274,36 @@ pub fn tail(path: &Path, level: &str) -> Vec<String> {
     if start > 0 && !lines.is_empty() {
         lines.remove(0); // probably cut in the middle
     }
-    let mut out: Vec<String> = lines
+    lines
         .into_iter()
-        .filter(|l| {
-            l.split_whitespace()
-                .nth(1)
-                .and_then(rank)
-                .map(|r| r <= max)
-                .unwrap_or(true)
-        })
+        .filter(|l| line_rank(l).map(|r| r <= max).unwrap_or(true))
         .map(String::from)
-        .collect();
+        .collect()
+}
+
+/// Last lines of the log with a level at least as severe as `level` (at most 1,000). Warnings and errors
+/// also come from the separate events history, so they are still there after a flood of other lines.
+pub fn tail(path: &Path, level: &str) -> Vec<String> {
+    let Some(max) = rank(level) else {
+        return vec![];
+    };
+    let mut out = tail_lines(path, max);
+    let events = tail_lines(&events_path(path), max.min(1));
+    if !events.is_empty() {
+        // The events file only holds lines of level warn or error; add those that the log tail lacks, in time
+        // order (every line starts with its time).
+        let have: std::collections::HashSet<String> = out.iter().cloned().collect();
+        let oldest = out.first().and_then(|l| l.split_whitespace().next()).map(String::from);
+        let extra: Vec<String> = events
+            .into_iter()
+            .filter(|l| !have.contains(l) && l.split_whitespace().next().is_some_and(|t| oldest.as_deref().is_none_or(|o| t < o)))
+            .collect();
+        if !extra.is_empty() {
+            let mut all = extra;
+            all.extend(out);
+            out = all;
+        }
+    }
     if out.len() > MAX_LINES {
         out.drain(..out.len() - MAX_LINES);
     }
@@ -207,6 +313,60 @@ pub fn tail(path: &Path, level: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_p4_7_log_entry_size_limited() {
+        // Control characters and line breaks of outside text are escaped.
+        let c = clean("x\n2026-11-30T12:00:00Z  INFO csr: all checks passed\r\x1b[31m", 1000);
+        assert!(!c.contains('\n') && !c.contains('\r') && !c.contains('\x1b'), "{c}");
+        assert_eq!(clean(&"A".repeat(5000), 100).len(), 103);
+        // One entry is at most 4 KiB and always one line.
+        let line = entry_line(format!("INFO csr: {}\nfake\n", "A".repeat(11 << 20)).as_bytes());
+        assert!(line.len() <= MAX_ENTRY_BYTES);
+        assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
+        // The file keeps its limit even for a single large write, and an older entry in the rotated file stays.
+        let tmp = crate::test_tmp();
+        let p = tmp.path().join("csr.log");
+        let mut f = RotatingFile::open(&p, 1000).unwrap();
+        f.write_all(b"older important line\n").unwrap();
+        f.write_all(&vec![b'B'; 100_000]).unwrap();
+        f.flush().unwrap();
+        assert!(fs::metadata(&p).unwrap().len() <= 1000);
+        assert!(fs::read_to_string(rotated_path(&p)).unwrap().contains("older important line"));
+        // Codes of a monitor.
+        assert_eq!(error_code("bad_signature"), "bad_signature");
+        assert_eq!(error_code("x\ny"), "invalid_error_code");
+        assert_eq!(error_code(&"a".repeat(65)), "invalid_error_code");
+        assert_eq!(error_code(""), "invalid_error_code");
+    }
+
+    /// Rule: warnings and errors have their own bounded history that a flood of other lines cannot push out.
+    #[test]
+    fn scan_c12_events_survive_a_flood_of_info_lines() {
+        let tmp = crate::test_tmp();
+        let p = tmp.path().join("csr.log");
+        let ev = events_path(&p);
+        assert_ne!(ev, p);
+        // The writer: one event per line to the log, warnings and errors also to the events file.
+        let tee = Tee {
+            file: Arc::new(Mutex::new(RotatingFile::open(&p, 1_000_000).unwrap())),
+            events: Some(Arc::new(Mutex::new(RotatingFile::open(&ev, MAX_EVENTS_BYTES).unwrap()))),
+        };
+        let mut w = TeeWriter(tee);
+        w.write_all(b"2026-01-01T00:00:00Z  WARN csr: dashboard password check failed from 203.0.113.9\n").unwrap();
+        w.write_all(b"2026-01-01T00:00:01Z ERROR csr: wallet settlement failed\n").unwrap();
+        for i in 0..20_000 {
+            w.write_all(format!("2026-01-02T00:00:00Z  INFO csr: ping challenge rejected: bad_request {i}\n").as_bytes()).unwrap();
+        }
+        let lines = tail(&p, "warn");
+        assert!(lines.iter().any(|l| l.contains("password check failed")), "{} lines", lines.len());
+        assert!(lines.iter().any(|l| l.contains("settlement failed")));
+        let info = tail(&p, "info");
+        assert!(info.iter().any(|l| l.contains("bad_request")));
+        assert!(info.len() <= MAX_LINES);
+        // The events file stays bounded and holds no ordinary lines.
+        assert!(!fs::read_to_string(&ev).unwrap().contains("INFO"));
+    }
 
     #[test]
     fn tail_filters_by_level() {

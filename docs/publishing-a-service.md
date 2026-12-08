@@ -11,7 +11,14 @@ manifest can only be published by the lock that **owns the code cell**, so deplo
 
 * Rust or C: build a RISC-V program for CKB-VM (`bash scripts/build-services.sh` builds the examples in `services/`).
   Use the host calls of `spec/host-interface.md`. Test it locally without a chain:
-  `csr service run-local --manifest services/manifests/hello-rust.toml --payload 0x0102`.
+  `csr service run-local --manifest services/manifests/hello-rust.toml --allow-dir services/rust/target --payload 0x0102`.
+  `run-local` uses a fresh temporary data root with new keys and storage (the real one only with `--use-real-data`),
+  reads only regular files with a single hard link (after your own `cargo build`, which links its outputs, use a copy;
+  `build-services.sh` does that for the examples) inside the manifest's folder or a folder given with `--allow-dir` (never the data root or
+  `node.p2p_key_file`), and takes the service ID from the code that runs (`identity` in a manifest is display only).
+  It is refused on mainnet while the mainnet lock is on.
+  **Third-party manifests:** a manifest names files that are read and run on your machine. Read a manifest you did not
+  write before you run it, and give `--allow-dir` only folders you trust. Never combine it with `--use-real-data`.
 * JavaScript: run it on `ckb-js-vm` (`services/vendor/ckb-js-vm`). The program is the VM, the script is a **data
   cell**, and the args tell the VM which data cell to load (`services/manifests/hello-js.toml`).
 
@@ -35,7 +42,9 @@ csr service publish --code-outpoint 0x<tx>:0 \
 `key.txt` holds the private key as hex (the publisher's key, not the runner wallet; `csr` never stores it). The
 command builds the transaction (Type ID from the first input, the code and data cells as cell deps, change back to
 you, fee 2 shannons per byte + 1,000), checks it with your node (`test_tx_pool_accept`), sends it (not with
-`--dry-run`) and prints JSON with the **Type ID**, the **service ID** and the **manifest out point**. Configure the
+`--dry-run`) and prints JSON with the **Type ID**, the **service ID** and the **manifest out point**; `--dry-run`
+also lists all `outputs` with their capacity, lock and type. Before signing, every input is verified against the
+transaction that created it, and the fee must not be above 1 CKB. Configure the
 node with `--config` (`[node] rpc_url`) as for every `csr` command. Mainnet is refused until the manifest script is
 deployed there.
 
@@ -66,12 +75,16 @@ the 32 bytes.
 Within a day (at start, daily and on "Refresh") every runner lists your manifest on the Services page with name,
 version, description and links, and the Overview shows **"New service available: <name>"** until the operator opens
 the Services page or dismisses it. The operator clicks *Add* (or *Add & approve*); only then does the runner run your
-jobs. Links are shown as text and, for `https://` URLs only, as links; runners never fetch them. If you update the
+jobs. *Add & approve* sends the service ID and the manifest cell that the page shows: if either has changed, nothing is
+added and the page shows the current values. The runner also refuses a manifest with a newer `min_csr`, and does not
+approve a deprecated one this way. The address shown is that of the manifest cell, as "manifest publisher (not
+verified)": it does not prove who published the manifest or wrote the code. If several publishers have a manifest for
+one service ID, the page says so. Links are shown as text and, for `https://` URLs only, as links; runners never fetch them. If you update the
 manifest, runners that already added the service show "Update available" on its row. If jobs name a service ID that
 has no manifest, runners list it as "seen on chain" without a description.
 
 When an operator clicks **Details** on a service (or **approve**), the **detail panel** shows name, version,
-description, project link, source link, publisher address, first seen, minimum CSR version and whether the service is
+description, project link, source link, manifest publisher address (not verified), first seen, minimum CSR version and whether the service is
 deprecated, plus the code, data and manifest cells with explorer links. The operator can press **Verify binary**: the
 runner reads the cells from its own node and recomputes the service ID. The project and source links are shown as the
 publisher's own claim, not a proof. A good description and a source link that really builds the binary make approval

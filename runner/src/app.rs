@@ -10,7 +10,7 @@ use crate::resources::Resources;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 impl Drop for AppState {
@@ -32,6 +32,8 @@ pub struct AppState {
     pub db: Db,
     pub set_log_level: LevelSetter,
     pub node: RwLock<Polled>,
+    /// The one client of the node, with the URL and network of the start.
+    pub node_client: Arc<crate::node::NodeClient>,
     pub peer_id: RwLock<Option<String>>,
     pub resources: RwLock<Option<Resources>>,
     /// Unix seconds of the last successful ping answer, 0 = never.
@@ -60,6 +62,8 @@ pub struct AppState {
     pub update: crate::update::Cache,
     /// A catalog scan is running.
     pub catalog_busy: AtomicBool,
+    /// The address of the open dashboard listener, set once at start.
+    pub bound_addr: std::sync::OnceLock<std::net::SocketAddr>,
 }
 
 /// Shown when the node's Net RPC module is off (`add_node` and `get_peers` are "method not found").
@@ -67,6 +71,20 @@ pub const NET_RPC_HINT: &str = "Net RPC module is disabled: add \"Net\" to `modu
      and restart the node, so that CSR can ask the node to connect to the monitor's node (add_node)";
 
 impl AppState {
+    /// The R2 state as far as it is current (`Synced` expires; see `node::state_at`).
+    pub fn r2_state(&self) -> R2State {
+        self.node.read().unwrap_or_else(|e| e.into_inner()).state()
+    }
+
+    /// Stores a poll result; one from another client than the running one is refused.
+    pub fn set_polled(&self, p: Polled) -> bool {
+        if p.client_id != self.node_client.id() {
+            return false;
+        }
+        *self.node.write().unwrap_or_else(|e| e.into_inner()) = p;
+        true
+    }
+
     /// Reserves a ping nonce; false if it was answered within the replay window.
     pub fn reserve_ping_nonce(&self, nonce: &str, now: i64) -> bool {
         let mut m = self.ping_nonces.lock().unwrap();
@@ -98,7 +116,8 @@ impl AppState {
     pub fn status_json(&self) -> Value {
         let cfg = self.config.read().unwrap();
         let node = self.node.read().unwrap();
-        let (state, reason) = runtime_state(cfg.runtime.enabled, &cfg.network, node.report.state);
+        let r2_now = node.state();
+        let (state, reason) = runtime_state(cfg.runtime.enabled, &cfg.network, r2_now);
         let ok_at = self.last_check_ok_at.load(Ordering::Relaxed);
         let runner_id = crate::identity::runner_id_from_pubkey_hex(&self.service_pubkey).unwrap_or_default();
         json!({
@@ -125,7 +144,7 @@ impl AppState {
                 "monitor": m.url,
                 "url": format!("{}/?runner={}", m.url.trim_end_matches('/'), runner_id),
             })).collect::<Vec<_>>(),
-            "r2": {"state": node.report.state.as_str(), "reasons": node.report.reasons},
+            "r2": {"state": r2_now.as_str(), "reasons": node.report.reasons},
             "runtime": {"state": state, "reason": reason},
             "mainnet_runtime_unlocked": mainnet_runtime_unlocked(),
             // 0.5.1: registration and service jobs are not available on this network yet (mainnet before 1.x).
@@ -133,6 +152,8 @@ impl AppState {
             "node_identity": self.identity_status.read().unwrap().state,
             "update": self.update.cached_json(),
             "catalog": crate::catalog::status_json(&self.db),
+            // Approved services (config `runtime.allowed_services`), so that operators can check them.
+            "approved_services": cfg.runtime.allowed_services,
             "ranking": {
                 "join": cfg.ranking.join,
                 "ping_mode": cfg.ranking.ping_mode,

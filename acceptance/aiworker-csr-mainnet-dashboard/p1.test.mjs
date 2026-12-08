@@ -90,18 +90,17 @@ const PW = 'correct horse battery';
 function sessionCookie(res) {
   return (res.headers.getSetCookie() || []).map((c) => c.split(';')[0]).find((c) => c.startsWith('csr_session='));
 }
+// Login as the dashboard page does since csr-071-audit Phase 8 (0.7.1): POST /api/login with the page header; the
+// CSRF token is only in the login answer, and every /api/* request sends it with the cookie, reads included.
 async function login(base) {
-  const r0 = await fetch(`${base}/api/session`);
-  const c0 = sessionCookie(r0);
-  const i0 = await r0.json();
   const r = await fetch(`${base}/api/login`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', cookie: c0, 'x-csrf-token': i0.csrf_token },
+    headers: { 'content-type': 'application/json', 'x-csr-request': '1' },
     body: JSON.stringify({ password: PW }),
   });
   assert.equal(r.status, 200);
   const j = await r.json();
-  return { cookie: sessionCookie(r) || c0, csrf: j.csrf_token || i0.csrf_token };
+  return { cookie: sessionCookie(r), csrf: j.csrf_token };
 }
 async function put(base, body, s) {
   const r = await fetch(`${base}/api/settings`, {
@@ -121,7 +120,7 @@ test('live: status carries peer_dashboard, settings refuse a network change', as
   assert.equal(sp.code, 0, sp.stderr);
   await startCsr([...env.args, 'run'], { healthUrl: `${env.base}/healthz` });
   const s = await login(env.base);
-  const st = await getJson(`${env.base}/api/status`, { cookie: s.cookie });
+  const st = await getJson(`${env.base}/api/status`, { cookie: s.cookie, 'x-csrf-token': s.csrf });
   assert.equal(st.status, 200, st.text);
   assert.equal(st.json.peer_dashboard, 'http://127.0.0.1:8140');
   assert.equal(st.json.network, 'testnet');

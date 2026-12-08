@@ -200,7 +200,7 @@ fn registry_create_cycles_of_type_script() {
     .cell_dep(cell_dep(&s.config))
     .build();
     // The stake owner is no input: its consent signature is checked (the more expensive path of stake rule 4).
-    let tx = with_consent(tx, &s.fields.consent_signature(&s.owner));
+    let tx = with_consent(tx, &s.fields.consent_signature(&s.owner, &s.owner.lock_hash()));
     let total = s.env.verify_signed(tx, &[&s.service]).expect("create");
     let k = s.env.cell(KEY_CELL, s.service.lock.clone(), None, Bytes::new());
     let base = tx_with(vec![s.env.input(&k, 0)], vec![(output(KEY_CELL - FEE, s.service.lock.clone(), None), Bytes::new())]);
@@ -352,44 +352,25 @@ fn registry_create_with_non_dual_lock_rejected() {
 fn registry_create_with_genesis_secp_runner_lock_ok() {
     // Runner hash in the form used on chain: the genesis sighash lock (hash type `type`).
     let mut s = setup();
-    let code_hash: [u8; 32] = [
-        0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23, 0xf1, 0xb9, 0xfc, 0xc8,
-        0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b, 0xbd, 0xa3, 0xcc, 0xe8,
-    ];
-    let runner = Script::new_builder()
-        .code_hash(code_hash.pack())
-        .hash_type(ScriptHashType::Type)
-        .args(Bytes::copy_from_slice(&blake160(&s.service.pubkey)).pack())
-        .build();
-    let lock = s.env.dual_lock_script(&s.owner.lock_hash(), &runner.calc_script_hash().unpack());
+    let code_hash: [u8; 32] = secp_type_id().calc_script_hash().unpack();
+    assert_eq!(hex(&code_hash), "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8");
+    assert_eq!(s.service.lock.code_hash(), code_hash.pack());
+    assert_eq!(s.service.lock.hash_type(), ScriptHashType::Type.into());
+    let (data, dual) = (s.fields.signed_data(&s.monitor, EXPIRY_MS), s.dual.clone());
+    s.create(data, dual).expect("create with genesis secp runner lock");
+}
+
+#[test]
+fn registry_create_with_data_hash_runner_lock_rejected() {
+    // The same lock code referenced by data hash is no known signing lock: such a runner-owned registration
+    // could never take the owner path.
+    let mut s = setup();
+    let by_data = s.env.data_hash_key(&s.service);
+    let lock = s.env.dual_lock_script(&s.owner.lock_hash(), &by_data.lock_hash());
     let data = s.fields.signed_data(&s.monitor, EXPIRY_MS);
-    // Rule 6 needs a runner key cell with exactly this lock: deploy the sighash binary under the genesis
-    // Type ID type script (whose hash is the code hash above), as on mainnet/testnet.
-    let type_id = Script::new_builder()
-        .code_hash({
-            // "TYPE_ID" right-aligned in 32 bytes
-            let mut h = [0u8; 32];
-            h[25..].copy_from_slice(b"TYPE_ID");
-            h.pack()
-        })
-        .hash_type(ScriptHashType::Type)
-        .args(
-            Bytes::copy_from_slice(&[
-                0x85, 0x36, 0xc9, 0xd5, 0xd9, 0x08, 0xbd, 0x89, 0xfc, 0x70, 0x09, 0x9e, 0x42, 0x84, 0x87, 0x07, 0x08,
-                0xb6, 0x63, 0x23, 0x56, 0xaa, 0xd9, 0x87, 0x34, 0xfc, 0xf4, 0x3f, 0x6f, 0x71, 0xc3, 0x04,
-            ])
-            .pack(),
-        )
-        .build();
-    let type_id_hash: [u8; 32] = type_id.calc_script_hash().unpack();
-    assert_eq!(type_id_hash, code_hash);
-    let bin = load_secp256k1_lock();
-    let secp_cell = output(min_capacity(&s.owner.lock, Some(&type_id), bin.len()), s.owner.lock.clone(), Some(type_id));
-    s.env.ctx.create_cell(secp_cell, bin);
-    let genesis_service = Key { privkey: s.service.privkey.clone(), pubkey: s.service.pubkey, lock: runner };
     let (reg_type, config) = (s.reg_type.clone(), s.config.clone());
-    let tx = s.env.registry_create_tx(&s.owner, Some(&genesis_service), lock, reg_type, data, Some(&config));
-    s.env.verify_signed(tx, &[&s.owner, &genesis_service]).expect("create with genesis secp runner lock");
+    let tx = s.env.registry_create_tx(&s.owner, Some(&by_data), lock, reg_type, data, Some(&config));
+    assert_script_error(s.env.verify_signed(tx, &[&s.owner, &by_data]), "Outputs[0].Type", 13);
 }
 
 #[test]
@@ -918,7 +899,7 @@ fn registry_owner_changes_owner_with_new_deposit_ok() {
     let data = f.signed_data(&s.monitor, EXPIRY_MS);
     let cap = s.reg_cap();
     // the new owner (the new stake owner) is no input: it consents by signature
-    let consent = f.consent_signature(&new_owner);
+    let consent = f.consent_signature(&new_owner, &new_owner.lock_hash());
     s.spend_full(true, Some((cap, lock, data)), None, vec![new_stake], Some((&consent, false)))
         .expect("owner transfer with new deposit");
 }
@@ -968,7 +949,7 @@ fn registry_create_with_consent_signature_ok() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.owner.lock_hash());
     let cycles = s.create_with_consent(&f, Some(&sig), false).expect("consent by signature");
     println!("registry creation with consent signature: {cycles} cycles (whole transaction incl. system locks)");
 }
@@ -1005,8 +986,10 @@ fn registry_create_consent_wrong_length_rejected() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let sig = f.consent_signature(&staker);
-    assert_script_error(s.create_with_consent(&f, Some(&sig[..64]), false), "Outputs[0].Type", 22);
+    let sig = f.consent_signature(&staker, &s.owner.lock_hash());
+    assert_script_error(s.create_with_consent(&f, Some(&sig[..72]), false), "Outputs[0].Type", 22);
+    let long = [&sig[..], &[0]].concat();
+    assert_script_error(s.create_with_consent(&f, Some(&long), false), "Outputs[0].Type", 22);
 }
 
 #[test]
@@ -1014,7 +997,7 @@ fn registry_create_consent_bad_recovery_id_rejected() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let mut sig = f.consent_signature(&staker);
+    let mut sig = f.consent_signature(&staker, &s.owner.lock_hash());
     sig[64] = 4;
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 22);
     sig[64] = 31;
@@ -1026,7 +1009,8 @@ fn registry_create_consent_high_s_ok() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let sig = to_high_s(&f.consent_signature(&staker));
+    let consent = f.consent_signature(&staker, &s.owner.lock_hash());
+    let sig = consent_witness(&to_high_s(consent[..65].try_into().unwrap()), CONSENT_EXPIRY_MS);
     s.create_with_consent(&f, Some(&sig), false).expect("high-S is normalised");
 }
 
@@ -1035,7 +1019,7 @@ fn registry_create_consent_v27_ok() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let mut sig = f.consent_signature(&staker);
+    let mut sig = f.consent_signature(&staker, &s.owner.lock_hash());
     sig[64] += 27;
     s.create_with_consent(&f, Some(&sig), false).expect("v 27/28");
 }
@@ -1046,7 +1030,7 @@ fn registry_create_consent_by_other_key_rejected() {
     let (_, stake) = s.staker();
     let other = s.env.new_key();
     let f = s.fields_with_stake(&stake);
-    let sig = f.consent_signature(&other);
+    let sig = f.consent_signature(&other, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1057,7 +1041,7 @@ fn registry_create_consent_for_other_stake_rejected() {
     let (staker, stake) = s.staker();
     let other_stake = s.env.stake(staker.lock.clone());
     let f = s.fields_with_stake(&stake);
-    let sig = s.fields_with_stake(&other_stake).consent_signature(&staker);
+    let sig = s.fields_with_stake(&other_stake).consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1068,7 +1052,7 @@ fn registry_create_consent_for_other_service_key_rejected() {
     let other = s.env.new_key();
     let f = s.fields_with_stake(&stake);
     let signed = RegistryFields { service_pubkey: other.pubkey, ..f.clone() };
-    let sig = signed.consent_signature(&staker);
+    let sig = signed.consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1078,7 +1062,7 @@ fn registry_create_consent_for_other_peer_id_rejected() {
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
     let signed = RegistryFields { peer_id: b"12D3KooWSomebodyElse".to_vec(), ..f.clone() };
-    let sig = signed.consent_signature(&staker);
+    let sig = signed.consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1089,7 +1073,7 @@ fn registry_create_consent_for_other_network_rejected() {
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
     let signed = RegistryFields { network: 1, ..f.clone() };
-    let sig = signed.consent_signature(&staker);
+    let sig = signed.consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1099,8 +1083,8 @@ fn registry_create_consent_without_magic_prefix_rejected() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let digest = ckb_testtool::ckb_hash::blake2b_256(f.consent_text());
-    let sig = sign_digest(&staker, &digest);
+    let digest = ckb_testtool::ckb_hash::blake2b_256(f.consent_text(&s.owner.lock_hash(), CONSENT_EXPIRY_MS));
+    let sig = consent_witness(&sign_digest(&staker, &digest), CONSENT_EXPIRY_MS);
     assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 23);
 }
 
@@ -1109,7 +1093,7 @@ fn registry_create_consent_in_input_type_rejected() {
     let mut s = setup();
     let (staker, stake) = s.staker();
     let f = s.fields_with_stake(&stake);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.create_with_consent(&f, Some(&sig), true), "Outputs[0].Type", 21);
 }
 
@@ -1119,7 +1103,7 @@ fn registry_owner_changes_stake_with_consent_ok() {
     let (staker, new_stake) = s.staker();
     let f = s.fields_with_stake(&new_stake);
     let data = f.signed_data(&s.monitor, EXPIRY_MS);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.owner.lock_hash());
     let (cap, dual) = (s.reg_cap(), s.dual.clone());
     s.spend_full(true, Some((cap, dual, data)), None, vec![new_stake], Some((&sig, false))).expect("new stake with consent");
 }
@@ -1188,19 +1172,27 @@ fn example_fields() -> RegistryFields {
 
 #[test]
 fn registry_consent_text_vector() {
-    let f = example_fields();
+    let f = RegistryFields { registry_type_hash: [0x4e; 32], ..example_fields() };
+    let (owner, expiry) = ([0x77; 32], 1_800_000_000_000);
+    let text = f.consent_text(&owner, expiry);
     assert_eq!(
-        String::from_utf8(f.consent_text()).unwrap(),
-        "CSR-STAKE-CONSENT-v1|testnet|0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:3|\
-         0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27|QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB"
+        String::from_utf8(text.clone()).unwrap(),
+        format!(
+            "CSR-STAKE-CONSENT-v2|testnet|0x{}:3|0x02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27|\
+             0x{}|0x{}|1800000000000|QmTestPeer1234567890abcdefghijklmnopqrstuvwxyzAB",
+            "5a".repeat(32),
+            "77".repeat(32),
+            "4e".repeat(32)
+        )
     );
-    assert_eq!(hex(&f.consent_digest()), "e3425937793f1e3c6de997e908df0c8ac00efdfd8db48948adca4d4e9a4b51c2");
-    assert_eq!(f.consent_digest(), consent::message_digest(&f.consent_text()));
-    // index in decimal, other networks by name
+    assert_eq!(hex(&f.consent_digest(&owner, expiry)), "9e680b0224e929188b119b0c752729827c051b9d45523dcb066bde505d5eadd7");
+    assert_eq!(f.consent_digest(&owner, expiry), consent::message_digest(&text));
+    // index and expiry in decimal, other networks by name
     let g = RegistryFields { network: 0, stake: OutPoint::new_builder().tx_hash(Byte32::from([0; 32])).index(1234u32).build(), ..f };
-    let t = String::from_utf8(g.consent_text()).unwrap();
-    assert!(t.starts_with("CSR-STAKE-CONSENT-v1|mainnet|0x0000"), "{t}");
+    let t = String::from_utf8(g.consent_text(&owner, u64::MAX)).unwrap();
+    assert!(t.starts_with("CSR-STAKE-CONSENT-v2|mainnet|0x0000"), "{t}");
     assert!(t.contains(":1234|0x02466d"), "{t}");
+    assert!(t.contains("|18446744073709551615|Qm"), "{t}");
     assert!(consent::network_name(3).is_none());
 }
 
@@ -1285,7 +1277,7 @@ fn registry_create_owned_by_runner_ok() {
     let (staker, stake) = s.staker();
     let f = s.runner_owned_fields(&stake);
     let data = f.signed_data(&s.monitor, EXPIRY_MS);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.service.lock_hash());
     let (reg_type, config) = (s.reg_type.clone(), s.config.clone());
     let lock = s.runner_owned_lock();
     let tx = s.env.registry_create_runner_owned_tx(&s.service, lock, reg_type, data, &config, Some(&sig));
@@ -1311,7 +1303,7 @@ fn registry_runner_owned_changes_stake_with_consent_ok() {
     let f = s.runner_owned_fields(&stake);
     let g = s.runner_owned_fields(&new_stake);
     let data = g.signed_data(&s.monitor, EXPIRY_MS + 3_600_000);
-    let sig = g.consent_signature(&staker2);
+    let sig = g.consent_signature(&staker2, &s.service.lock_hash());
     s.runner_owned_spend(&f, Some(data), vec![new_stake], Some(&sig)).expect("new stake with consent");
 }
 
@@ -1531,7 +1523,7 @@ fn registry_owner_changes_network_without_consent_rejected() {
     let (cap, dual) = (s.reg_cap(), s.dual.clone());
     assert_script_error(s.spend_with_deps(true, Some((cap, dual.clone(), data.clone())), None, vec![stake.clone()]), "Inputs[0].Type", 21);
     // the old consent (for the old network) does not do
-    let old = s.fields.consent_signature(&staker);
+    let old = s.fields.consent_signature(&staker, &s.owner.lock_hash());
     assert_script_error(s.spend_full(true, Some((cap, dual, data)), None, vec![stake], Some((&old, false))), "Inputs[0].Type", 23);
 }
 
@@ -1555,7 +1547,7 @@ fn registry_owner_changes_peer_id_with_consent_ok() {
     let mut f = s.fields.clone();
     f.peer_id = b"12D3KooWAnotherPeer".to_vec();
     let data = f.signed_data(&s.monitor, EXPIRY_MS);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.owner.lock_hash());
     let (cap, dual) = (s.reg_cap(), s.dual.clone());
     s.spend_full(true, Some((cap, dual, data)), None, vec![stake], Some((&sig, false))).expect("new peer id with consent");
 }
@@ -1579,7 +1571,7 @@ fn registry_runner_owned_short_args_ok() {
     let (staker, stake) = s.staker();
     let f = RegistryFields { payout_lock_hash: s.service.lock_hash(), stake, ..s.fields.clone() };
     let data = f.signed_data(&s.monitor, EXPIRY_MS);
-    let sig = f.consent_signature(&staker);
+    let sig = f.consent_signature(&staker, &s.service.lock_hash());
     let short = s.env.dual_lock_script_short(&s.service.lock_hash());
     let long = s.runner_owned_lock();
     let (reg_type, config) = (s.reg_type.clone(), s.config.clone());
@@ -1660,4 +1652,226 @@ fn registry_config_without_config_type_rejected() {
         let tx = s.create_tx(reg, dual, false).as_advanced_builder().cell_dep(cell_dep(&c)).build();
         assert_script_error(s.verify_create(tx), "Outputs[0].Type", 8);
     }
+}
+
+// --- signing locks: an input is consent only if its lock needs a signature ------------------------------
+
+/// Registry cell whose owner is the anyone-can-pay lock of `s.owner`, and that lock. Spent with a payable cell
+/// of the owner (no signature, 1 shannon more) and a fee cell of `payer`.
+fn spend_with_acp_owner(s: &mut S, payer: &Key, data_out: Option<Bytes>) -> Result<u64, CkbError> {
+    let acp = s.env.acp_lock(&s.owner);
+    let lock = s.env.dual_lock_script(&acp.calc_script_hash().unpack(), &s.service.lock_hash());
+    let data = s.fields.signed_data(&s.monitor, EXPIRY_MS);
+    let cap = min_capacity(&lock, Some(&s.reg_type), data.len()) + 40 * CKB;
+    let reg = s.env.cell(cap, lock.clone(), Some(s.reg_type.clone()), data);
+    let payable = s.env.cell(KEY_CELL, acp.clone(), None, Bytes::new());
+    let fee_cell = s.env.cell(WALLET, payer.lock.clone(), None, Bytes::new());
+    let mut outputs = vec![(output(KEY_CELL + 1, acp, None), Bytes::new())];
+    let mut change = WALLET - 1 - FEE;
+    match data_out {
+        Some(d) => outputs.push((output(cap, lock, Some(s.reg_type.clone())), d)),
+        None => change += cap,
+    }
+    outputs.push((output(change, payer.lock.clone(), None), Bytes::new()));
+    let tx = tx_with(vec![s.env.input(&reg, 0), s.env.input(&payable, 0), s.env.input(&fee_cell, 0)], outputs)
+        .as_advanced_builder()
+        .cell_dep(cell_dep(&s.config))
+        .build();
+    s.env.verify_signed(tx, &[payer])
+}
+
+#[test]
+fn registry_owner_path_acp_lock_rejected() {
+    let mut s = setup();
+    let other = s.env.new_key();
+    // the payout changes; the attestation does not cover it, so it stays valid
+    let mut f = s.fields.clone();
+    f.payout_lock_hash = other.lock_hash();
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    assert_script_error(spend_with_acp_owner(&mut s, &other, Some(data)), "Inputs[0].Type", 26);
+    // fields that the runner may change need the runner
+    let mut f = s.fields.clone();
+    f.endpoint = b"https://203.0.113.9:8131".to_vec();
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    assert_script_error(spend_with_acp_owner(&mut s, &other, Some(data.clone())), "Inputs[0].Type", 26);
+    // destruction needs the owner's signature too
+    assert_script_error(spend_with_acp_owner(&mut s, &other, None), "Inputs[0].Type", 16);
+    // control: the runner itself signs, on the runner path
+    let service = Key { privkey: s.service.privkey.clone(), pubkey: s.service.pubkey, lock: s.service.lock.clone() };
+    spend_with_acp_owner(&mut s, &service, Some(data)).expect("runner path");
+}
+
+#[test]
+fn registry_owner_path_sighash_ok() {
+    let mut s = setup();
+    let mut f = s.fields.clone();
+    f.payout_lock_hash = [0x66; 32];
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    let (cap, dual) = (s.reg_cap(), s.dual.clone());
+    s.spend(true, Some((cap, dual, data))).expect("the owner changes the payout");
+    s.spend(true, None).expect("the owner destroys the cell");
+}
+
+#[test]
+fn registry_stake_owner_acp_lock_rejected() {
+    // An input of the stake owner counts only with a signing lock.
+    let mut s = setup();
+    let staker = s.env.new_key();
+    let acp = s.env.acp_lock(&staker);
+    let stake = s.env.stake(acp.clone());
+    let tx = s.create_tx_with_stake(&stake);
+    let payable = s.env.cell(KEY_CELL, acp.clone(), None, Bytes::new());
+    let tx = tx
+        .as_advanced_builder()
+        .input(s.env.input(&payable, 0))
+        .output(output(KEY_CELL + 1, acp, None))
+        .output_data(Bytes::new().pack())
+        .build();
+    // the owner's change (output 1) pays the extra shannon
+    let mut outs: Vec<_> = tx.outputs().into_iter().collect();
+    let change: u64 = outs[1].capacity().unpack();
+    outs[1] = output(change - 1, s.owner.lock.clone(), None);
+    let tx = tx.as_advanced_builder().set_outputs(outs).build();
+    assert_script_error(s.verify_create(tx), "Outputs[0].Type", 21);
+}
+
+// --- stake consent v2: bound to the owner and the registry deployment, with an expiry ----------------------
+
+/// The v1 consent text of `f` (no owner, registry or expiry).
+fn consent_v1_text(f: &RegistryFields) -> String {
+    let stake = f.stake.as_slice();
+    format!(
+        "CSR-STAKE-CONSENT-v1|devnet|0x{}:{}|0x{}|{}",
+        hex(&stake[..32]),
+        u32::from_le_bytes(stake[32..].try_into().unwrap()),
+        hex(&f.service_pubkey),
+        String::from_utf8(f.peer_id.clone()).unwrap()
+    )
+}
+
+#[test]
+fn registry_consent_v1_rejected() {
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.fields_with_stake(&stake);
+    let sig = sign_digest(&staker, &consent::message_digest(consent_v1_text(&f).as_bytes()));
+    // in the v1 form (the signature alone) and with an expiry added
+    assert_script_error(s.create_with_consent(&f, Some(&sig), false), "Outputs[0].Type", 22);
+    let with_expiry = consent_witness(&sig, CONSENT_EXPIRY_MS);
+    assert_script_error(s.create_with_consent(&f, Some(&with_expiry), false), "Outputs[0].Type", 23);
+}
+
+/// Runner-owned registration with a live stake of `stake_owner`, whose owner changes to `new_owner`; `consent`
+/// goes into the witness. Signed by the runner only.
+fn change_owner(s: &mut S, f: &RegistryFields, new_owner: &Key, consent: &[u8]) -> Result<u64, CkbError> {
+    let (reg, cap) = s.live_runner_owned(f);
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    let lock = s.env.dual_lock_script(&new_owner.lock_hash(), &s.service.lock_hash());
+    let w = s.env.runner_wallet_cell(&s.service, WALLET);
+    let tx = tx_with(
+        vec![s.env.input(&w, 0), s.env.input(&reg, 0)],
+        vec![
+            (output(cap, lock, Some(s.reg_type.clone())), data),
+            (output(WALLET - FEE, s.service.lock.clone(), None), Bytes::new()),
+        ],
+    )
+    .as_advanced_builder()
+    .cell_dep(cell_dep(&f.stake))
+    .cell_dep(cell_dep(&s.config))
+    .build();
+    let tx = with_consent(tx, consent);
+    s.env.verify_signed(tx, &[&s.service])
+}
+
+#[test]
+fn registry_consent_v2_other_owner_rejected() {
+    // A consent is bound to the registry owner it names.
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.runner_owned_fields(&stake);
+    let old = f.consent_signature(&staker, &s.service.lock_hash());
+    let new_owner = s.env.new_key();
+    assert_script_error(change_owner(&mut s, &f, &new_owner, &old), "Inputs[1].Type", 23);
+    // control: a consent that names the new owner
+    let new = f.consent_signature(&staker, &new_owner.lock_hash());
+    change_owner(&mut s, &f, &new_owner, &new).expect("consent for the new owner");
+    // a consent for another registry deployment
+    let other = RegistryFields { registry_type_hash: [0x4e; 32], ..f.clone() };
+    let sig = other.consent_signature(&staker, &new_owner.lock_hash());
+    assert_script_error(change_owner(&mut s, &f, &new_owner, &sig), "Inputs[1].Type", 23);
+}
+
+#[test]
+fn registry_consent_v2_expired_rejected() {
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.fields_with_stake(&stake);
+    let owner = s.owner.lock_hash();
+    for expiry in [0, CLOCK_MS - 1, CLOCK_MS] {
+        let c = f.consent_until(&staker, &owner, expiry);
+        assert_script_error(s.create_with_consent(&f, Some(&c), false), "Outputs[0].Type", 25);
+    }
+    // a later expiry than the signed one
+    let mut c = f.consent_until(&staker, &owner, CLOCK_MS);
+    c[65..].copy_from_slice(&(CLOCK_MS + 1).to_le_bytes());
+    assert_script_error(s.create_with_consent(&f, Some(&c), false), "Outputs[0].Type", 23);
+    // a runner-owned registration with an expired consent
+    let f = s.runner_owned_fields(&stake);
+    let c = f.consent_until(&staker, &s.service.lock_hash(), CLOCK_MS);
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    let (lock, reg_type, config) = (s.runner_owned_lock(), s.reg_type.clone(), s.config.clone());
+    let tx = s.env.registry_create_runner_owned_tx(&s.service, lock, reg_type, data, &config, Some(&c));
+    assert_script_error(s.env.verify_signed(tx, &[&s.service]), "Outputs[0].Type", 25);
+}
+
+#[test]
+fn registry_consent_v2_expiry_too_far_rejected() {
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.fields_with_stake(&stake);
+    let owner = s.owner.lock_hash();
+    let last = CLOCK_MS + 30 * 86_400_000;
+    for expiry in [last + 1, u64::MAX] {
+        let c = f.consent_until(&staker, &owner, expiry);
+        assert_script_error(s.create_with_consent(&f, Some(&c), false), "Outputs[0].Type", 27);
+    }
+    // control: exactly 30 days
+    let c = f.consent_until(&staker, &owner, last);
+    s.create_with_consent(&f, Some(&c), false).expect("30 days");
+    // an owner change of a live registration has the same limit
+    let f = s.runner_owned_fields(&stake);
+    let new_owner = s.env.new_key();
+    let c = f.consent_until(&staker, &new_owner.lock_hash(), last + 1);
+    assert_script_error(change_owner(&mut s, &f, &new_owner, &c), "Inputs[1].Type", 27);
+    let c = f.consent_until(&staker, &new_owner.lock_hash(), last);
+    change_owner(&mut s, &f, &new_owner, &c).expect("30 days");
+}
+
+#[test]
+fn registry_consent_v2_same_owner_reuse_accepted() {
+    // Accepted behaviour (AD13): until its expiry a consent can be used again for exactly the same values.
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.runner_owned_fields(&stake);
+    let c = f.consent_signature(&staker, &s.service.lock_hash());
+    let data = f.signed_data(&s.monitor, EXPIRY_MS);
+    let (lock, reg_type, config) = (s.runner_owned_lock(), s.reg_type.clone(), s.config.clone());
+    let mut create = |s: &mut S| {
+        let tx = s.env.registry_create_runner_owned_tx(
+            &s.service, lock.clone(), reg_type.clone(), data.clone(), &config, Some(&c),
+        );
+        s.env.verify_signed(tx, &[&s.service])
+    };
+    create(&mut s).expect("first registration");
+    s.runner_owned_spend(&f, None, Vec::new(), None).expect("remove");
+    create(&mut s).expect("registration with the same consent");
+}
+
+#[test]
+fn registry_consent_v2_ok() {
+    let mut s = setup();
+    let (staker, stake) = s.staker();
+    let f = s.fields_with_stake(&stake);
+    let c = f.consent_until(&staker, &s.owner.lock_hash(), CLOCK_MS + 1);
+    s.create_with_consent(&f, Some(&c), false).expect("consent v2, 1 ms before its expiry");
 }

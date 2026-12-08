@@ -1,12 +1,13 @@
 //! Tests for `csr-config-type`, the type script of the monitor config cell (`spec/registry.md` §1).
 use ckb_testtool::bytes::Bytes;
 use ckb_testtool::ckb_error::Error as CkbError;
-use ckb_testtool::ckb_types::packed::{OutPoint, Script};
-use ckb_testtool::ckb_types::prelude::*;
+use ckb_testtool::ckb_types::packed::{Byte32, OutPoint, Script};
 use csr_contract_tests::*;
 
 const CLOCK_MS: u64 = 1_760_000_000_000;
 const FEE: u64 = 100_000;
+/// How far `clock_ms` may be ahead of the header dep's timestamp.
+const TOLERANCE_MS: u64 = 600_000;
 
 fn assert_script_error(res: Result<u64, CkbError>, script: &str, code: i8) {
     let err = res.expect_err("transaction must be rejected");
@@ -18,12 +19,15 @@ fn assert_script_error(res: Result<u64, CkbError>, script: &str, code: i8) {
 struct S {
     env: Env,
     monitor: Key,
+    /// Header deps of every transaction.
+    headers: Vec<Byte32>,
 }
 
 fn setup() -> S {
     let mut env = Env::new();
     let monitor = env.new_key();
-    S { env, monitor }
+    let headers = vec![env.header(CLOCK_MS)];
+    S { env, monitor, headers }
 }
 
 impl S {
@@ -40,7 +44,7 @@ impl S {
             outputs.push((output(cap, self.monitor.lock.clone(), Some(t.clone())), data.clone()));
         }
         outputs.push((output(1000 * CKB - copies as u64 * cap - FEE, self.monitor.lock.clone(), None), Bytes::new()));
-        let tx = tx_with(vec![input], outputs);
+        let tx = tx_with(vec![input], outputs).as_advanced_builder().header_deps(self.headers.clone()).build();
         let monitor = &self.monitor;
         self.env.verify_signed(tx, &[monitor])
     }
@@ -57,17 +61,23 @@ impl S {
 
     /// Clock update: the live config cell (clock `CLOCK_MS`) in, `outs` copies with `data` out.
     fn update(&mut self, data: Option<Bytes>, outs: usize) -> Result<u64, CkbError> {
+        let lock = self.monitor.lock.clone();
+        self.update_to(data, outs, lock)
+    }
+
+    /// Like `update`, with the lock of the outputs.
+    fn update_to(&mut self, data: Option<Bytes>, outs: usize, lock: Script) -> Result<u64, CkbError> {
         let (op, t, cap) = self.live(CLOCK_MS);
         let mut outputs = Vec::new();
         match data {
             Some(d) => {
                 for _ in 0..outs {
-                    outputs.push((output(cap - FEE, self.monitor.lock.clone(), Some(t.clone())), d.clone()));
+                    outputs.push((output(cap - FEE, lock.clone(), Some(t.clone())), d.clone()));
                 }
             }
             None => outputs.push((output(cap - FEE, self.monitor.lock.clone(), None), Bytes::new())),
         }
-        let tx = tx_with(vec![self.env.input(&op, 0)], outputs);
+        let tx = tx_with(vec![self.env.input(&op, 0)], outputs).as_advanced_builder().header_deps(self.headers.clone()).build();
         let monitor = &self.monitor;
         self.env.verify_signed(tx, &[monitor])
     }
@@ -122,7 +132,10 @@ fn config_clock_forward_ok() {
 fn config_clock_same_ok() {
     let mut s = setup();
     let data = config_data(&s.monitor.pubkey, CLOCK_MS);
-    s.update(Some(data), 1).expect("clock unchanged");
+    s.update(Some(data.clone()), 1).expect("clock unchanged");
+    // the clock does not grow, so no header dep is needed
+    s.headers.clear();
+    s.update(Some(data), 1).expect("clock unchanged, no header dep");
 }
 
 #[test]
@@ -162,4 +175,51 @@ fn config_second_cell_same_type_rejected() {
     // an update that splits the cell in two
     let data = config_data(&s.monitor.pubkey, CLOCK_MS + 1);
     assert_script_error(s.update(Some(data), 2), "Inputs[0].Type", 6);
+}
+
+// --- the clock needs a header dep -------------------------------------------------------------------
+
+#[test]
+fn config_clock_without_header_dep_rejected() {
+    let mut s = setup();
+    s.headers.clear();
+    let data = config_data(&s.monitor.pubkey, CLOCK_MS + 1);
+    assert_script_error(s.update(Some(data), 1), "Inputs[0].Type", 11);
+    let data = config_data(&s.monitor.pubkey, CLOCK_MS);
+    assert_script_error(s.create(data, 1, None), "Outputs[0].Type", 11);
+}
+
+#[test]
+fn config_clock_beyond_header_rejected() {
+    let mut s = setup();
+    for clock in [CLOCK_MS + TOLERANCE_MS + 1, CLOCK_MS + 365 * 86_400_000, u64::MAX] {
+        let data = config_data(&s.monitor.pubkey, clock);
+        assert_script_error(s.update(Some(data.clone()), 1), "Inputs[0].Type", 12);
+        assert_script_error(s.create(data, 1, None), "Outputs[0].Type", 12);
+    }
+    // an older header only makes the limit stricter
+    s.headers = vec![s.env.header(CLOCK_MS - TOLERANCE_MS), s.env.header(CLOCK_MS - 2 * TOLERANCE_MS)];
+    let data = config_data(&s.monitor.pubkey, CLOCK_MS + 1);
+    assert_script_error(s.update(Some(data), 1), "Inputs[0].Type", 12);
+}
+
+#[test]
+fn config_clock_within_header_ok() {
+    let mut s = setup();
+    let data = config_data(&s.monitor.pubkey, CLOCK_MS + TOLERANCE_MS);
+    s.update(Some(data.clone()), 1).expect("update at the limit");
+    s.create(data.clone(), 1, None).expect("creation at the limit");
+    // any one of the header deps is enough
+    s.headers.insert(0, s.env.header(CLOCK_MS - TOLERANCE_MS));
+    s.update(Some(data), 1).expect("second header dep");
+}
+
+#[test]
+fn config_lock_change_rejected() {
+    let mut s = setup();
+    let other = s.env.new_key().lock;
+    for clock in [CLOCK_MS, CLOCK_MS + 1] {
+        let data = config_data(&s.monitor.pubkey, clock);
+        assert_script_error(s.update_to(Some(data), 1, other.clone()), "Inputs[0].Type", 13);
+    }
 }

@@ -49,8 +49,8 @@ pub async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
                 tracing::debug!("no check-in to {}: no usable monitor key", m.url);
                 continue;
             }
-            if let Err(e) = checkin_once(&state, &http, &m.url).await {
-                tracing::warn!("outbound check-in to {} failed: {e}", m.url);
+            if let Err(e) = checkin_once(&state, &http, &m.url, &m.pubkey).await {
+                tracing::warn!("outbound check-in to {} failed: {}", crate::logs::clean(&m.url, 200), crate::logs::clean(&e, 300));
             }
         }
     }
@@ -89,6 +89,7 @@ async fn checkin_once(
     state: &AppState,
     http: &reqwest::Client,
     base: &str,
+    monitor_key: &str,
 ) -> Result<(), String> {
     let base = base.trim_end_matches('/');
     let network = state.config.read().unwrap().network.clone();
@@ -125,15 +126,14 @@ async fn checkin_once(
     if !resp.status().is_success() {
         return Err(format!("monitor replied {} to check-in", resp.status()));
     }
-    let v: Value = resp
-        .json()
+    let v: Value = crate::network::read_json_limited(resp, crate::network::MONITOR_SMALL_LIMIT)
         .await
         .map_err(|e| format!("bad check-in reply: {e}"))?;
     let challenge: Challenge =
         serde_json::from_value(v.get("challenge").cloned().unwrap_or_default())
             .map_err(|_| "reply has no valid challenge".to_string())?;
     let now = crate::run::now();
-    let (answer, sig) = answer_challenge(state, &challenge, now)
+    let (answer, sig) = answer_challenge(state, &challenge, now, Some(monitor_key), None)
         .await
         .map_err(|e| format!("challenge rejected: {}", e.1))?;
     let resp = http
@@ -275,7 +275,7 @@ pub async fn identity_loop(state: Arc<AppState>, mut stop: watch::Receiver<bool>
                     tracing::warn!("monitor {base} rejected the node identity proof: {st} {code}")
                 }
                 ProofOutcome::Failed(e) => {
-                    tracing::warn!("node identity proof to {base} failed: {e}");
+                    tracing::warn!("node identity proof to {} failed: {}", crate::logs::clean(&base, 200), crate::logs::clean(&e, 300));
                     wait = IDENTITY_RETRY;
                 }
             }
@@ -298,14 +298,14 @@ async fn post_identity(http: &reqwest::Client, base: &str, proof: &Value) -> Pro
         Err(e) => return ProofOutcome::Failed(format!("request: {}", e.without_url())),
     };
     let st = resp.status().as_u16();
-    let body: Value = resp.json().await.unwrap_or_default();
+    let body: Value = crate::network::read_json_limited(resp, crate::network::MONITOR_SMALL_LIMIT)
+        .await
+        .unwrap_or_default();
     let code = body
         .get("error")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .take(64)
-        .collect::<String>();
+        .map(crate::logs::error_code)
+        .unwrap_or_default();
     match st {
         200 if body.get("ok") == Some(&json!(true)) => ProofOutcome::Accepted,
         200 => ProofOutcome::Failed("monitor replied 200 without \"ok\": true".into()),
@@ -352,6 +352,149 @@ mod approved_services_tests {
         assert!(approved_services_from(&db, &cfg, "testnet").is_empty());
         db.set_service_status(&sid('a'), crate::registry::ENABLED).unwrap();
         assert!(approved_services_from(&db, &cfg, "mainnet").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_limit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn state(dir: &std::path::Path) -> Arc<crate::app::AppState> {
+        let mut cfg = crate::config::Config::default();
+        cfg.network = "testnet".into();
+        let id = crate::identity::Identity::load_or_create(dir).unwrap();
+        let p2p_key = crate::identity::ConfiguredP2pKey::load("");
+        let identity_status = RwLock::new(p2p_key.status(None));
+        Arc::new(crate::app::AppState {
+            config: RwLock::new(cfg),
+            config_path: dir.join("csr.toml"),
+            net_dir: dir.to_path_buf(),
+            started: Instant::now(),
+            service_pubkey: id.service_pubkey.clone(),
+            service_key: id.service_key,
+            storage_key: id.storage_key,
+            ping_nonces: Mutex::new(Default::default()),
+            db: crate::db::Db::open_memory(),
+            set_log_level: Box::new(|_| {}),
+            node_client: Arc::new(crate::node::NodeClient::new("http://127.0.0.1:1", "testnet")),
+            node: RwLock::new(crate::node::Polled::unknown()),
+            peer_id: RwLock::new(Some("QmTest".into())),
+            resources: RwLock::new(None),
+            last_check_ok_at: AtomicI64::new(0),
+            clock_skew_at: AtomicI64::new(0),
+            clock_skew_warned_at: AtomicI64::new(0),
+            config_write: Mutex::new(()),
+            wallet_tx: Default::default(),
+            monitor_cache: Default::default(),
+            sessions: Default::default(),
+            login_limiter: Default::default(),
+            p2p_key,
+            identity_status,
+            identity_proofs: Default::default(),
+            net_rpc_missing: Default::default(),
+            update: Default::default(),
+            catalog_busy: Default::default(),
+        bound_addr: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn audit_p4_1_monitor_answer_over_limit_is_error() {
+        let tmp = crate::test_tmp();
+        let s = state(tmp.path());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        // A valid JSON answer of 1 MiB, streamed without a content length.
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 8192];
+            let _ = c.read(&mut b).await;
+            let _ = c
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"x\":[0")
+                .await;
+            for _ in 0..(1 << 19) / 1024 {
+                if c.write_all(&b",0".repeat(1024)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = c.write_all(b"]}").await;
+        });
+        let http = crate::network::http_client(Duration::from_secs(10)).unwrap();
+        let e = checkin_once(&s, &http, &url, "").await.unwrap_err();
+        assert!(e.contains("limit"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod audit_monitor_tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_p4_5_outbound_accepts_only_checked_in_monitor() {
+        let (ak, apk) = monitor_key(7); // honest monitor A
+        let (bk, bpk) = monitor_key(8); // monitor B, which passes on A's challenge
+        let log: Log = Default::default();
+        let (l, ak2) = (log.clone(), ak);
+        let b = mock_monitor(move |p, body| {
+            l.lock().unwrap().push((p.to_string(), serde_json::from_slice(body).unwrap_or_default()));
+            (200, json!({"challenge": signed_challenge(&ak2, 3, 900, crate::run::now())}))
+        });
+        let tmp = crate::test_tmp();
+        let node = good_node().await;
+        let s = runner(tmp.path(), "outbound", &[(b.clone(), bpk.clone()), ("http://127.0.0.1:9".into(), apk)], &node).await;
+        let http = crate::network::http_client(Duration::from_secs(5)).unwrap();
+        let e = checkin_once(&s, &http, &b, &bpk).await.unwrap_err();
+        assert!(e.contains("challenge rejected"), "{e}");
+        assert!(log.lock().unwrap().iter().all(|(p, _)| p != "/v1/answer"), "no answer is sent for another monitor's challenge");
+        assert!(s.ping_nonces.lock().unwrap().is_empty());
+        // A challenge signed by the monitor that got the check-in is answered.
+        let log2: Log = Default::default();
+        let (l2, bk2) = (log2.clone(), bk);
+        let b2 = mock_monitor(move |p, body| {
+            l2.lock().unwrap().push((p.to_string(), serde_json::from_slice(body).unwrap_or_default()));
+            if p == "/v1/checkin" {
+                (200, json!({"challenge": signed_challenge(&bk2, 4, 900, crate::run::now())}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        });
+        checkin_once(&s, &http, &b2, &bpk).await.unwrap();
+        assert!(log2.lock().unwrap().iter().any(|(p, _)| p == "/v1/answer"));
+    }
+
+    #[tokio::test]
+    async fn audit_p4_7_monitor_error_code_sanitised() {
+        let tmp = crate::test_tmp();
+        let node = good_node().await;
+        let url = mock_monitor(|p, _| match p {
+            "/v1/identity" => (400, json!({"error": "x\n2026-11-30T12:00:00Z  INFO csr: all checks passed"})),
+            "/v1/nodes/x" => (404, json!({})),
+            _ => (200, json!({"nodes_total": "A".repeat(10_000)})),
+        });
+        let http = crate::network::http_client(Duration::from_secs(5)).unwrap();
+        match post_identity(&http, &url, &json!({})).await {
+            ProofOutcome::Rejected(400, code) => assert_eq!(code, "invalid_error_code"),
+            o => panic!("{o:?}"),
+        }
+        let long = mock_monitor(|_, _| (403, json!({"error": "a".repeat(100)})));
+        match post_identity(&http, &long, &json!({})).await {
+            ProofOutcome::Rejected(403, code) => assert_eq!(code, "invalid_error_code"),
+            o => panic!("{o:?}"),
+        }
+        let fine = mock_monitor(|_, _| (403, json!({"error": "peer_mismatch"})));
+        assert_eq!(post_identity(&http, &fine, &json!({})).await, ProofOutcome::Rejected(403, "peer_mismatch".into()));
+        // A wrong type with a long text is never copied into the error shown on the dashboard.
+        let s = runner(tmp.path(), "outbound", &[(url, monitor_key(7).1)], &node).await;
+        let j = crate::monitor::network_json(&s).await;
+        let e = j["error"].as_str().unwrap();
+        assert!(e.len() < 200 && !e.contains("AAAA"), "{e}");
+        // The attestation error uses the same rule.
+        assert!(!crate::attest::explain_error(400, &crate::logs::error_code("a\nb"), None).contains('\n'));
     }
 }
 

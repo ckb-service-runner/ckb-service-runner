@@ -64,6 +64,15 @@ SYSTEM, and only the `SeChangeNotifyPrivilege` privilege. Check or restart it wi
 
 - The data root `%ProgramData%\csr` has no inherited permissions: full control for Administrators and for the
   `NT SERVICE\CSR-<network>` accounts only. SYSTEM is not granted (an entry from an older install is removed).
+- Before it reads or writes anything in the data root, the installer checks it (`Initialize-DataRoot`). A new folder
+  is created with owner Administrators and an Administrators-only ACL, read back and verified. An existing folder
+  must be owned by Administrators or SYSTEM, must give write access to nobody else, and neither it nor anything
+  below it may be a link. Otherwise the installer prints the problem and stops without reading any key or config.
+  `install.ps1 -RepairDataRoot` sets owner and permissions, lists every key file in the folder and continues only after
+  you type `TRUST`; it never deletes keys (links must be removed by hand).
+- The node RPC address is taken from the `ckb.toml` next to the node key. If several RPC URLs answer for the same
+  network the installer asks which one to use (without a terminal it stops: pass `-Rpc <url>`; on Linux `--rpc`).
+  `localhost` is always written as `127.0.0.1`.
 - The installer reads the node's P2P key file (`<node>\data\network\secret_key`) to prove the node identity. It
   prints every file it is about to read as `key candidate: <path>`, and adds exactly **one** entry to the chosen key
   file: read-only for that network's service account. The uninstaller removes that entry again. `ckb.toml` and the
